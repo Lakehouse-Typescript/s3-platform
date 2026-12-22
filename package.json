@@ -1,0 +1,45 @@
+{
+  "name": "s3-platform",
+  "version": "0.1.0",
+  "description": "A self-hosted S3-compatible object storage server written in TypeScript.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "main": "./dist/index.js",
+  "bin": {
+    "s3-platform": "./dist/bin.js"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/copy-declarations.mjs && node scripts/prepare-bin.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --reporter=text --reporter=json --100 node --test test/*.test.mjs",
+    "test:lakehouse": "npm run build && node --test interop/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-s3": ">=3.1189.0",
+    "@aws-sdk/s3-request-presigner": ">=3.1189.0",
+    "@types/node": ">=22.20.5",
+    "c8": ">=12.0.0",
+    "typescript": ">=5.9.3"
+  },
+  "dependencies": {
+    "@xmldom/xmldom": ">=0.9.12"
+  }
+}

@@ -7,6 +7,8 @@ import type { ClientConnection } from '../http/options.js';
 import { finishRequest, refuseRequest, type S3RequestHandler } from '../http/server.js';
 import { S3Error } from '../protocol/errors.js';
 
+/** The other node confirms at once that a request has arrived. Otherwise the connection is dead, although nobody has said so. */
+const arrivalMs = 5000;
 /** After which a machine that has stopped in the middle of an answer counts as gone. */
 const silenceMs = 60_000;
 /** How long a request waits for somebody to lead. An election takes three to five seconds. */
@@ -111,6 +113,7 @@ export class Gateway {
   private async answerForOther(request: IncomingMessage, response: ServerResponse, expectsContinue: boolean): Promise<void> {
     request.on('error', () => {});
     response.on('error', () => {});
+    response.writeProcessing();
     try {
       const { client, unannounced = false, trailer } = JSON.parse(String(request.headers[clientHeader])) as Origin;
       clients.set(request, client);
@@ -160,14 +163,20 @@ export class Gateway {
       let timer: NodeJS.Timeout | undefined;
       const lost = () => { upstream.destroy(new Error('The other server does not lead any more')); };
       const unwatch = this.node.watch(({ leader: current }) => {
+        // This is said again with every attempt to elect somebody.
+        if (current === undefined) { timer ??= setTimeout(lost, patienceMs); return; }
         clearTimeout(timer);
-        if (current === undefined) timer = setTimeout(lost, patienceMs); else if (current !== leader) lost();
+        timer = undefined;
+        if (current !== leader) lost();
       });
-      const ignore = () => { clearTimeout(timer); unwatch(); };
+      let arrival: NodeJS.Timeout | undefined;
+      const arrived = () => { clearTimeout(arrival); };
+      upstream.once('information', arrived);
+      const ignore = () => { clearTimeout(timer); arrived(); unwatch(); };
       const abandon = () => { upstream.destroy(); settle('answered'); };
       response.once('close', abandon);
       const pipe = () => { consumed = true; request.pipe(upstream); };
-      const connected = () => { sent = true; if (hasBody && !expectsContinue) pipe(); };
+      const connected = () => { sent = true; arrival = setTimeout(() => { upstream.destroy(new Error('The other server does not answer')); }, arrivalMs); if (hasBody && !expectsContinue) pipe(); };
       upstream.once('socket', (socket) => { if (socket.connecting) socket.once('secureConnect', connected); else connected(); });
       if (!hasBody) upstream.end(); else if (expectsContinue) upstream.flushHeaders();
       upstream.once('continue', () => {

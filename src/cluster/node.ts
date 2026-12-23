@@ -81,9 +81,10 @@ class Rounds<T> {
   }
 }
 
-async function readText(body: IncomingMessage): Promise<string> {
+async function readText(body: IncomingMessage, milliseconds = 3000): Promise<string> {
+  const timer = setTimeout(() => { body.destroy(new Error('The other node has stopped sending')); }, milliseconds);
   let text = '';
-  for await (const chunk of body.setEncoding('utf8')) text += String(chunk);
+  try { for await (const chunk of body.setEncoding('utf8')) text += String(chunk); } finally { clearTimeout(timer); }
   return text;
 }
 
@@ -334,7 +335,7 @@ export class ClusterNode implements FileCopies {
       const index = this.leads ? await this.confirmation.next() : undefined;
       if (index === undefined) response.writeHead(409).end(); else response.end(String(index));
     } else if (area === 'records' && request.method === 'POST') {
-      const records = await readText(request);
+      const records = await readText(request, 30_000);
       response.writeHead(this.recorder?.(records) ? 200 : 409).end();
     } else if (area === 'database') await this.sendDatabase(response);
     else if (area !== 'files' || !fileName.test(file) || !this.peers.includes(node)) response.writeHead(404).end();

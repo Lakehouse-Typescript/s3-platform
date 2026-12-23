@@ -45,9 +45,16 @@ class Machines {
     await exited;
   }
 
-  run(name, command, input = {}) {
-    // A client can only hope that a server which does not answer comes back.
-    return this.clients.get(name).send(new sdk[command + 'Command']({ Bucket, ...input }), { abortSignal: AbortSignal.timeout(25_000) });
+  /** Requests that got no answer at all. Every failure is over long before that. */
+  forgotten = [];
+
+  async run(name, command, input = {}) {
+    const abortSignal = AbortSignal.timeout(60_000);
+    try { return await this.clients.get(name).send(new sdk[command + 'Command']({ Bucket, ...input }), { abortSignal }); }
+    catch (error) {
+      if (abortSignal.aborted) this.forgotten.push(`${command} ${input.Key} through ${name}`);
+      throw error;
+    }
   }
 
   async content(name, Key) {
@@ -188,7 +195,7 @@ class Clients {
       const found = await Promise.all(this.machines.names.map((name) => this.machines.content(name, key)));
       if (new Set(found).size > 1 || ![sure, ...maybe].includes(found[0])) this.problems.push(`${key} is ${found} instead of ${sure} or one of ${maybe}`);
     }
-    assert.deepEqual(this.problems, []);
+    assert.deepEqual([...this.problems, ...this.machines.forgotten], []);
   }
 }
 

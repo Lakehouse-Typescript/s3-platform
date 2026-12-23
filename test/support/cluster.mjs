@@ -16,6 +16,7 @@ class Wire {
   cut = false;
   bytesPerSecond = undefined;
   sockets = new Set();
+  dead = new Set();
 
   async open(port) {
     this.server = createServer((socket) => {
@@ -25,7 +26,7 @@ class Wire {
         this.sockets.add(from);
         // Packets just get lost when a network fails: nobody hears that the connection has ended.
         from.on('data', (data) => {
-          if (this.cut) return;
+          if (this.cut || this.dead.has(from)) return;
           const full = !to.write(data);
           if (this.bytesPerSecond) { from.pause(); setTimeout(() => from.resume(), data.length / this.bytesPerSecond * 1000); }
           else if (full) { from.pause(); to.once('drain', () => from.resume()); }
@@ -89,6 +90,8 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
         if (!value) for (const socket of wire.sockets) socket.destroy();
       }
     },
+    /** Lets the present connections between a node and the others go silent, as some firewalls do. New ones work. */
+    silence(name) { for (const [pair, wire] of wires) if (pair.split(' ').includes(name)) for (const socket of wire.sockets) wire.dead.add(socket); },
     /** Limits each connection between a node and the others. */
     slow(name, bytesPerSecond) { for (const [pair, wire] of wires) if (pair.split(' ').includes(name)) wire.bytesPerSecond = bytesPerSecond; },
     /** The metrics of a node, by name with labels. */

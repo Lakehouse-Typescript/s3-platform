@@ -290,6 +290,46 @@ test('nobody waits for a leader whose machine is gone', async (t) => {
   assert.ok(longest < 16_000, `${longest}`);
 });
 
+test('no request waits for ever on a connection that has gone silent', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const { names, nodes } = cluster;
+  await cluster.run('node1', 'CreateBucket', { Bucket: 'silent' });
+  await cluster.run('node1', 'PutObject', { Bucket: 'silent', Key: 'key', Body: 'x' });
+  const leader = await cluster.leader();
+  const [other] = names.filter((name) => name !== leader);
+  const timed = async (request) => {
+    const started = performance.now();
+    const { status } = await request;
+    return { status, elapsed: performance.now() - started };
+  };
+  const read = () => timed(raw(nodes.get(other), 'GET', '/silent/key'));
+  const write = () => timed(raw(nodes.get(other), 'PUT', '/silent/new', { body: 'y'.repeat(100_000) }));
+  /** Keeps connections busy, so that some are in use and others wait to be used again. */
+  const busy = async (action) => {
+    let stopping = false;
+    const results = [];
+    const workers = Array.from({ length: 6 }, async (_, index) => { while (!stopping) results.push(await (index % 2 ? read() : write())); });
+    await tick(1000);
+    await action();
+    stopping = true;
+    await Promise.all(workers);
+    return results;
+  };
+
+  // Only the connections are lost, not the machine: a new one works.
+  const silent = await busy(async () => { cluster.silence(other); await tick(1000); });
+  assert.ok(silent.every(({ status, elapsed }) => [200, 503].includes(status) && elapsed < 13_000), JSON.stringify(silent.filter(({ elapsed }) => elapsed > 5000)));
+  await eventually(async () => assert.deepEqual([(await read()).status, (await write()).status], [200, 200]));
+
+  // The node cannot reach anybody, and tries again and again to elect a leader.
+  const lonely = await busy(async () => { cluster.cut(other); await tick(3000); });
+  assert.equal((await read()).status, 503);
+  assert.ok(lonely.every(({ status, elapsed }) => [200, 503].includes(status) && elapsed < 25_000), JSON.stringify(lonely.filter(({ elapsed }) => elapsed > 5000)));
+  cluster.cut(other, false);
+  await cluster.settled();
+});
+
 test('a node reads on from others when the object is deleted or the sender lost, before it has the file itself', async (t) => {
   const cluster = await startCluster({ args: ['--request-log'] });
   t.after(() => cluster.stop());

@@ -21,7 +21,7 @@ export interface ClusterConfiguration {
 
 const identity = 's3-platform';
 /** Changes with the messages between nodes, and with the tables that they share. */
-const protocol = '1';
+const protocol = '2';
 // Both ends have the secret, so there is no need for certificates. Every connection gets keys of its own.
 const ciphers = 'DHE-PSK-AES256-GCM-SHA384';
 const connectMs = 3_000;

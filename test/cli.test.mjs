@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import {
   CreateBucketCommand, GetObjectCommand, ListObjectsV2Command, PutBucketLifecycleConfigurationCommand, PutBucketLoggingCommand,
-  PutBucketNotificationConfigurationCommand, PutBucketPolicyCommand, PutObjectCommand, S3Client,
+  PutBucketNotificationConfigurationCommand, PutBucketPolicyCommand, PutBucketReplicationCommand, PutBucketVersioningCommand, PutObjectCommand, S3Client,
 } from '@aws-sdk/client-s3';
 import { FileObjectStore, objectBody } from '../dist/index.js';
 import { eventually } from './support/server.mjs';
@@ -206,6 +206,45 @@ test('CLI shares the work between processes', async (t) => {
   assert.equal((await run(ListObjectsV2Command)).KeyCount, 60);
 });
 
+test('CLI replicates between servers', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-replicas-'));
+  const file = async (name, value) => { const path = join(directory, name); await writeFile(path, JSON.stringify(value), { mode: 0o600 }); return path; };
+  const keys = await file('keys.json', { accounts: [{ id: '111111111111' }, { id: '222222222222' }], keys: [{ ...admin, account: '111111111111' }, { ...writer, account: '222222222222' }] });
+  const second = await start(join(directory, 'second'), keys);
+  const target = { endpoint: second.endpoint, ...admin, accounts: ['111111111111'] };
+  const first = await start(join(directory, 'first'), keys, ['--workers', '2', '--admin-port', '0', '--replication-targets-file', await file('targets.json', { 'arn:aws:s3:::*': target })]);
+  const clients = [];
+  const connect = ({ endpoint }, credentials) => {
+    const client = new S3Client({ endpoint, region: 'us-east-1', forcePathStyle: true, credentials });
+    clients.push(client);
+    return (Command, Bucket, input) => client.send(new Command({ Bucket, ...input }));
+  };
+  t.after(async () => { for (const client of clients) client.destroy(); await first.stop(); await second.stop(); await rm(directory, { recursive: true, force: true }); });
+  const [here, there, stranger] = [connect(first, admin), connect(second, admin), connect(first, writer)];
+  const versioned = async (run, bucket) => { await run(CreateBucketCommand, bucket); await run(PutBucketVersioningCommand, bucket, { VersioningConfiguration: { Status: 'Enabled' } }); };
+  await versioned(here, 'copied');
+  await versioned(there, 'copied');
+  await versioned(stranger, 'foreign');
+  await here(PutObjectCommand, 'copied', { Key: 'before', Body: 'x' });
+  const rules = { Role: 'arn:aws:iam::111111111111:role/r', Rules: [{ ID: 'all', Priority: 1, Status: 'Enabled', Filter: { Prefix: '' }, DeleteMarkerReplication: { Status: 'Enabled' }, Destination: { Bucket: 'arn:aws:s3:::copied' } }] };
+  // Another account cannot write to the bucket on the other server in this way.
+  await assert.rejects(stranger(PutBucketReplicationCommand, 'foreign', { ReplicationConfiguration: rules }), status(400));
+  await here(PutBucketReplicationCommand, 'copied', { ReplicationConfiguration: rules });
+  await here(PutObjectCommand, 'copied', { Key: 'after', Body: 'x' });
+  const copies = async () => (await there(ListObjectsV2Command, 'copied')).Contents?.map(({ Key }) => Key) ?? [];
+  await eventually(async () => assert.deepEqual(await copies(), ['after']));
+  const [, address] = /^Health and metrics on (http:\/\/\S+)$/u.exec(first.output[0]);
+  await eventually(async () => assert.match(await (await fetch(address + '/metrics')).text(), /^s3_replication_waiting\{target="arn:aws:s3:::copied"\} 0$/mu));
+  // The command works beside the running server.
+  const resync = (...args) => promisify(execFile)(process.execPath, [executable, 'resync', '--data-dir', join(directory, 'first'), ...args]);
+  assert.equal((await resync('--bucket', 'copied')).stdout, 'The server sends all versions in copied to arn:aws:s3:::copied\n');
+  await eventually(async () => assert.deepEqual(await copies(), ['after', 'before']));
+  await assert.rejects(resync('--bucket', 'foreign'), /has no enabled replication rules/u);
+  await assert.rejects(resync('--bucket', 'missing'), /bucket does not exist/u);
+  await assert.rejects(resync(), /Name the bucket/u);
+  assert.equal(first.stderr, '');
+});
+
 test('CLI verifies a data directory', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 's3-platform-verify-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -234,11 +273,19 @@ test('CLI refuses configurations it cannot use', async (t) => {
   };
   for (const [option, contents, message] of [
     ['--event-targets-file', '[]', /must map ARNs/u], ['--event-targets-file', '{"arn:aws:sqs:us-east-1:1:x":{}}', /must map ARNs/u], ['--event-targets-file', '{', /JSON object/u],
+    ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost"}}', /objects with endpoint, accessKeyId and secretAccessKey/u],
+    ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"localhost","accessKeyId":"a","secretAccessKey":"b"}}', /not the address of a server/u],
+    ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b","accounts":["1"]}}', /unknown account "1"/u],
+    ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b","accounts":"1"}}', /must be a list/u],
     ['--encryption-keys-file', '[]', /JSON object/u], ['--encryption-keys-file', '{"aws/s3":"short"}', /32 byte/iu],
   ]) {
     await writeFile(path, contents, { mode: 0o600 });
     assert.match(await run([option, path]), message, contents);
   }
+  const [keys, target] = [join(directory, 'keys.json'), '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b"}}'];
+  await writeFile(keys, JSON.stringify({ accounts: [{ id: '1' }], keys: [{ ...admin, account: '1' }, writer] }), { mode: 0o600 });
+  await writeFile(path, target, { mode: 0o600 });
+  assert.match(await run(['--credentials-file', keys, '--replication-targets-file', path]), /must list the accounts/u);
   assert.match(await run(['--bucket-defaults', 'open']), /secure or legacy/u);
   assert.match(await run(['--lifecycle-interval', '0']), /must be between/u);
   for (const workers of ['0', '1.5']) assert.match(await run(['--workers', workers]), /--workers must be/u);

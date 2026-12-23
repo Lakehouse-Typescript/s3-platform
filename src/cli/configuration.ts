@@ -3,15 +3,19 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { LocalKeyProvider } from '../crypto/key-provider.js';
 import type { S3ServerOptions } from '../http/options.js';
 import type { EventTarget } from '../services/events.js';
+import type { ReplicationTarget } from '../services/replication.js';
 import { createStaticAuthenticator, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 
 export const usage = `Usage
   s3-platform serve [options]     Run the server
   s3-platform verify [options]    Read every object and check it against its checksum
+  s3-platform resync [options]    Send all versions in a bucket to its replication destinations
+                                  again, for example to a new machine. The server may be running
   s3-platform generate-key        Print a new encryption keys file
 
 Storage
   --data-dir <path>               Storage directory (default ./data)
+  --bucket <name>                 The bucket to resync
 
 Network
   --host <address>                Listen address (default 127.0.0.1)
@@ -36,6 +40,9 @@ Access
 
 Services
   --event-targets-file <path>     JSON file that maps ARNs to webhooks for bucket notifications
+  --replication-targets-file <path>
+                                  JSON file that maps bucket ARNs to other S3 servers, with an
+                                  endpoint, accessKeyId and secretAccessKey for each of them
   --lifecycle-interval <seconds>  Time between lifecycle runs (default 3600)
   --lifecycle-day <seconds>       Shorten a lifecycle day, to test rules
   --access-log-interval <seconds> Time between deliveries of bucket access logs (default 300)
@@ -55,7 +62,7 @@ const optionTypes = {
   'virtual-host-suffix': { type: 'string', multiple: true }, 'website-host-suffix': { type: 'string', multiple: true }, 'trust-proxy': { type: 'boolean' },
   region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
   'signature-v2': { type: 'string' }, 'allow-insecure-customer-keys': { type: 'boolean' },
-  'event-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
+  bucket: { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
   'admin-port': { type: 'string' }, workers: { type: 'string' }, 'request-log': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 } as const satisfies NonNullable<ParseArgsConfig['options']>;
 
@@ -137,25 +144,47 @@ export async function loadListener(options: CommandOptions): Promise<Listener> {
   };
 }
 
-export async function loadEventTargets(options: CommandOptions): Promise<Readonly<Record<string, EventTarget>> | undefined> {
-  const path = options.text('event-targets-file');
+/** Reads a file that maps ARNs to objects which have certain texts. */
+async function loadTargets<T>(path: string | undefined, name: string, fields: readonly (keyof T & string)[]): Promise<Readonly<Record<string, T>> | undefined> {
   if (path === undefined) return;
-  const value = await privateJson(path, 'event targets', 'a JSON object');
+  const value = await privateJson(path, name, 'a JSON object');
   const valid = typeof value === 'object' && value !== null && !Array.isArray(value) &&
-    Object.values(value).every((target: unknown) => typeof (target as EventTarget | null)?.url === 'string');
-  if (!valid) throw new Error('The event targets file must map ARNs to objects with a url');
-  return value as Readonly<Record<string, EventTarget>>;
+    Object.values(value).every((target: unknown) => fields.every((field) => typeof (target as T | null)?.[field] === 'string'));
+  if (!valid) throw new Error(`The ${name} file must map ARNs to objects with ${fields.join(', ').replace(/, (?=[^,]*$)/u, ' and ')}`);
+  return value as Readonly<Record<string, T>>;
+}
+
+export function loadEventTargets(options: CommandOptions): Promise<Readonly<Record<string, EventTarget>> | undefined> {
+  return loadTargets<EventTarget>(options.text('event-targets-file'), 'event targets', ['url']);
+}
+
+export async function loadReplicationTargets(
+  options: CommandOptions, { accounts, accountsInUse }: StaticAuthenticator,
+): Promise<Readonly<Record<string, ReplicationTarget>> | undefined> {
+  const targets = await loadTargets<ReplicationTarget>(options.text('replication-targets-file'), 'replication targets', ['endpoint', 'accessKeyId', 'secretAccessKey']);
+  return targets && Object.fromEntries(Object.entries(targets).map(([arn, target]) => {
+    // Otherwise each account could write to the buckets of the others there, with the key in the file.
+    if (!target.accounts && accountsInUse.length > 1) throw new Error(`Replication target ${arn} must list the accounts that may use it, since this server has several`);
+    if (target.accounts !== undefined && !Array.isArray(target.accounts)) throw new Error(`The accounts of replication target ${arn} must be a list`);
+    const names = target.accounts?.map((id) => {
+      const account = accounts.byId(id) ?? accounts.byCanonicalId(id);
+      if (!account) throw new Error(`Replication target ${arn} names the unknown account ${JSON.stringify(id)}`);
+      return account.canonicalId;
+    });
+    return [arn, { ...target, ...(names ? { accounts: names } : {}) }];
+  }));
 }
 
 /** Everything the request handler needs apart from the store. */
-export async function loadServerOptions(options: CommandOptions, environment: NodeJS.ProcessEnv): Promise<Omit<S3ServerOptions, 'store'>> {
+export async function loadServerOptions(
+  options: CommandOptions, { accounts, defaultAccount, resolveCredential, sessions }: StaticAuthenticator,
+): Promise<Omit<S3ServerOptions, 'store'>> {
   const region = options.text('region') ?? 'us-east-1';
   if (!/^[a-z0-9-]+$/u.test(region)) throw new Error('Invalid S3 region');
   const bucketDefaults = options.text('bucket-defaults') ?? 'secure';
   if (bucketDefaults !== 'secure' && bucketDefaults !== 'legacy') throw new Error('Bucket defaults must be secure or legacy');
   const signatureV2 = options.text('signature-v2') ?? 'links';
   if (signatureV2 !== 'links' && signatureV2 !== 'all' && signatureV2 !== 'none') throw new Error('Signature V2 must be links, all or none');
-  const { accounts, defaultAccount, resolveCredential, sessions } = await loadAuthenticator(options, environment);
   const keysPath = options.text('encryption-keys-file');
   const keys = keysPath === undefined ? undefined : await privateJson(keysPath, 'encryption keys', 'a JSON object');
   if (keys !== undefined && (typeof keys !== 'object' || keys === null || Array.isArray(keys))) throw new Error('The encryption keys file must contain a JSON object');

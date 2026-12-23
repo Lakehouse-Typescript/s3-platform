@@ -18,7 +18,8 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Access | Signature V4 and V2, presigned URLs, bucket and IAM policies, ACLs, ownership controls, public access block, several accounts | IAM API |
 | Temporary credentials | AssumeRole, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs | SAML and web identities, session tags, MFA. Requests that ask for them are refused |
 | Lifecycle | Expiration, transitions between storage classes, noncurrent versions, abandoned uploads, restore | |
-| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Replication, inventory, analytics, metrics, intelligent tiering, acceleration |
+| Replication | Rules with prefixes, tags and priorities, delete markers, existing objects, changes to replicas, SSE-S3 and SSE-KMS, storage class and key of the replicas | Replication Time Control, change of the owner. It is accepted, but the owner of the destination bucket always owns the replicas |
+| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Inventory, analytics, metrics, intelligent tiering, acceleration |
 
 Storage classes are labels here. A transition changes the class of an object and what a client may do with it, but all data stays in the same directory.
 
@@ -72,5 +73,6 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - Lifecycle rules move small objects to other classes too, unless the configuration asks for `all_storage_classes_128K`. AWS has not done that by default since September 2024.
 - Metadata outside ASCII comes back as the UTF-8 bytes that were sent, not in the encoding of RFC 2047.
 - Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
+- Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. A rule in the older form, without a filter, needs no priority and includes delete markers.
 - The root of an account may assume roles. AWS allows that only to users and other roles.
 - GetSessionToken allows sessions of up to 36 hours to the root of an account too, not just one hour.

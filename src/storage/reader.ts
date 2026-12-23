@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import {
   bucketFromRow, idSequence, keyBytes, keyString, noSuchBucket, noSuchKey, noSuchUpload, noSuchVersion, nullVersion, prefixEnd,
-  uploadFromRow, versionFromRow, versionSequence, type Row,
+  sequenceSlack, uploadFromRow, versionFromRow, versionSequence, type Row,
 } from './records.js';
 import { metadataFile } from './schema.js';
 import type { Checksums } from '../protocol/checksums.js';
@@ -103,7 +103,7 @@ export class MetadataReader {
     }
     const row = current && (sequence === undefined
       ? this.row('SELECT * FROM versions WHERE bucket=? AND key=? AND version IS NULL', id, bytes)
-      : this.row('SELECT * FROM versions WHERE bucket=? AND key=? AND seq=?', id, bytes, sequence));
+      : this.row('SELECT * FROM versions WHERE bucket=? AND key=? AND seq BETWEEN ? AND ? AND version=?', id, bytes, sequence - sequenceSlack, sequence, versionId));
     if (!row || (row.version ?? nullVersion) !== versionId) throw noSuchVersion(key, versionId);
     return { info: versionFromRow(row, false, key), blob: row.blob as string | null };
   }
@@ -153,6 +153,18 @@ export class MetadataReader {
     const row = this.row('SELECT value,revision FROM documents WHERE kind=? AND name=?', kind, name);
     return row && { value: String(row.value), revision: Number(row.revision) };
   }
+
+  documentKinds(prefix: string): string[] {
+    const kinds: string[] = [];
+    // One step for each kind, however many documents it has.
+    for (let last = prefix; ;) {
+      const next = this.row('SELECT min(kind) AS kind FROM documents WHERE kind>?', last)?.kind;
+      if (typeof next !== 'string' || !next.startsWith(prefix)) return kinds;
+      kinds.push(last = next);
+    }
+  }
+
+  documentCount(kind: string): number { return Number(this.row('SELECT count(*) AS count FROM documents WHERE kind=?', kind)!.count); }
 
   documents(kind: string, limit = -1): { name: string; value: string; revision: number }[] {
     return this.rows('SELECT name,value,revision FROM documents WHERE kind=? ORDER BY name LIMIT ?', kind, limit)
@@ -235,10 +247,14 @@ export class MetadataReader {
     if (keyMarker === undefined || !versionIdMarker) return this.page(input, keyMarker, scan, convert);
     // Finish the versions of the marker key first, then continue with the keys after it.
     const bytes = keyBytes(keyMarker);
-    const sequence = versionIdMarker === nullVersion
+    const known = versionIdMarker === nullVersion ? undefined : versionSequence(versionIdMarker);
+    const sequence = known === undefined
       ? this.row(`SELECT seq FROM objects WHERE bucket=? AND key=? AND version IS NULL
           UNION ALL SELECT seq FROM versions WHERE bucket=? AND key=? AND version IS NULL`, id, bytes, id, bytes)?.seq
-      : versionSequence(versionIdMarker);
+      // The marker may be gone by now. Its ID still tells where it was.
+      : this.row(`SELECT seq FROM objects WHERE bucket=? AND key=? AND version=?
+          UNION ALL SELECT seq FROM versions WHERE bucket=? AND key=? AND seq BETWEEN ? AND ? AND version=?`,
+      id, bytes, versionIdMarker, id, bytes, known - sequenceSlack, known, versionIdMarker)?.seq ?? known;
     const rest = sequence === undefined || !keyMarker.startsWith(input.prefix ?? '') ? [] : this.rows(
       `SELECT * FROM versions WHERE bucket=? AND key=? AND seq<? ORDER BY seq DESC LIMIT ?`, id, bytes, sequence, input.limit + 1);
     const entries: ListEntry<ObjectVersion>[] = rest.slice(0, input.limit).map((row) => ({ item: versionFromRow(row, false, keyMarker) }));

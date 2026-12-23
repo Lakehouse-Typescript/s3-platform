@@ -1,7 +1,7 @@
 import {
   cors, deleteBucketPolicy, emptyConfigurationList, encryption, getAccelerate, getBucketAcl, getBucketPolicy, getBucketPolicyStatus,
-  getBucketVersioning, getObjectLockConfiguration, getReplication, lifecycle, logging, notification, ownershipControls, publicAccessBlock,
-  putBucketAcl, putBucketPolicy, putBucketVersioning, putObjectLockConfiguration, requestPayment, tagging, website,
+  getBucketVersioning, getObjectLockConfiguration, lifecycle, logging, notification, ownershipControls, publicAccessBlock,
+  putBucketAcl, putBucketPolicy, putBucketVersioning, putObjectLockConfiguration, replication, requestPayment, tagging, website,
 } from './bucket-config.js';
 import { createBucket, deleteBucket, getBucketLocation, headBucket, listBuckets } from './buckets.js';
 import type { RequestContext } from './context.js';
@@ -62,7 +62,7 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
   policy: { GET: route('GetBucketPolicy', getBucketPolicy), PUT: route('PutBucketPolicy', putBucketPolicy), DELETE: route('DeleteBucketPolicy', deleteBucketPolicy) },
   policyStatus: { GET: route('GetBucketPolicyStatus', getBucketPolicyStatus) },
   publicAccessBlock: settingRoutes('PublicAccessBlock', publicAccessBlock),
-  replication: { GET: route('GetBucketReplication', getReplication), PUT: unsupported('PutBucketReplication'), DELETE: unsupported('DeleteBucketReplication') },
+  replication: settingRoutes('BucketReplication', replication),
   requestPayment: settingRoutes('BucketRequestPayment', requestPayment, false),
   tagging: settingRoutes('BucketTagging', tagging),
   uploads: { GET: route('ListMultipartUploads', listMultipartUploads) },

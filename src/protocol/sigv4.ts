@@ -232,7 +232,8 @@ export async function verifySignatureV4<T extends S3Credential>(
     fail('the SignedHeaders component must list lowercase header names, including host.');
   }
   for (const name of headers.names()) {
-    if (name.startsWith('x-amz-') && name !== 'x-amz-content-sha256' && name !== 'x-amz-user-agent' && !names.includes(name)) {
+    const meaningful = name.startsWith('x-amz-') && name !== 'x-amz-content-sha256' && name !== 'x-amz-user-agent' || name.startsWith('x-s3-platform-');
+    if (meaningful && !names.includes(name)) {
       throw new S3Error('AccessDenied', 'There were headers present in the request which were not signed',
         { details: { HeadersNotSigned: name } });
     }

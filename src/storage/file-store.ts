@@ -12,13 +12,14 @@ import { Claim, InstanceLock } from './instance-lock.js';
 import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
 import { idSequence, nextSequence, sequencedId, type StagedBlob } from './records.js';
 import { readBuffers } from './read-buffers.js';
+import { replicationTargets, scanKind, type ReplicationResult, type ReplicationScan } from './replication.js';
 import { ThreadClient } from './thread-client.js';
 import type {
   BucketChange, BucketInfo, BucketUsage, ByteRange, CompleteUploadInput, CopyDataInput, CreateBucketInput, CreateUploadInput,
   DeleteObjectInput, DeleteObjectResult, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
   NewObjectAttributes, ObjectAddress, ObjectAttributes, ObjectChange, ObjectPart, ObjectStore, ObjectVersion, OpenObject, PartInfo, PutObjectInput, UpdateObjectOptions, UploadAddress,
 } from './types.js';
-import { restoreError, type SerializedError, type WriterArgs, type WriterOperation, type WriterResult } from './writer-protocol.js';
+import { restoreError, type ExistingVersions, type SerializedError, type WriterArgs, type WriterOperation, type WriterResult } from './writer-protocol.js';
 
 const recycle = (piece: Uint8Array): void => { readBuffers.give(piece); };
 const defaultChecksum: ChecksumAlgorithm = 'crc64nvme';
@@ -344,6 +345,7 @@ export class FileObjectStore implements ObjectStore {
       return this.write('publishObject', {
         bucket: input.bucket, key: input.key, attributes: attributesOnly(input), size, etag: entityTag(md5, input, input.dataKey),
         checksums, checksumType: 'FULL_OBJECT', blob, conditions: input.conditions ?? {}, ...(input.origin ? { origin: input.origin } : {}),
+        ...(input.replica ? { replica: input.replica } : {}),
       });
     });
   }
@@ -401,7 +403,7 @@ export class FileObjectStore implements ObjectStore {
     const upload: MultipartUploadInfo = {
       ...attributesOnly(input), key: input.key, uploadId: sequencedId(sequence), initiatedAt: Date.now(), initiator: input.initiator,
       checksumAlgorithm, checksumType: multipartChecksumType(checksumAlgorithm, input.checksumType),
-      ...(input.checksumAlgorithm ? { checksumRequested: true } : {}),
+      ...(input.checksumAlgorithm ? { checksumRequested: true } : {}), ...(input.replica ? { replica: input.replica } : {}),
     };
     await this.write('createUpload', { bucket: input.bucket, upload });
     return upload;
@@ -451,6 +453,28 @@ export class FileObjectStore implements ObjectStore {
     return this.write('putDocument', { kind, name, value, ...(revision === undefined ? {} : { revision }) });
   }
   deleteDocument(kind: string, name: string): Promise<boolean> { return this.write('deleteDocument', { kind, name }); }
+
+  /** The kinds of documents that start with a prefix. */
+  documentKinds(prefix: string): string[] { return this.reader.documentKinds(prefix); }
+  documentCount(kind: string): number { return this.reader.documentCount(kind); }
+
+  // Replication: see services/replication.ts
+
+  settleReplication(target: string, name: string, result: ReplicationResult): Promise<void> { return this.write('settleReplication', { target, name, result }); }
+  resumeReplication(target: string, name: string): Promise<void> { return this.write('resumeReplication', { target, name }); }
+  queueReplication(found: ExistingVersions): Promise<void> { return this.write('queueReplication', found); }
+
+  /**
+   * Sends every version of a bucket to its replication destinations again, or to one of them. For a destination that lost
+   * its data or never had it. What is there already is not sent a second time.
+   */
+  async replicateAgain(bucket: string, target?: string): Promise<readonly string[]> {
+    const known = replicationTargets(await this.getBucket(bucket));
+    const targets = target === undefined ? known : known.filter((item) => item === target);
+    const scan: ReplicationScan = { verify: true };
+    for (const item of targets) await this.putDocument(scanKind(item), bucket, JSON.stringify(scan));
+    return targets;
+  }
 
   /** Takes a role that only one of the processes on this directory can have. Ends with the process at the latest. */
   claim(role: string): Claim | undefined { return Claim.take(this.directory, role); }

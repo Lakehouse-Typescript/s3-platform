@@ -4,6 +4,7 @@ import {
 } from '../http/lifecycle-rules.js';
 import { S3Error } from '../protocol/errors.js';
 import { changeOrigin, type EventTargets } from '../storage/notifications.js';
+import { awaitsReplication } from '../storage/replication.js';
 import type { BucketInfo, DeleteObjectInput, ObjectStore, ObjectVersion } from '../storage/types.js';
 import { Schedule } from './schedule.js';
 
@@ -76,7 +77,7 @@ export class LifecycleWorker {
     const expire = (version: ObjectVersion, permanent: boolean) => pending.push({
       marker: !permanent && bucket.versioning !== undefined,
       input: {
-        bucket: bucket.name, key: version.key, owner: bucket.owner,
+        bucket: bucket.name, key: version.key, owner: bucket.owner, replicate: false,
         ...changeOrigin(bucket, this.options.eventTargets, ['LifecycleExpiration']), ...(permanent ? { versionId: version.versionId }
           // The object may have been replaced since it was listed.
           : { conditions: { ifMatch: version.etag, ifLastModified: version.lastModified } }),
@@ -88,7 +89,9 @@ export class LifecycleWorker {
       for (let index = 0; index < versions.length; index += 1) {
         const version = versions[index]!;
         if (newer?.key !== version.key) { newer = undefined; position = 0; } else position += 1;
-        if (version.isLatest) {
+        if (awaitsReplication(version)) {
+          // Another server still needs it as it is.
+        } else if (version.isLatest) {
           if (version.deleteMarker) {
             // Whether a delete marker stands alone may only become clear on the next page.
             const next = versions[index + 1] ?? (page.truncated ? (await this.options.store.listVersions({

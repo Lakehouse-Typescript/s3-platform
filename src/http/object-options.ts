@@ -6,6 +6,7 @@ import { checksumAlgorithm, type ChecksumAlgorithm, type Checksums, type Checksu
 import { declaredChecksums } from '../protocol/body.js';
 import { quoteEtag } from '../protocol/conditions.js';
 import { S3Error } from '../protocol/errors.js';
+import { metadataPrefix } from '../protocol/object-headers.js';
 import type { BucketInfo, ObjectMetadata, ObjectVersion, Retention, RetentionMode } from '../storage/types.js';
 
 export const maximumMetadataBytes = 2048;
@@ -24,8 +25,6 @@ export function requestedStorageClass(context: RequestContext): string | undefin
   }
   return value;
 }
-
-const metadataPrefix = 'x-amz-meta-';
 
 export function assertMetadataSize(metadata: Readonly<Record<string, string>>): void {
   let size = 0;
@@ -73,18 +72,6 @@ export function requestedMetadata(context: RequestContext): ObjectMetadata {
 
 export function optional<K extends string, V>(name: K, value: V | undefined): { readonly [P in K]?: V } {
   return (value === undefined ? {} : { [name]: value }) as { readonly [P in K]?: V };
-}
-
-export function metadataHeaders(metadata: ObjectMetadata): Record<string, string> {
-  const result: Record<string, string> = { 'content-type': metadata.contentType ?? 'binary/octet-stream' };
-  if (metadata.contentEncoding !== undefined) result['content-encoding'] = metadata.contentEncoding;
-  if (metadata.contentDisposition !== undefined) result['content-disposition'] = metadata.contentDisposition;
-  if (metadata.contentLanguage !== undefined) result['content-language'] = metadata.contentLanguage;
-  if (metadata.cacheControl !== undefined) result['cache-control'] = metadata.cacheControl;
-  if (metadata.expires !== undefined) result.expires = metadata.expires;
-  if (metadata.websiteRedirectLocation !== undefined) result['x-amz-website-redirect-location'] = metadata.websiteRedirectLocation;
-  for (const [name, value] of Object.entries(metadata.userMetadata)) result[metadataPrefix + name] = value;
-  return result;
 }
 
 export function parseRetainUntil(value: string): number {
@@ -152,6 +139,15 @@ export function writeConditionKeys(tags: Readonly<Record<string, string>> | unde
 }
 
 /** Checks the permission to write an object, and those for each extra that comes with it. */
+/** Checks the permission to say who else may use a new object, if the request does that. */
+export async function authorizeAccess(
+  context: RequestContext, bucket: BucketInfo, key: string, access: NewObjectAccess | undefined, conditions = writeConditionKeys(undefined),
+): Promise<void> {
+  if (!access?.explicit || !context.principal.account) return;
+  // The writer counts as the owner here, even if the object then goes to the owner of the bucket. So only their own policies decide.
+  await context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: context.principal.account.canonicalId } });
+}
+
 export async function authorizeWrite(
   context: RequestContext, bucket: BucketInfo, key: string,
   { tags, lock = {}, access, replaces = false }: {
@@ -164,10 +160,7 @@ export async function authorizeWrite(
   if (lock.retention) actions.push('s3:PutObjectRetention');
   if (lock.legalHold !== undefined) actions.push('s3:PutObjectLegalHold');
   for (const action of actions) await context.authorize({ action, bucket, key, conditions });
-  // The writer counts as the owner here, even if the object then goes to the owner of the bucket. So only their own policies decide.
-  if (access?.explicit && context.principal.account) {
-    await context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: context.principal.account.canonicalId } });
-  }
+  await authorizeAccess(context, bucket, key, access, conditions);
   if (replaces) await context.authorize({ action: 's3:GetObject', bucket, key });
 }
 

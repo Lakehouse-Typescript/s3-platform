@@ -1,5 +1,6 @@
 import type { RequestRecord } from '../http/options.js';
 import type { ObjectStore } from '../storage/types.js';
+import type { ReplicationProgress } from './replication.js';
 
 const bounds = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60];
 
@@ -57,7 +58,7 @@ export class Metrics {
     return result;
   }
 
-  async render(store?: ObjectStore): Promise<string> {
+  async render(store?: ObjectStore, replication: readonly ReplicationProgress[] = []): Promise<string> {
     const lines = ['# HELP s3_requests_total Finished requests.', '# TYPE s3_requests_total counter'];
     for (const [series, count] of this.requests) lines.push(`s3_requests_total{${series}} ${count}`);
     lines.push('# HELP s3_request_duration_seconds Time from the arrival of a request to the end of its response.', '# TYPE s3_request_duration_seconds histogram');
@@ -68,6 +69,12 @@ export class Metrics {
       lines.push(`s3_request_duration_seconds_bucket{${name},le="+Inf"} ${total}`, `s3_request_duration_seconds_sum{${name}} ${sum}`, `s3_request_duration_seconds_count{${name}} ${total}`);
     }
     lines.push('# TYPE s3_received_bytes_total counter', `s3_received_bytes_total ${this.received}`, '# TYPE s3_sent_bytes_total counter', `s3_sent_bytes_total ${this.sent}`);
+    const gauge = (name: string, help: string, value: (progress: ReplicationProgress) => number) => {
+      if (replication.length) lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, ...replication.map((item) => `${name}{target="${label(item.target)}"} ${value(item)}`));
+    };
+    gauge('s3_replication_waiting', 'Object versions that a replication destination does not have yet.', ({ waiting }) => waiting);
+    gauge('s3_replication_refused', 'Object versions that a replication destination refused, and that are tried again.', ({ refused }) => refused);
+    gauge('s3_replication_lag_seconds', 'How long the first waiting object version has been waiting.', ({ lagMs }) => lagMs / 1000);
     if (store) {
       const usage = await Promise.all((await store.listBuckets({})).map(async ({ name }) => ({ name, ...await store.bucketUsage(name).catch(() => ({ objects: 0, bytes: 0 })) })));
       lines.push('# HELP s3_bucket_objects Object versions in a bucket.', '# TYPE s3_bucket_objects gauge', ...usage.map(({ name, objects }) => `s3_bucket_objects{bucket="${name}"} ${objects}`));

@@ -3,14 +3,17 @@ import type { RequestContext } from './context.js';
 import { createWriteKey, encryptionHeaders, openKey, requestedEncryption } from './encryption.js';
 import { expirationHeader } from './lifecycle-rules.js';
 import {
-  assertSized, authorizeWrite, checksumHeaders, effectiveLock, metadataHeaders, optional, requestedChecksum, requestedLock, requestedMetadata,
+  assertSized, authorizeWrite, checksumHeaders, effectiveLock, optional, requestedChecksum, requestedLock, requestedMetadata,
   requestedStorageClass, requestedTags, validatorHeaders, versionHeader, writtenVersion,
 } from './object-options.js';
 import { assertNotArchived, findObject, openForReading, requestedVersion, sendData } from './reading.js';
+import { authorizeReplica, replicaIdentity } from './replicas.js';
 import { validateKey } from './validation.js';
 import type { ChecksumAlgorithm } from '../protocol/checksums.js';
 import { byteRange, deleteConditions, quoteEtag, readConditions, writeConditions, type ByteRange } from '../protocol/conditions.js';
 import { S3Error } from '../protocol/errors.js';
+import { metadataHeaders } from '../protocol/object-headers.js';
+import { replicationStatus } from '../storage/replication.js';
 import type { BucketInfo, ObjectPart, ObjectVersion, OpenObject } from '../storage/types.js';
 
 const overrides: Readonly<Record<string, string>> = {
@@ -45,6 +48,7 @@ export async function objectHeaders(context: RequestContext, bucket: BucketInfo,
     ...versionHeader(bucket, info.versionId), ...expirationHeader(bucket, info),
     ...(info.storageClass === 'STANDARD' ? {} : { 'x-amz-storage-class': info.storageClass }),
     ...(info.restore && info.restore.expires > Date.now() ? { 'x-amz-restore': `ongoing-request="false", expiry-date="${new Date(info.restore.expires).toUTCString()}"` } : {}),
+    ...optional('x-amz-replication-status', replicationStatus(info)),
     ...(tagCount && await context.isAllowed({ action: 's3:GetObjectTagging', bucket, key, object: info }) ? { 'x-amz-tagging-count': tagCount } : {}),
     ...(info.retention && await lockAction('s3:GetObjectRetention') ? {
       'x-amz-object-lock-mode': info.retention.mode, 'x-amz-object-lock-retain-until-date': new Date(info.retention.until).toISOString(),
@@ -140,14 +144,16 @@ export async function putObject(context: RequestContext): Promise<void> {
   const [tags, requested, storageClass, conditions] = [
     requestedTags(context), requestedLock(context, bucket), requestedStorageClass(context), writeConditions(context.headers)];
   const metadata = requestedMetadata(context);
-  await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
+  const replica = replicaIdentity(context);
+  if (replica) await authorizeReplica(context, bucket, key, { tags, access });
+  else await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
   const algorithm: ChecksumAlgorithm = requestedChecksum(context) ?? 'crc64nvme';
   const writeKey = await createWriteKey(context, requestedEncryption(context, bucket), bucket.name, key);
   const body = context.body({ algorithms: [algorithm], etag: true });
   assertSized(context, body);
   const stored = await context.store.putObject({
     bucket: bucket.name, key, metadata, owner: access.owner, ...optional('acl', access.acl), ...optional('storageClass', storageClass),
-    ...optional('tags', tags), ...effectiveLock(bucket, requested), conditions, ...writeKey, checksum: algorithm,
+    ...optional('tags', tags), ...effectiveLock(bucket, requested), conditions, ...writeKey, checksum: algorithm, ...optional('replica', replica),
     ...context.origin(bucket, 'ObjectCreated:Put'),
   }, body);
   context.logged.versionId = stored.versionId;
@@ -164,12 +170,13 @@ export async function deleteObject(context: RequestContext): Promise<void> {
   const key = context.key!;
   validateKey(key);
   const versionId = requestedVersion(context);
-  await context.authorize({ action: versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key });
+  const replica = versionId === undefined ? replicaIdentity(context) : undefined;
+  await context.authorize({ action: replica ? 's3:ReplicateDelete' : versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key });
   const conditions = deleteConditions(context.headers);
   if (conditions.ifMatch !== undefined) await context.authorize({ action: 's3:GetObject', bucket, key });
   const result = await context.store.deleteObject({
     bucket: bucket.name, key, versionId, owner: writerId(context, bucket), conditions, bypassGovernance: await governanceBypass(context, bucket, key),
-    ...context.origin(bucket, 'ObjectRemoved'),
+    ...optional('replica', replica), ...context.origin(bucket, 'ObjectRemoved'),
   });
   context.logged.versionId = result.versionId!;
   context.respond(204, {

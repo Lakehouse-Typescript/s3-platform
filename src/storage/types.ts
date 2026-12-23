@@ -88,6 +88,25 @@ export interface RestoreStatus {
   readonly requestedAt: number;
 }
 
+/** How far a version has come on its way to one replication destination. */
+export interface ReplicationState {
+  /** A failed version is tried again later. */
+  readonly status: 'PENDING' | 'COMPLETED' | 'FAILED';
+  /** The last job for the version, while one is waiting. */
+  readonly job?: string;
+  /** The version ID at the destination, once the data is there. */
+  readonly versionId?: string;
+}
+
+/** The attributes of a version that can change, and whose changes are replicated. */
+export type ReplicatedAttribute = 'tags' | 'retention' | 'legalHold';
+
+/** Marks a version that comes from another server. It takes its place in the history of the key by its version ID. */
+export interface ReplicaIdentity {
+  readonly versionId: string;
+  readonly lastModified: number;
+}
+
 /** What a version has besides its data. */
 export interface ObjectAttributes {
   readonly metadata: ObjectMetadata;
@@ -118,6 +137,12 @@ export interface ObjectVersion extends ObjectAttributes {
   readonly checksumType?: ChecksumType;
   /** Set for objects that were created by a multipart upload. */
   readonly partCount?: number;
+  /** Whether replication brought the version here. */
+  readonly replica?: boolean;
+  /** Where replication takes the version, by the ARN of the destination. */
+  readonly replication?: Readonly<Record<string, ReplicationState>>;
+  /** When attributes were changed after the version was written. Two servers use it to agree on the last change. */
+  readonly changed?: Readonly<Partial<Record<ReplicatedAttribute, number>>>;
 }
 
 /** Changes to a version. Null removes a value, and what is missing stays as it is. */
@@ -134,6 +159,8 @@ export interface ObjectChange {
 export interface UpdateObjectOptions {
   readonly bypassGovernance?: boolean;
   readonly origin?: ChangeOrigin;
+  /** For a change that comes from another server: when it was made there. It has no effect after a later change. */
+  readonly replicatedAt?: number;
 }
 
 /** Names an object, or one of its versions. */
@@ -168,6 +195,7 @@ export interface PutObjectInput extends NewObjectAttributes {
   readonly dataKey?: Uint8Array;
   readonly checksum?: ChecksumAlgorithm;
   readonly origin?: ChangeOrigin;
+  readonly replica?: ReplicaIdentity;
 }
 
 /** A new object with the data of another one. */
@@ -182,6 +210,10 @@ export interface DeleteObjectInput extends ObjectAddress {
   readonly origin?: ChangeOrigin;
   /** The account recorded as the owner of a new delete marker. */
   readonly owner: string;
+  /** For a delete marker that comes from another server. */
+  readonly replica?: ReplicaIdentity;
+  /** False for a delete marker that replication leaves alone, such as those of lifecycle rules. */
+  readonly replicate?: boolean;
 }
 
 /** What a deletion did. */
@@ -218,6 +250,7 @@ export interface CreateUploadInput extends NewObjectAttributes {
   readonly initiator: string;
   readonly checksumAlgorithm?: ChecksumAlgorithm;
   readonly checksumType?: ChecksumType;
+  readonly replica?: ReplicaIdentity;
 }
 
 /** An unfinished multipart upload. */
@@ -230,6 +263,7 @@ export interface MultipartUploadInfo extends ObjectAttributes {
   readonly checksumType?: ChecksumType;
   /** Whether the client chose the checksum algorithm itself. */
   readonly checksumRequested?: boolean;
+  readonly replica?: ReplicaIdentity;
 }
 
 /** Names a multipart upload. */

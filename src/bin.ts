@@ -20,6 +20,19 @@ async function verify(options: CommandOptions): Promise<void> {
   } finally { await store.close(); }
 }
 
+async function resync(options: CommandOptions): Promise<void> {
+  const bucket = options.text('bucket');
+  if (bucket === undefined) throw new Error('Name the bucket with --bucket');
+  const store = await FileObjectStore.open({ directory: options.text('data-dir') ?? './data', onError: report });
+  try {
+    const targets = await store.replicateAgain(bucket);
+    if (!targets.length) throw new Error(`Bucket ${bucket} has no enabled replication rules`);
+    console.log(`The server sends all versions in ${bucket} to ${targets.join(' and ')}`);
+  } finally { await store.close(); }
+}
+
+const commands: Readonly<Record<string, (options: CommandOptions) => Promise<void>>> = { serve, verify, resync };
+
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
   if (command === undefined || command === '--help' || command === '-h') { console.log(usage); return; }
@@ -29,10 +42,11 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'generate-key') { console.log(JSON.stringify({ [managedKeyId]: randomBytes(32).toString('base64') }, null, 2)); return; }
-  if (command !== 'serve' && command !== 'verify') throw new Error('Unknown command. Run s3-platform --help for usage');
+  const run = Object.hasOwn(commands, command) ? commands[command] : undefined;
+  if (!run) throw new Error('Unknown command. Run s3-platform --help for usage');
   const options = new CommandOptions(args, process.env);
   if (options.help) { console.log(usage); return; }
-  await (command === 'serve' ? serve(options) : verify(options));
+  await run(options);
 }
 
 void main().catch((error: unknown) => {

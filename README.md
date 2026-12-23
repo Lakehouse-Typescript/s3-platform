@@ -96,6 +96,38 @@ s3-platform serve --encryption-keys-file keys.json
 
 Clients can now ask for `AES256` or `aws:kms`, per object or as the default of a bucket. Each object gets its own key, and the keys in the file wrap those. Keep the file apart from your backups, because encrypted objects cannot be read without it. Keys that clients send themselves (SSE-C) work without the file, but only over TLS.
 
+## Replication
+
+Buckets can send their versions to other servers, with the replication rules of S3. Two servers that replicate to each other both take writes, and in the end agree on every version and on the current one.
+
+List the destinations in a file for `--replication-targets-file` that only you can read. The bucket has the same name there, unless `bucket` says otherwise:
+
+```json
+{
+  "arn:aws:s3:::*": { "endpoint": "https://second.example.com:9000", "accessKeyId": "REPLICAKEY", "secretAccessKey": "a-long-random-secret" }
+}
+```
+
+Turn on versioning for the bucket on both servers, and add a rule on each server that takes writes:
+
+```sh
+aws s3api put-bucket-replication --bucket lakehouse --replication-configuration '{
+  "Role": "arn:aws:iam::000000000000:role/replication",
+  "Rules": [{ "ID": "all", "Priority": 1, "Status": "Enabled", "Filter": { "Prefix": "" },
+    "DeleteMarkerReplication": { "Status": "Enabled" }, "ExistingObjectReplication": { "Status": "Enabled" },
+    "SourceSelectionCriteria": { "ReplicaModifications": { "Status": "Enabled" } }, "Destination": { "Bucket": "arn:aws:s3:::lakehouse" } }]
+}'
+```
+
+- **What arrives.** Data, metadata, tags, locks, delete markers and later changes to tags and locks. Between s3-platform servers, version IDs, times, entity tags and checksums stay the same. Other S3 servers get the versions of an object in the same order, under IDs of their own, and may get one twice after a crash.
+- **What does not.** Bucket settings, ACLs, and versions that somebody deletes for good. As in AWS, replicas are not sent on to a third server. Set up lifecycle rules on each server.
+- **When.** A version is queued in the same transaction that creates it and usually arrives in less than a second. The writer does not wait for that. If a machine is lost for good, so is what was still in its queue.
+- **Failures.** While a destination is away, versions wait. If it refuses one, the others go on and that one is tried again, at least once an hour. `x-amz-replication-status` shows the state of a version. `/metrics` counts the waiting and refused ones, and how long the first has been waiting.
+- **A new machine.** `s3-platform resync --bucket lakehouse` sends everything again that the destination does not have, also replicas. To replace a lost server, start an empty one with the same buckets and run this on the other server.
+- **Permissions.** The access key needs `s3:GetBucketVersioning`, `s3:GetObjectVersion`, `s3:ReplicateObject`, `s3:ReplicateDelete` and `s3:ReplicateTags` at the destination. Other S3 servers want the permissions for ordinary writes instead. The role in the rule is stored, but means nothing here. If several accounts share a server, each target lists the `accounts` that may use it.
+
+For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
+
 ## Library
 
 ```ts
@@ -115,7 +147,7 @@ process.once('SIGTERM', () => server.close(() => void store.close()));
 
 - To look up keys elsewhere, pass your own `resolveCredential`. It may be asynchronous. `authorize` adds a last check to every S3 request.
 - `createS3RequestHandler` gives a handler for a server that you already have, and `attachS3Handler` connects it.
-- `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher` and `LifecycleWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event.
+- `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher`, `Replicator` and `LifecycleWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event. The replicator goes into `replicationTargets`.
 - `ObjectStore` is the interface to implement for another kind of storage.
 
 The store also works without HTTP. Failures are `S3Error` objects with the S3 error code in `code`.
@@ -178,7 +210,7 @@ Four virtual cores, shared with the load generator, one local ext4 disk, Node.js
 
 ## Limits
 
-- One machine. There is no replication and no erasure coding. Use redundant disks and backups.
+- Each server holds all of its data on one machine. There is no cluster and no erasure coding. Use redundant disks, and [replication](#replication) for a second copy. It is asynchronous, so conditions such as `If-None-Match` hold on one server and not across two.
 - Accounts, keys and roles come from a file or from your code. There is no IAM API to change them.
 - No S3 Select. [More details](docs/compatibility.md).
 

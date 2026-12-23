@@ -8,6 +8,7 @@ import { loggingXml, parseLogging, type LoggingConfiguration } from './logging-c
 import { notificationXml, parseNotification } from './notification-config.js';
 import { parseTagging, taggingXml } from './object-config.js';
 import { retentionMode } from './object-options.js';
+import { parseReplication, replicationXml } from './replication-config.js';
 import { parseWebsite, websiteXml, type WebsiteConfiguration } from './website.js';
 import { isPublicAcl, privateAcl } from '../iam/acl.js';
 import type { BucketAction } from '../iam/actions.js';
@@ -16,7 +17,9 @@ import { managedKeyId } from '../crypto/key-provider.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
 import { childBoolean, childElement, childElements, childInteger, childText, parseXml, type XmlNode } from '../protocol/xml-input.js';
+import { replicaHeaders } from '../protocol/replica-headers.js';
 import type { NotificationConfiguration } from '../storage/notifications.js';
+import type { ReplicationConfiguration } from '../storage/replication.js';
 import type { BucketInfo, ObjectLockSettings } from '../storage/types.js';
 
 type Handler = (context: RequestContext) => Promise<void>;
@@ -169,6 +172,12 @@ export const logging = setting<LoggingConfiguration>({
   parse: parseLogging, render: loggingXml, missing: () => '',
 });
 
+export const replication = setting<ReplicationConfiguration>({
+  name: 'replication', root: 'ReplicationConfiguration', read: 's3:GetReplicationConfiguration', write: 's3:PutReplicationConfiguration',
+  parse: parseReplication, render: replicationXml,
+  missing: missingError('ReplicationConfigurationNotFoundError', 'The replication configuration was not found'),
+});
+
 export const website = setting<WebsiteConfiguration>({
   name: 'website', root: 'WebsiteConfiguration', read: 's3:GetBucketWebsite', write: 's3:PutBucketWebsite', parse: parseWebsite, render: websiteXml,
   missing: missingError('NoSuchWebsiteConfiguration', 'The specified bucket does not have a website configuration'),
@@ -241,7 +250,7 @@ export async function getBucketPolicyStatus(context: RequestContext): Promise<vo
 
 export async function getBucketVersioning(context: RequestContext): Promise<void> {
   const bucket = await admit(context, 's3:GetBucketVersioning');
-  context.respondXml('VersioningConfiguration', xmlOptional('Status', bucket.versioning));
+  context.respondXml('VersioningConfiguration', xmlOptional('Status', bucket.versioning), { [replicaHeaders.accepted]: 'accepted' });
 }
 
 export async function putBucketVersioning(context: RequestContext): Promise<void> {
@@ -288,11 +297,6 @@ export async function putObjectLockConfiguration(context: RequestContext): Promi
 export async function getAccelerate(context: RequestContext): Promise<void> {
   await admit(context, 's3:GetAccelerateConfiguration');
   context.respondXml('AccelerateConfiguration', '');
-}
-
-export async function getReplication(context: RequestContext): Promise<void> {
-  await admit(context, 's3:GetReplicationConfiguration');
-  throw new S3Error('ReplicationConfigurationNotFoundError', 'The replication configuration was not found');
 }
 
 export function emptyConfigurationList(action: BucketAction, root: string): Handler {

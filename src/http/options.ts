@@ -5,6 +5,7 @@ import type { SessionIssuer } from '../iam/sessions.js';
 import type { AccessCredential } from '../iam/static.js';
 import type { SignatureOptions } from '../protocol/sigv4.js';
 import type { EventTargets } from '../storage/notifications.js';
+import type { ReplicationTargets } from '../storage/replication.js';
 import type { ObjectStore } from '../storage/types.js';
 
 /** What the authorize option gets to decide on. */
@@ -120,6 +121,8 @@ export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly maximumObjectBytes?: number;
   /** Destinations that bucket notifications may name, by ARN. */
   readonly eventTargets?: EventTargets;
+  /** Destinations that replication rules may name. Usually a Replicator. */
+  readonly replicationTargets?: ReplicationTargets;
   readonly onError?: (error: unknown, requestId: string) => void;
   readonly onRequest?: (record: RequestRecord) => void;
   readonly onEvent?: (event: ObjectEvent) => void;

@@ -10,9 +10,12 @@ import { AccessLogWriter } from '../services/access-logs.js';
 import { EventDispatcher, type EventTarget } from '../services/events.js';
 import { LifecycleWorker } from '../services/lifecycle.js';
 import { Metrics } from '../services/metrics.js';
+import { Replicator, type ReplicationTarget } from '../services/replication.js';
 import { FileObjectStore } from '../storage/file-store.js';
 import type { EventTargets } from '../storage/notifications.js';
-import { loadEventTargets, loadListener, loadServerOptions, type CommandOptions, type Listener } from './configuration.js';
+import {
+  loadAuthenticator, loadEventTargets, loadListener, loadReplicationTargets, loadServerOptions, type CommandOptions, type Listener,
+} from './configuration.js';
 import { PoolConnection, WorkerPool } from './worker-pool.js';
 
 export function report(error: unknown): void {
@@ -45,6 +48,7 @@ interface Configuration {
   readonly settings: Omit<S3ServerOptions, 'store'>;
   readonly targets: Readonly<Record<string, EventTarget>> | undefined;
   readonly eventTargets: EventTargets | undefined;
+  readonly replicationTargets: Readonly<Record<string, ReplicationTarget>> | undefined;
   readonly directory: string;
   readonly workers: number;
   readonly adminPort: number | undefined;
@@ -61,10 +65,11 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
   };
   const workers = options.number('workers', 1, 256) ?? 1;
   if (!Number.isInteger(workers)) throw new Error('--workers must be a whole number');
-  const targets = await loadEventTargets(options);
+  const [targets, authenticator] = [await loadEventTargets(options), await loadAuthenticator(options, process.env)];
   return {
-    listener: await loadListener(options), settings: await loadServerOptions(options, process.env),
+    listener: await loadListener(options), settings: await loadServerOptions(options, authenticator),
     targets, eventTargets: targets && { has: (arn) => Object.hasOwn(targets, arn) },
+    replicationTargets: await loadReplicationTargets(options, authenticator),
     directory: options.text('data-dir') ?? './data', workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
     lifecycleIntervalMs: milliseconds('lifecycle-interval'), lifecycleDayMs: milliseconds('lifecycle-day'), accessLogIntervalMs: milliseconds('access-log-interval'),
   };
@@ -83,6 +88,10 @@ async function stopAll(steps: readonly (() => Promise<void>)[]): Promise<void> {
   for (const step of steps) try { await step(); } catch (error) { report(error); process.exitCode = 1; }
 }
 
+function createReplicator({ replicationTargets: targets, settings: { keyProvider } }: Configuration, store: FileObjectStore): Replicator | undefined {
+  return targets && new Replicator({ store, targets, onError: report, ...(keyProvider ? { keyProvider } : {}) });
+}
+
 /** Answers S3 requests, and writes the access logs of the buckets they were for. */
 class Endpoint implements Service {
   readonly metrics = new Metrics();
@@ -91,7 +100,7 @@ class Endpoint implements Service {
   private readonly handler: ReturnType<typeof createS3RequestHandler>;
   private readonly accessLogs: AccessLogWriter;
 
-  constructor(private readonly configuration: Configuration, store: FileObjectStore, onEvent: () => void) {
+  constructor(private readonly configuration: Configuration, store: FileObjectStore, onEvent: () => void, replicationTargets?: Replicator) {
     const { listener, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
     const limits = { maxHeaderSize: 65_536 };
     this.server = listener.tls ? createTlsServer({ ...limits, ...listener.tls }) : createServer(limits);
@@ -101,7 +110,8 @@ class Endpoint implements Service {
       ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
     });
     this.handler = createS3RequestHandler({
-      ...settings, store, ...(eventTargets ? { eventTargets, onEvent } : {}),
+      ...settings, store, ...(eventTargets ? { eventTargets } : {}), ...(replicationTargets ? { replicationTargets } : {}),
+      ...(eventTargets || replicationTargets ? { onEvent } : {}),
       onRequest: (record) => {
         this.metrics.record(record);
         this.accessLogs.record(record);
@@ -131,12 +141,14 @@ class Endpoint implements Service {
 class AdminServer implements Service {
   private readonly server: Server;
 
-  constructor(private readonly configuration: Configuration, store: FileObjectStore, check: () => Promise<unknown>, metrics: () => Promise<Metrics>) {
+  constructor(
+    private readonly configuration: Configuration, store: FileObjectStore, check: () => Promise<unknown>, metrics: () => Promise<Metrics>, replicator?: Replicator,
+  ) {
     this.server = createServer((request, response) => {
       void (async () => {
         const path = request.url?.replace(/\?.*$/u, '');
         if (path === '/health') { await store.check(); await check(); response.setHeader('content-type', 'text/plain').end('ok\n'); }
-        else if (path === '/metrics') { const text = await (await metrics()).render(store); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
+        else if (path === '/metrics') { const text = await (await metrics()).render(store, replicator?.progress()); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
         else { response.statusCode = 404; response.end('Not found\n'); }
       })().catch((error: unknown) => { report(error); response.statusCode = 503; response.end('failed\n'); });
     });
@@ -177,7 +189,8 @@ async function serveAsWorker(configuration: Configuration): Promise<void> {
   try {
     const store = await FileObjectStore.open({ directory: configuration.directory, onError: report });
     const pool = new PoolConnection();
-    const endpoint = new Endpoint(configuration, store, () => { pool.event(); });
+    // The main process sends the replicas. This one only has to know the destinations.
+    const endpoint = new Endpoint(configuration, store, () => { pool.event(); }, createReplicator(configuration, store));
     pool.listen({ check: () => store.check(), metrics: () => endpoint.metrics.snapshot() },
       () => stopAll([() => endpoint.stop(), () => store.close()]), () => { endpoint.force(); });
     await endpoint.start();
@@ -192,7 +205,8 @@ async function serveAsWorker(configuration: Configuration): Promise<void> {
 async function serveWithStore(configuration: Configuration, store: FileObjectStore): Promise<void> {
   const { listener, settings, targets, eventTargets, workers, lifecycleIntervalMs, lifecycleDayMs } = configuration;
   const events = targets ? new EventDispatcher({ store, region: settings.region, targets, onError: report }) : undefined;
-  const onEvent = () => events?.wake();
+  const replicator = createReplicator(configuration, store);
+  const onEvent = () => { events?.wake(); replicator?.wake(); };
   const lifecycle = new LifecycleWorker({
     store, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(lifecycleIntervalMs === undefined ? {} : { intervalMs: lifecycleIntervalMs }),
     ...(lifecycleDayMs === undefined ? {} : { dayMs: lifecycleDayMs }),
@@ -203,15 +217,15 @@ async function serveWithStore(configuration: Configuration, store: FileObjectSto
   if (workers > 1) {
     const pool = new WorkerPool({ count: workers, onEvent, onError: report });
     front = { start: async () => { address = await pool.start(); }, stop: () => pool.stop(), force: () => { pool.force(); } };
-    admin = new AdminServer(configuration, store, () => pool.query('check'), async () => Metrics.merge(await pool.query('metrics')));
+    admin = new AdminServer(configuration, store, () => pool.query('check'), async () => Metrics.merge(await pool.query('metrics')), replicator);
   } else {
-    const endpoint = new Endpoint(configuration, store, onEvent);
+    const endpoint = new Endpoint(configuration, store, onEvent, replicator);
     front = { start: async () => { await endpoint.start(); address = endpoint.address; }, stop: () => endpoint.stop(), force: () => { endpoint.force(); } };
-    admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(endpoint.metrics));
+    admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(endpoint.metrics), replicator);
   }
   const background: Service = {
-    start: () => { events?.start(); lifecycle.start(); },
-    stop: () => stopAll([() => lifecycle.stop(), () => events?.stop() ?? Promise.resolve()]),
+    start: () => { events?.start(); replicator?.start(); lifecycle.start(); },
+    stop: () => stopAll([() => lifecycle.stop(), ...[events, replicator].map((service) => async () => { await service?.stop(); })]),
   };
   await run(store, [front, background, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
 }

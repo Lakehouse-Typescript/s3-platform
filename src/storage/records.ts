@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import type { Checksums, ChecksumType } from '../protocol/checksums.js';
 import { S3Error } from '../protocol/errors.js';
-import type { BucketInfo, MultipartUploadInfo, ObjectAttributes, ObjectLockSettings, ObjectVersion, VersioningStatus } from './types.js';
+import type {
+  BucketInfo, MultipartUploadInfo, ObjectAttributes, ObjectLockSettings, ObjectVersion, ReplicatedAttribute, ReplicationState, VersioningStatus,
+} from './types.js';
 
 export type Row = Record<string, string | number | bigint | Uint8Array | null>;
 
@@ -19,13 +21,16 @@ export interface StoredInfo extends Omit<ObjectAttributes, 'owner' | 'storageCla
   readonly checksums?: Checksums;
   readonly checksumType?: ChecksumType;
   readonly partCount?: number;
+  readonly replica?: boolean;
+  readonly replication?: Readonly<Record<string, ReplicationState>>;
+  readonly changed?: Readonly<Partial<Record<ReplicatedAttribute, number>>>;
 }
 
 export const nullVersion = 'null';
 
 /** Version and upload IDs start with their sequence number, so finding or sorting by one needs no extra index. */
-export function sequencedId(sequence: number): string {
-  return sequence.toString(16).padStart(14, '0') + randomBytes(9).toString('hex');
+export function sequencedId(sequence: number, ending = randomBytes(9).toString('hex')): string {
+  return sequence.toString(16).padStart(14, '0') + ending;
 }
 
 export function idSequence(id: string): number | undefined {
@@ -39,6 +44,12 @@ export function versionSequence(versionId: string): number {
   }
   return sequence;
 }
+
+/**
+ * How far below the sequence number in its ID a version can be. Two servers that replicate to each other
+ * may give out the same number, and then one of the two versions moves down.
+ */
+export const sequenceSlack = 999;
 
 let lastSequence = 0;
 

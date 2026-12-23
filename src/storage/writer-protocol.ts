@@ -2,9 +2,10 @@ import type { ChecksumAlgorithm, Checksums, ChecksumType } from '../protocol/che
 import type { WriteConditions } from '../protocol/conditions.js';
 import { isS3ErrorCode, S3Error } from '../protocol/errors.js';
 import type { StagedBlob } from './records.js';
+import type { ReplicationResult, ReplicationScan } from './replication.js';
 import type {
   BucketChange, BucketInfo, ChangeOrigin, CompletedPart, CompleteUploadInput, CreateBucketInput, DeleteObjectInput, DeleteObjectResult,
-  MultipartUploadInfo, ObjectAddress, ObjectAttributes, ObjectChange, ObjectVersion, PartInfo, UpdateObjectOptions, UploadAddress,
+  MultipartUploadInfo, ObjectAddress, ObjectAttributes, ObjectChange, ObjectVersion, PartInfo, ReplicaIdentity, UpdateObjectOptions, UploadAddress,
 } from './types.js';
 
 export interface PublishInput {
@@ -18,11 +19,21 @@ export interface PublishInput {
   readonly blob: StagedBlob;
   readonly conditions: WriteConditions;
   readonly origin?: ChangeOrigin;
+  readonly replica?: ReplicaIdentity;
 }
 
 export interface PublishPartInput extends UploadAddress {
   readonly part: Omit<PartInfo, 'lastModified'>;
   readonly blob: StagedBlob;
+}
+
+/** Versions that a search for existing ones has found, and where it goes on. Without a next position it is over. */
+export interface ExistingVersions {
+  readonly target: string;
+  readonly bucket: string;
+  readonly versions: readonly { readonly key: string; readonly versionId: string }[];
+  readonly verify?: boolean;
+  readonly next?: ReplicationScan;
 }
 
 interface Commands {
@@ -38,6 +49,9 @@ interface Commands {
   abortUpload: { args: UploadAddress; result: void };
   putDocument: { args: { kind: string; name: string; value: string; revision?: number }; result: number };
   deleteDocument: { args: { kind: string; name: string }; result: boolean };
+  settleReplication: { args: { target: string; name: string; result: ReplicationResult }; result: void };
+  resumeReplication: { args: { target: string; name: string }; result: void };
+  queueReplication: { args: ExistingVersions; result: void };
   reserve: { args: { file: string; instance: string }; result: void };
   release: { args: { file: string }; result: void };
   lease: { args: { id: string; upload: string; instance: string }; result: void };
@@ -61,7 +75,7 @@ export type WriterMessage = {
  * or the garbage collector does the same work again. These commits skip the disk flush.
  */
 export const relaxedOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>([
-  'release', 'lease', 'endLease', 'recover', 'garbage', 'forget',
+  'release', 'lease', 'endLease', 'recover', 'garbage', 'forget', 'settleReplication', 'resumeReplication',
 ]);
 
 export interface SerializedError {

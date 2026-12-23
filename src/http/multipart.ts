@@ -8,6 +8,7 @@ import {
   assertSized, authorizeWrite, checksumHeaders, checksumXml, effectiveLock, optional, requestedChecksum, requestedChecksumType, requestedLock,
   requestedMetadata, requestedStorageClass, requestedTags, writtenVersion,
 } from './object-options.js';
+import { authorizeReplica, replicaIdentity } from './replicas.js';
 import { limitParameter, validateKey } from './validation.js';
 import { objectBody } from '../protocol/body.js';
 import { checksumAlgorithm, multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
@@ -39,7 +40,9 @@ export async function createMultipartUpload(context: RequestContext): Promise<vo
   const access = newObjectAccess(context, bucket);
   const [tags, requested, storageClass] = [requestedTags(context), requestedLock(context, bucket), requestedStorageClass(context)];
   const metadata = requestedMetadata(context);
-  await authorizeWrite(context, bucket, key, { tags, lock: requested, access });
+  const replica = replicaIdentity(context);
+  if (replica) await authorizeReplica(context, bucket, key, { tags, access });
+  else await authorizeWrite(context, bucket, key, { tags, lock: requested, access });
   const requestedAlgorithm = requestedChecksum(context, ['x-amz-checksum-algorithm']);
   const checksumType = requestedChecksumType(context);
   if (checksumType && !requestedAlgorithm) {
@@ -51,6 +54,7 @@ export async function createMultipartUpload(context: RequestContext): Promise<vo
     bucket: bucket.name, key, metadata, owner: access.owner, initiator: context.principal.account?.canonicalId ?? access.owner,
     ...optional('acl', access.acl), ...optional('storageClass', storageClass), ...optional('tags', tags), ...effectiveLock(bucket, requested),
     ...optional('encryption', writeKey?.encryption), ...optional('checksumAlgorithm', requestedAlgorithm), ...optional('checksumType', checksumType),
+    ...optional('replica', replica),
   });
   context.respondXml('InitiateMultipartUploadResult',
     xmlElement('Bucket', bucket.name) + xmlElement('Key', key) + xmlElement('UploadId', upload.uploadId), {
@@ -68,14 +72,21 @@ function partNumber(context: RequestContext): number {
   return Number(value);
 }
 
+/** The permission to bring replicas is only good for the uploads of replicas. */
+function assertReplicaUpload(context: RequestContext, upload: MultipartUploadInfo): void {
+  const replica = replicaIdentity(context);
+  if (replica && replica.versionId !== upload.replica?.versionId) throw new S3Error('AccessDenied', 'Access Denied');
+}
+
 export async function uploadPart(context: RequestContext): Promise<void> {
   if (context.option('x-amz-copy-source') !== undefined) return uploadPartCopy(context);
   const bucket = await context.bucket();
   const key = context.key!;
   const number = partNumber(context);
-  await context.authorize({ action: 's3:PutObject', bucket, key });
+  await context.authorize({ action: replicaIdentity(context) ? 's3:ReplicateObject' : 's3:PutObject', bucket, key });
   const address = { bucket: bucket.name, key, uploadId: uploadId(context) };
   const upload = await context.store.getUpload(address);
+  assertReplicaUpload(context, upload);
   const dataKey = await openKey(context, upload.encryption, bucket.name, key, 'upload');
   const algorithm = upload.checksumAlgorithm!;
   const declared = requestedChecksum(context);
@@ -152,9 +163,11 @@ export async function completeMultipartUpload(context: RequestContext): Promise<
   const bucket = await context.bucket();
   const key = context.key!;
   const conditions = writeConditions(context.headers);
-  await authorizeWrite(context, bucket, key, { replaces: conditions.ifMatch !== undefined });
+  if (replicaIdentity(context)) await authorizeReplica(context, bucket, key);
+  else await authorizeWrite(context, bucket, key, { replaces: conditions.ifMatch !== undefined });
   const address = { bucket: bucket.name, key, uploadId: uploadId(context) };
   const upload = await context.store.getUpload(address, { completed: true });
+  assertReplicaUpload(context, upload);
   if (upload.checksumRequested || context.option('x-amz-server-side-encryption-customer-algorithm') !== undefined) {
     await openKey(context, upload.encryption, bucket.name, key, 'upload');
   }
@@ -191,6 +204,10 @@ async function authorizeUpload(context: RequestContext, action: 's3:AbortMultipa
   const address = { bucket: bucket.name, key, uploadId: uploadId(context) };
   if (await context.isAllowed({ action, bucket, key })) return context.store.getUpload(address);
   const upload = await context.store.getUpload(address).catch(() => undefined);
+  if (upload && replicaIdentity(context) && await context.isAllowed({ action: 's3:ReplicateObject', bucket, key })) {
+    assertReplicaUpload(context, upload);
+    return upload;
+  }
   const own = upload && context.principal.type !== 'anonymous' && upload.initiator === context.principal.account?.canonicalId;
   if (own && context.principal.type === 'root' && !context.principal.sessionPolicies) return upload;
   throw new S3Error('AccessDenied', 'Access Denied');

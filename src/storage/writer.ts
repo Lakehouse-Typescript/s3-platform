@@ -8,17 +8,22 @@ import { assertNoMarker, assertWriteConditions, type WriteConditions } from '../
 import { S3Error } from '../protocol/errors.js';
 import { eventKind, matchingRules, type StoredEvent } from './notifications.js';
 import {
-  bucketFromRow, keyBytes, nextSequence, noSuchBucket, noSuchKey, noSuchUpload, noSuchVersion, nullVersion, sequencedId,
+  bucketFromRow, keyBytes, nextSequence, noSuchBucket, noSuchKey, noSuchUpload, noSuchVersion, nullVersion, sequencedId, sequenceSlack,
   uploadFromRow, versionFromRow, versionSequence, type Row, type StagedBlob, type StoredInfo,
 } from './records.js';
+import {
+  jobKind, queueName, refusedJobKind, replicationRule, replicationTargets, scanKind, type ReplicationConfiguration, type ReplicationJob,
+  type ReplicationResult, type ReplicationScan,
+} from './replication.js';
 import { metadataFile, prepareDatabase } from './schema.js';
 import { WriteTurn } from './write-turn.js';
 import type {
   BucketInfo, ChangeOrigin, CompleteUploadInput, DeleteObjectInput, DeleteObjectResult, MultipartUploadInfo, ObjectAddress, ObjectChange,
-  ObjectAttributes, ObjectVersion, PartInfo, Retention, UpdateObjectOptions, UploadAddress,
+  ObjectAttributes, ObjectVersion, PartInfo, ReplicaIdentity, ReplicatedAttribute, ReplicationState, Retention, UpdateObjectOptions, UploadAddress,
 } from './types.js';
 import {
-  relaxedOperations, serializeError, type PublishInput, type PublishPartInput, type SerializedError, type WriterMessage, type WriterReply,
+  relaxedOperations, serializeError, type ExistingVersions, type PublishInput, type PublishPartInput, type SerializedError, type WriterMessage,
+  type WriterReply,
 } from './writer-protocol.js';
 
 const objectColumns = 'bucket,key,seq,version,marker,modified,size,etag,owner,class,info,blob';
@@ -37,15 +42,23 @@ interface NewVersion {
   readonly checksums?: Checksums | undefined;
   readonly checksumType?: 'FULL_OBJECT' | 'COMPOSITE' | undefined;
   readonly partCount?: number;
+  readonly replica?: ReplicaIdentity | undefined;
+  /** False for a version that stays on this server. */
+  readonly replicate?: boolean | undefined;
 }
 
-function storedInfo(value: NewVersion): string {
+type ReplicationStates = Readonly<Record<string, ReplicationState>>;
+const replicatedAttributes: readonly ReplicatedAttribute[] = ['tags', 'retention', 'legalHold'];
+
+function storedInfo(value: NewVersion, replication?: ReplicationStates): string {
   const { owner: _owner, storageClass: _storageClass, ...attributes } = value.attributes;
   const info: StoredInfo = {
     ...attributes,
     ...(value.checksums ? { checksums: value.checksums } : {}),
     ...(value.checksumType ? { checksumType: value.checksumType } : {}),
     ...(value.partCount === undefined ? {} : { partCount: value.partCount }),
+    ...(value.replica ? { replica: true } : {}),
+    ...(replication ? { replication } : {}),
   };
   return JSON.stringify(info);
 }
@@ -152,6 +165,9 @@ export class MetadataWriter {
       case 'putDocument': return this.putDocument(message.args);
       case 'deleteDocument':
         return this.run('DELETE FROM documents WHERE kind=? AND name=?', message.args.kind, message.args.name) > 0;
+      case 'settleReplication': return this.settleReplication(message.args.target, message.args.name, message.args.result);
+      case 'resumeReplication': return this.resumeReplication(message.args.target, message.args.name);
+      case 'queueReplication': return this.queueReplication(message.args);
       case 'reserve': this.run('INSERT INTO pending(file,instance) VALUES(?,?)', message.args.file, message.args.instance); return;
       case 'release':
         // Only a file that was never published is still pending. A file whose publication was reported as failed may belong to an object.
@@ -217,8 +233,13 @@ export class MetadataWriter {
     }
     const configuration = Object.fromEntries(Object.entries({ ...info.configuration, ...change.configuration })
       .filter(([, value]) => value !== null && value !== undefined));
+    if (configuration.replication && versioning !== 'Enabled') {
+      throw new S3Error('InvalidBucketState', 'A replication configuration is present on this bucket, so the versioning state cannot be changed.');
+    }
     this.run('UPDATE buckets SET revision=?,info=? WHERE id=?', nextSequence(info.revision),
       JSON.stringify({ ...(versioning ? { versioning } : {}), ...(objectLock ? { objectLock } : {}), configuration }), id);
+    const { rules = [] } = change.configuration?.replication as ReplicationConfiguration | null | undefined ?? {};
+    for (const { enabled, existingObjects, destination } of rules) if (enabled && existingObjects) this.scan(destination.bucket, name, {});
   }
 
   private deleteBucket(name: string): void {
@@ -282,8 +303,9 @@ export class MetadataWriter {
     }
     const sequence = versionSequence(versionId);
     if (current.version === versionId) return { row: current, latest: true };
-    const row = this.row(`SELECT ${objectColumns} FROM versions WHERE bucket=? AND key=? AND seq=?`, bucket, key, sequence);
-    return row?.version === versionId ? { row, latest: false } : undefined;
+    const row = this.row(`SELECT ${objectColumns} FROM versions WHERE bucket=? AND key=? AND seq BETWEEN ? AND ? AND version=?`,
+      bucket, key, sequence - sequenceSlack, sequence, versionId);
+    return row && { row, latest: false };
   }
 
   private remove(bucket: number, key: Buffer, row: Row, latest: boolean): void {
@@ -300,6 +322,7 @@ export class MetadataWriter {
 
   /** Makes a new version current, archiving or replacing the previous one as the bucket's versioning state asks. */
   private publish(bucket: BucketRow, key: string, value: NewVersion): ObjectVersion {
+    if (value.replica) return this.publishReplica(bucket, key, value, value.replica);
     const bytes = keyBytes(key);
     const previous = this.current(bucket.id, bytes);
     const { versioning } = bucket.info;
@@ -313,17 +336,56 @@ export class MetadataWriter {
         if (row) this.remove(bucket.id, bytes, row, false);
       }
     }
-    const modified = Date.now();
     const version = versioning === 'Enabled' ? sequencedId(sequence) : null;
-    const storageClass = value.attributes.storageClass ?? 'STANDARD';
-    const info = storedInfo(value);
-    this.run(`INSERT INTO objects(${objectColumns}) VALUES(${placeholders})`, bucket.id, bytes, sequence, version, value.marker ? 1 : 0,
-      modified, value.size, value.etag, value.attributes.owner, storageClass, info, value.blob);
-    if (!value.marker) this.count(bucket.id, 1, value.size);
-    return {
-      ...JSON.parse(info) as StoredInfo, key, versionId: version ?? nullVersion, isLatest: true, deleteMarker: value.marker,
-      lastModified: modified, size: value.size, etag: value.etag, owner: value.attributes.owner, storageClass,
+    const replication = version === null || value.replicate === false ? undefined
+      : this.replicate(bucket, { ...value.attributes, key, versionId: version, deleteMarker: value.marker });
+    return this.insert(bucket.id, bytes, value, { sequence, version, modified: Date.now(), latest: true, replication });
+  }
+
+  private insert(bucket: number, key: Buffer, value: NewVersion, { sequence, version, modified, latest, replication }: {
+    readonly sequence: number; readonly version: string | null; readonly modified: number; readonly latest: boolean; readonly replication?: ReplicationStates | undefined;
+  }): ObjectVersion {
+    const row: Row = {
+      bucket, key, seq: sequence, version, marker: value.marker ? 1 : 0, modified, size: value.size, etag: value.etag, owner: value.attributes.owner,
+      class: value.attributes.storageClass ?? 'STANDARD', info: storedInfo(value, replication), blob: value.blob,
     };
+    this.run(`INSERT INTO ${latest ? 'objects' : 'versions'}(${objectColumns}) VALUES(${placeholders})`, ...Object.values(row));
+    if (!value.marker) this.count(bucket, 1, value.size);
+    return versionFromRow(row, latest);
+  }
+
+  // Replicas: versions that another server wrote
+
+  /** The version with the ID of a replica, which may arrive more than once. */
+  private known(bucket: BucketRow, key: string, replica: ReplicaIdentity | undefined): ObjectVersion | undefined {
+    if (!replica) return;
+    if (bucket.info.versioning !== 'Enabled') throw new S3Error('InvalidBucketState', 'A bucket that receives replicas needs versioning');
+    const found = this.find(bucket.id, keyBytes(key), replica.versionId);
+    return found && versionFromRow(found.row, found.latest, key);
+  }
+
+  /** Adds a replica at its place in the history of the key, which its version ID decides on every server alike. */
+  private publishReplica(bucket: BucketRow, key: string, value: NewVersion, { versionId, lastModified }: ReplicaIdentity): ObjectVersion {
+    const bytes = keyBytes(key);
+    const sequence = this.place(bucket.id, bytes, versionId);
+    const current = this.current(bucket.id, bytes);
+    const latest = !current || Number(current.seq) < sequence;
+    if (latest && current) this.archive(bucket.id, bytes);
+    return this.insert(bucket.id, bytes, value, { sequence, version: versionId, modified: lastModified, latest });
+  }
+
+  /** Finds a sequence number for a replica. If two servers gave out the same one, the higher version ID keeps it on both of them. */
+  private place(bucket: number, key: Buffer, versionId: string): number {
+    const sequence = versionSequence(versionId);
+    const at = (number: number) => this.row(`SELECT version FROM objects WHERE bucket=? AND key=? AND seq=?
+      UNION ALL SELECT version FROM versions WHERE bucket=? AND key=? AND seq=?`, bucket, key, number, bucket, key, number);
+    const other = at(sequence);
+    if (!other) return sequence;
+    let free = sequence - 1;
+    while (at(free)) free -= 1;
+    if (other.version === null || String(other.version) > versionId) return free;
+    for (const table of ['objects', 'versions']) this.run(`UPDATE ${table} SET seq=? WHERE bucket=? AND key=? AND seq=?`, free, bucket, key, sequence);
+    return sequence;
   }
 
   private assertConditions(bucket: number, key: string, conditions: WriteConditions): void {
@@ -334,14 +396,21 @@ export class MetadataWriter {
 
   private publishObject(input: PublishInput): ObjectVersion {
     const bucket = this.bucket(input.bucket);
+    const known = this.known(bucket, input.key, input.replica);
+    if (known) {
+      this.discard(this.adopt(input.blob));
+      return known;
+    }
     this.assertConditions(bucket.id, input.key, input.conditions);
     return this.announce(bucket, input.origin, this.publish(bucket, input.key, {
       attributes: input.attributes, marker: false, size: input.size, etag: input.etag, blob: this.adopt(input.blob),
-      checksums: input.checksums, checksumType: input.checksumType,
+      checksums: input.checksums, checksumType: input.checksumType, replica: input.replica,
     }));
   }
 
-  private updateObject({ address, change, bypassGovernance = false, origin }: { address: ObjectAddress; change: ObjectChange } & UpdateObjectOptions): ObjectVersion {
+  private updateObject({ address, change: requested, bypassGovernance = false, origin, replicatedAt }: {
+    address: ObjectAddress; change: ObjectChange;
+  } & UpdateObjectOptions): ObjectVersion {
     const bucket = this.bucket(address.bucket);
     const key = keyBytes(address.key);
     let found: { row: Row; latest: boolean } | undefined;
@@ -355,10 +424,19 @@ export class MetadataWriter {
       if (found.row.marker === 1) throw new S3Error('MethodNotAllowed', 'The specified method is not allowed against this resource.');
     }
     const version = versionFromRow(found.row, found.latest, address.key);
+    // Of the changes that two servers made to the same attribute, the last one counts on both of them.
+    const change = replicatedAt === undefined ? requested : Object.fromEntries(Object.entries(requested)
+      .filter(([name]) => (version.changed?.[name as ReplicatedAttribute] ?? 0) <= replicatedAt)) as ObjectChange;
+    const changed = replicatedAttributes.filter((name) => change[name] !== undefined);
+    if (replicatedAt !== undefined && !changed.length) return version;
     if (change.retention !== undefined) assertRetentionChange(version.retention, change.retention, bypassGovernance);
     const { storageClass, ...rest } = change;
-    const info = Object.fromEntries(Object.entries({ ...JSON.parse(String(found.row.info)) as object, ...rest })
-      .filter(([, value]) => value !== null && value !== undefined));
+    const replication = changed.length && replicatedAt === undefined ? this.replicateChange(bucket, version) : undefined;
+    const times = Object.fromEntries(changed.map((name) => [name, replicatedAt ?? Date.now()]));
+    const info = Object.fromEntries(Object.entries({
+      ...JSON.parse(String(found.row.info)) as object, ...rest, ...(replication ? { replication } : {}),
+      ...(replication || replicatedAt !== undefined ? { changed: { ...version.changed, ...times } } : {}),
+    }).filter(([, value]) => value !== null && value !== undefined));
     this.run(found.latest ? 'UPDATE objects SET info=?,class=? WHERE bucket=? AND key=? AND seq=?'
       : 'UPDATE versions SET info=?,class=? WHERE bucket=? AND key=? AND seq=?',
     JSON.stringify(info), storageClass ?? version.storageClass, bucket.id, key, found.row.seq!);
@@ -385,6 +463,8 @@ export class MetadataWriter {
 
   private deleteObject(input: DeleteObjectInput): DeleteObjectResult {
     const bucket = this.bucket(input.bucket);
+    const known = this.known(bucket, input.key, input.replica);
+    if (known) return { versionId: known.versionId, deleteMarker: known.deleteMarker, changed: false };
     const key = keyBytes(input.key);
     const conditions = input.conditions ?? {};
     const check = (row: Row | undefined) => row?.marker === 1 ? assertNoMarker(conditions) : assertWriteConditions(row &&
@@ -414,20 +494,122 @@ export class MetadataWriter {
     }
     const marker = this.publish(bucket, input.key, {
       attributes: { metadata: { userMetadata: {} }, owner: input.owner }, marker: true, size: 0, etag: '', blob: null,
+      replica: input.replica, replicate: input.replicate,
     });
     return this.announceDeletion(bucket, input, { versionId: marker.versionId, deleteMarker: true, changed: true });
   }
 
+  // Replication
+
+  /** Queues a version for the destinations that its bucket names, in the transaction that creates it. */
+  private replicate(bucket: BucketRow, version: Parameters<typeof replicationRule>[1] & Pick<ObjectVersion, 'versionId'>): ReplicationStates | undefined {
+    const targets = replicationTargets(bucket.info).filter((target) => replicationRule(bucket.info, version, target));
+    return targets.length ? Object.fromEntries(targets.map((target) => [target, this.queueVersion(bucket, version, target)])) : undefined;
+  }
+
+  /** Queues a changed version for the destinations that have it already or will get it. */
+  private replicateChange(bucket: BucketRow, version: ObjectVersion): ReplicationStates | undefined {
+    const states = version.replication ?? {};
+    const targets = replicationTargets(bucket.info).filter((target) => {
+      if (!version.replica) return states[target] !== undefined;
+      return replicationRule(bucket.info, version, target)?.replicaModifications;
+    });
+    return targets.length ? { ...states, ...Object.fromEntries(targets.map((target) => [target, this.queueVersion(bucket, version, target)])) } : undefined;
+  }
+
+  private queueVersion(
+    bucket: BucketRow, { key, versionId, replication }: Pick<ObjectVersion, 'key' | 'versionId' | 'replication'>, target: string, verify = false,
+  ): ReplicationState {
+    const id = this.enqueue(jobKind(target), { bucket: bucket.info.name, key, versionId, attempts: 0, ...(verify ? { verify } : {}) });
+    const sent = replication?.[target]?.versionId;
+    return { status: 'PENDING', job: id, ...(sent === undefined ? {} : { versionId: sent }) };
+  }
+
+  private setReplication({ row, latest }: { row: Row; latest: boolean }, target: string, state: ReplicationState | undefined): void {
+    const { replication, ...info } = JSON.parse(String(row.info)) as StoredInfo;
+    const { [target]: _previous, ...others } = replication ?? {};
+    const states = state ? { ...others, [target]: state } : others;
+    this.run(`UPDATE ${latest ? 'objects' : 'versions'} SET info=? WHERE bucket=? AND key=? AND seq=?`,
+      JSON.stringify({ ...info, ...(Object.keys(states).length ? { replication: states } : {}) }), row.bucket!, row.key!, row.seq!);
+  }
+
+  private versionOf({ bucket, key, versionId }: ReplicationJob): { row: Row; latest: boolean } | undefined {
+    const row = this.row('SELECT id FROM buckets WHERE name=?', bucket);
+    return row && this.find(Number(row.id), keyBytes(key), versionId);
+  }
+
+  private takeJob(kind: string, name: string): ReplicationJob | undefined {
+    const row = this.row('SELECT value FROM documents WHERE kind=? AND name=?', kind, name);
+    if (!row) return;
+    this.run('DELETE FROM documents WHERE kind=? AND name=?', kind, name);
+    const job = JSON.parse(String(row.value)) as ReplicationJob;
+    return { ...job, id: job.id ?? name };
+  }
+
+  /** Records what became of a job, and takes it out of the queue. */
+  private settleReplication(target: string, name: string, result: ReplicationResult): void {
+    const job = this.takeJob(jobKind(target), name);
+    if (!job) return;
+    if (result.status === 'FAILED') {
+      let due = Math.round(result.retryAt * 1000);
+      while (this.row('SELECT 1 FROM documents WHERE kind=? AND name=?', refusedJobKind(target), queueName(due))) due += 1;
+      this.run('INSERT INTO documents(kind,name,revision,value) VALUES(?,?,?,?)', refusedJobKind(target), queueName(due), due,
+        JSON.stringify({ ...job, attempts: job.attempts + 1 }));
+    }
+    const found = this.versionOf(job);
+    const state = found && (JSON.parse(String(found.row.info)) as StoredInfo).replication?.[target];
+    if (!state) return;
+    // The last job for a version decides about its state. The ones before it only tell that the data has arrived.
+    if (state.job !== job.id) {
+      if (result.status === 'COMPLETED') this.setReplication(found, target, { ...state, versionId: result.versionId });
+    } else if (result.status === 'DROPPED') this.setReplication(found, target, undefined);
+    else if (result.status === 'COMPLETED') this.setReplication(found, target, { status: 'COMPLETED', versionId: result.versionId });
+    else this.setReplication(found, target, { ...state, status: 'FAILED' });
+  }
+
+  /** Puts a refused job back at the end of the queue. */
+  private resumeReplication(target: string, name: string): void {
+    const job = this.takeJob(refusedJobKind(target), name);
+    if (job) this.enqueue(jobKind(target), job);
+  }
+
+  private scan(target: string, bucket: string, position: ReplicationScan): void {
+    this.run('INSERT OR REPLACE INTO documents(kind,name,revision,value) VALUES(?,?,?,?)', scanKind(target), bucket, nextSequence(), JSON.stringify(position));
+  }
+
+  /** Queues versions that were there before their rule, and remembers how far the search has come. */
+  private queueReplication({ target, bucket: name, versions, verify = false, next }: ExistingVersions): void {
+    if (next) this.scan(target, name, next);
+    else this.run('DELETE FROM documents WHERE kind=? AND name=?', scanKind(target), name);
+    if (!versions.length || !this.row('SELECT 1 FROM buckets WHERE name=?', name)) return;
+    const bucket = this.bucket(name);
+    for (const { key, versionId } of versions) {
+      const found = this.find(bucket.id, keyBytes(key), versionId);
+      if (!found) continue;
+      const version = versionFromRow(found.row, found.latest, key);
+      const done = version.replication?.[target];
+      // Replicas came from somewhere else. Only a destination that starts anew may need them.
+      if (!verify && (version.replica || done) || done?.status === 'PENDING' || !replicationRule(bucket.info, version, target)) continue;
+      this.setReplication(found, target, this.queueVersion(bucket, version, target, verify));
+    }
+  }
+
   // Events
+
+  /** Adds an entry to the end of a queue. */
+  private enqueue(kind: string, value: object): string {
+    const sequence = nextSequence(Number(this.row('SELECT max(name) AS last FROM documents WHERE kind=?', kind)?.last ?? 0));
+    const name = queueName(sequence);
+    this.run('INSERT INTO documents(kind,name,revision,value) VALUES(?,?,?,?)', kind, name, sequence, JSON.stringify(value));
+    return name;
+  }
 
   /** Keeps the events of a change until they are delivered. Being part of its transaction, neither exists without the other. */
   private record(bucket: BucketRow, origin: ChangeOrigin, name: string, key: string, version: Pick<StoredEvent, 'versionId' | 'size' | 'etag'>): void {
     for (const { id, target } of matchingRules(bucket.info, origin, name, key)) {
-      const kind = eventKind(target);
-      const sequence = nextSequence(Number(this.row('SELECT max(name) AS last FROM documents WHERE kind=?', kind)?.last ?? 0));
       const { events: _events, targets: _targets, ...request } = origin;
       const event: StoredEvent = { ...request, ...version, name, at: Date.now(), rule: id, bucket: bucket.info.name, bucketOwner: bucket.info.owner, key };
-      this.run('INSERT INTO documents(kind,name,revision,value) VALUES(?,?,?,?)', kind, String(sequence).padStart(17, '0'), sequence, JSON.stringify(event));
+      this.enqueue(eventKind(target), event);
     }
   }
 
@@ -524,6 +706,11 @@ export class MetadataWriter {
       if (existing?.partCount === parts.length) return existing;
       throw noSuchUpload(input.uploadId);
     }
+    const known = this.known(bucket, input.key, info.replica);
+    if (known) {
+      this.discardUpload(input.uploadId);
+      return known;
+    }
     this.assertConditions(bucket.id, input.key, input.conditions ?? {});
     const size = parts.reduce((total, part) => total + part.size, 0);
     if (input.expectedSize !== undefined && input.expectedSize !== size) {
@@ -544,10 +731,10 @@ export class MetadataWriter {
     }
     this.run('UPDATE uploads SET state=1 WHERE id=?', input.uploadId);
     const { uploadId: _uploadId, key: _key, initiatedAt: _at, initiator: _by, checksumAlgorithm: _alg, checksumType: _type,
-      checksumRequested: _requested, ...attributes } = info;
+      checksumRequested: _requested, replica, ...attributes } = info;
     return this.announce(bucket, input.origin, this.publish(bucket, input.key, {
       attributes, marker: false, size, etag, blob: 'u:' + input.uploadId, partCount: parts.length,
-      checksums: value === undefined ? undefined : { [algorithm]: value }, checksumType: value === undefined ? undefined : type,
+      checksums: value === undefined ? undefined : { [algorithm]: value }, checksumType: value === undefined ? undefined : type, replica,
     }));
   }
 

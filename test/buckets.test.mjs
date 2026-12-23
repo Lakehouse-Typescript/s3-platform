@@ -227,7 +227,7 @@ test('settings the server lacks read as unset and refuse changes', async () => {
     assert.equal((await s3.run(`ListBucket${name}Configurations`, { Bucket })).IsTruncated, false, name);
     await assert.rejects(s3.run(`GetBucket${name}Configuration`, { Bucket, Id: 'x' }), fails(404, 'NoSuchConfiguration'), name);
   }
-  for (const query of ['accelerate', 'analytics', 'intelligent-tiering', 'inventory', 'metrics', 'replication']) {
+  for (const query of ['accelerate', 'analytics', 'intelligent-tiering', 'inventory', 'metrics']) {
     assert.equal(errorCode((await s3.raw('PUT', `/${Bucket}?${query}`)).text), 'NotImplemented', query);
   }
   assert.equal(errorCode((await s3.raw('PATCH', `/${Bucket}`)).text), 'MethodNotAllowed');

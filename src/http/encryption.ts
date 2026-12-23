@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { RequestContext, ServerSettings } from './context.js';
 import { managedKeyId, unwrapKey, wrapKey } from '../crypto/key-provider.js';
+import { keyBinding, openManagedKey } from '../crypto/managed-keys.js';
 import { S3Error } from '../protocol/errors.js';
 import type { BucketInfo, SealedKey } from '../storage/types.js';
 
@@ -47,9 +48,6 @@ function customerKey(context: RequestContext, base: string): CustomerKey | undef
   }
   return { key, md5 };
 }
-
-/** Binds a wrapped key to the object it belongs to, so it cannot be moved to another one. */
-function binding(bucket: string, key: string, context?: string): string { return JSON.stringify([bucket, key, context ?? '']); }
 
 function encryptionContext(context: RequestContext): string | undefined {
   const encoded = context.option(prefix + '-context');
@@ -122,13 +120,13 @@ export async function createWriteKey(
   if (!request) return;
   if (request.customer) {
     const dataKey = randomBytes(32);
-    return { dataKey, encryption: { algorithm: 'SSE-C', wrappedKey: wrapKey(request.customer.key, dataKey, binding(bucket, key)) } };
+    return { dataKey, encryption: { algorithm: 'SSE-C', wrappedKey: wrapKey(request.customer.key, dataKey, keyBinding(bucket, key)) } };
   }
   const { algorithm, keyId, context: details, bucketKey } = request.managed!;
   const provider = context.settings.keyProvider;
   if (!provider) throw new S3Error('InvalidRequest', 'This server has no encryption keys configured, so it cannot encrypt objects.');
   const name = algorithm === 'AES256' ? managedKeyId : keyName(context, keyId);
-  const generated = await provider.generate(name, binding(bucket, key, details));
+  const generated = await provider.generate(name, keyBinding(bucket, key, details));
   return { dataKey: generated.dataKey, encryption: {
     algorithm, wrappedKey: generated.wrappedKey, keyId: generated.keyId, ...(details === undefined ? {} : { context: details }), ...(bucketKey ? { bucketKey } : {}),
   } };
@@ -141,17 +139,14 @@ export async function openKey(
   const customer = customerKey(context, source === 'copy-source' ? sourcePrefix : prefix);
   if (encryption?.algorithm !== 'SSE-C') {
     if (customer) throw new S3Error('InvalidRequest', 'The encryption parameters are not applicable to this object.');
-    if (!encryption) return;
-    const provider = context.settings.keyProvider;
-    if (!provider) throw new S3Error('KMS.NotFoundException', 'The key that encrypts this object is not configured on this server.');
-    return provider.unwrap(encryption.keyId ?? managedKeyId, encryption.wrappedKey, binding(bucket, key, encryption.context));
+    return encryption && openManagedKey(context.settings.keyProvider, encryption, bucket, key);
   }
   if (!customer) {
     throw new S3Error('InvalidRequest', source === 'upload'
       ? 'The multipart upload initiate requested encryption. Subsequent part requests must include the appropriate encryption parameters.'
       : 'The object was stored using a form of Server Side Encryption. The correct parameters must be provided to retrieve the object.');
   }
-  try { return unwrapKey(customer.key, encryption.wrappedKey, binding(bucket, key)); }
+  try { return unwrapKey(customer.key, encryption.wrappedKey, keyBinding(bucket, key)); }
   catch {
     if (source === 'upload') {
       throw new S3Error('InvalidRequest', 'The provided encryption parameters did not match the ones used originally.');

@@ -67,6 +67,8 @@ export interface AccessCredential extends S3Credential {
 /** Spread it into the options of a server. */
 export interface StaticAuthenticator {
   readonly accounts: AccountDirectory;
+  /** The accounts that have access keys or roles. */
+  readonly accountsInUse: readonly Account[];
   readonly defaultAccount: Account;
   readonly sessions: SessionIssuer;
   resolveCredential(accessKeyId: string, sessionToken?: string): AccessCredential | undefined;
@@ -154,8 +156,9 @@ export function createStaticAuthenticator(configuration: readonly StaticAccessKe
     roles.set(role.arn, role);
   }
   const sessions = new SessionIssuer(entries, roles);
+  const inUse = [...entries.values(), ...roles.values()].flatMap(({ principal, account }: { principal?: Principal; account?: Account }) => principal?.account ?? account ?? []);
   return {
-    accounts: accountDirectory(accounts.values()), defaultAccount, sessions,
+    accounts: accountDirectory(accounts.values()), accountsInUse: [...new Set(inUse)], defaultAccount, sessions,
     resolveCredential: (accessKeyId, sessionToken) => entries.get(accessKeyId) ??
       (sessionToken === undefined ? undefined : sessions.resolve(accessKeyId, sessionToken)),
   };

@@ -310,6 +310,21 @@ Compared with MinIO on the same machine, one server at a time, with [warp](https
 
 Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
 
+A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the same way, with the requests spread over all nodes:
+
+| | Cluster | MinIO, three nodes | For comparison: one server |
+| --- | ---: | ---: | ---: |
+| Upload 4 KiB | **1,640/s** | 750/s | 4,480/s |
+| Download 4 KiB | **6,370/s** | 4,190/s | 5,940/s |
+| Upload 1 MiB | 162 MiB/s | **382 MiB/s** | 405 MiB/s |
+| Download 1 MiB | **2,260 MiB/s** | 1,510 MiB/s | 2,070 MiB/s |
+| Upload 16 MiB | 230 MiB/s | **716 MiB/s** | 595 MiB/s |
+| Download 16 MiB | **4,290 MiB/s** | 3,000 MiB/s | 3,440 MiB/s |
+| Mixed, 128 KiB | 1,630/s | **2,190/s** | 3,670/s |
+| Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
+
+All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, encrypted, and onto the disks of all nodes, while MinIO stores one and a half times the data on three nodes.
+
 ## Limits
 
 - Every node of a [cluster](#cluster) holds all of the data. There is no erasure coding. More nodes add safety and speed for reads, but no space, and writes get no faster. The smallest disk is the limit.

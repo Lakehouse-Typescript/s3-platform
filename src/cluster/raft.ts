@@ -132,10 +132,15 @@ export class Raft {
     return [...this.pending.holders].filter((holder) => holder !== node).length >= this.majority;
   }
 
-  /** Remembers the entry about new members, if there is one. A leader proposes it alone, so there is never a second one. */
+  /** Remembers the last entry about new members, which includes those of earlier ones. */
   private noteMembers(entries: readonly Entry[]): void {
-    if (this.pending && entries.length && entries[0]!.index <= this.pending.position.index) this.pending = undefined;
-    const found = entries.find(({ members }) => members);
+    if (this.pending && entries.length && entries[0]!.index <= this.pending.position.index) {
+      this.pending = undefined;
+      // One from before may be left.
+      entries = this.options.storage.entries(this.commit + 1, Infinity);
+    }
+    // A node that has just heard of the next one may not know yet that the one before is committed.
+    const found = entries.findLast(({ members }) => members);
     if (found) this.pending = { position: { index: found.index, term: found.term }, members: found.members!, holders: new Set([this.options.name, found.by!]) };
   }
 
@@ -241,14 +246,16 @@ export class Raft {
     if (this.role !== 'leader') throw new LeadershipLostError('This node does not lead');
     const { storage } = this.options;
     const entry: Entry = { ...content, index: storage.last + 1, term: storage.term, ...(content.members ? { by: this.options.name } : {}) };
-    // The others can write it at the same time as this node.
+    // The others take it for granted that this node has an entry about members, so it must not forget that after a crash.
+    if (entry.members) storage.append([entry]);
+    // Otherwise they can write it at the same time as this node.
     const ready = [...this.progress].filter(([, node]) => !node.busy && !node.behind && node.next === entry.index);
     this.round++;
     for (const [node, progress] of ready) {
       progress.busy = this.round;
-      this.options.send(node, { type: 'append', term: entry.term, index: storage.last, lastTerm: storage.termAt(storage.last) ?? 0, entries: [entry], commit: this.commit, round: this.round });
+      this.options.send(node, { type: 'append', term: entry.term, index: entry.index - 1, lastTerm: storage.termAt(entry.index - 1) ?? 0, entries: [entry], commit: this.commit, round: this.round });
     }
-    storage.append([entry]);
+    if (!entry.members) storage.append([entry]);
     this.noteMembers([entry]);
     this.advance();
     return entry.index;
@@ -316,6 +323,15 @@ export class Raft {
     this.commit = index;
     if (this.pending && this.pending.position.index <= index) this.pending = undefined;
     this.options.committed(index);
+  }
+
+  /** Some of a long message has come or gone. The connection works, although it is not complete yet. */
+  noteSign(node: string): void {
+    const progress = this.progress.get(node);
+    if (progress) progress.heard = this.now;
+    if (this.role !== 'follower' || this.leader !== node) return;
+    this.heard = this.now;
+    this.wait();
   }
 
   receive(node: string, life: string, message: Message): void {

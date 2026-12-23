@@ -19,6 +19,8 @@ const tickMs = 50;
 const reachMs = 500;
 const maximumGroup = 512;
 const maximumGroupBytes = 8 * 1024 ** 2;
+/** Several changes together must not become a larger entry than this. */
+const maximumEntryBytes = 16 * 1024 ** 2;
 /** Nodes that were away for a while can go on from the log as long as it is not longer than this. */
 const usualLog = { entries: 200_000, bytes: 256 * 1024 ** 2 };
 
@@ -134,7 +136,8 @@ export class ClusterWriter extends MetadataWriter {
   take(messages: readonly (WriterMessage | ClusterCommand)[]): void {
     this.guard(() => {
       for (const message of messages) {
-        if ('receive' in message) {
+        if ('alive' in message) this.raft?.noteSign(message.alive);
+        else if ('receive' in message) {
           // Such a message may have waited while this node took over a copy.
           const recent = performance.now() - this.installedAt < 1000;
           if (message.receive.type === 'behind' && this.raft && message.receive.term >= this.log.term && !recent) this.cluster.notify({ notice: 'behind', leader: message.node });
@@ -205,8 +208,8 @@ export class ClusterWriter extends MetadataWriter {
     if (!raft.ready) return;
     const members = raft.admissible();
     if (members) { raft.propose({ members }); return; }
-    if (this.shared.length) this.start(this.group());
-    else if (this.logIsLong) this.compact();
+    while (this.shared.length && !this.open && raft.ready) this.start(this.group());
+    if (!this.open && this.logIsLong) this.compact();
   }
 
   /** Answers those who wait until this node has made a change. */
@@ -241,9 +244,16 @@ export class ClusterWriter extends MetadataWriter {
     try {
       this.begin('NORMAL');
       const session = this.db.createSession();
-      try { replies = this.perform(messages); data = session.changeset(); } finally { session.close(); }
+      // The old content of rows would make the deletion of many small objects as large as those.
+      try { replies = this.perform(messages); data = session.patchset(); } finally { session.close(); }
     } catch (error) {
       for (const reply of this.fail(messages, error)) this.cluster.reply(reply);
+      return;
+    }
+    if (data.byteLength > maximumEntryBytes && messages.length > 1) {
+      this.rollback();
+      this.shared.unshift(...messages.splice(messages.length / 2));
+      this.start(messages);
       return;
     }
     if (!data.byteLength) {
@@ -252,6 +262,7 @@ export class ClusterWriter extends MetadataWriter {
       return;
     }
     const { published, discarded } = this.files;
+    for (const file of discarded) this.run('DELETE FROM missing WHERE file=?', file);
     this.open = { index: this.log.last + 1, messages, replies };
     this.raft!.propose({ data, ...(published.length ? { published } : {}), ...(discarded.length ? { discarded } : {}) });
   }
@@ -280,15 +291,16 @@ export class ClusterWriter extends MetadataWriter {
     if (this.raft?.role !== 'leader' && this.logIsLong) this.compact();
   }
 
-  private settle(applied: number, term: number): void {
-    this.run('INSERT OR REPLACE INTO cluster(id,cluster,applied,term,members) VALUES(1,?,?,?,?)', this.log.cluster!, applied, term, JSON.stringify(this.members));
+  private settle(applied: number, term: number, cluster = this.log.cluster!): void {
+    this.run('INSERT OR REPLACE INTO cluster(id,cluster,applied,term,members) VALUES(1,?,?,?,?)', cluster, applied, term, JSON.stringify(this.members));
   }
 
   /** Makes the changes that another node, or this one in an earlier term, has decided. */
   private apply(entries: readonly Entry[]): void {
     let files = false;
     const { members } = this;
-    this.begin('NORMAL');
+    // After a power failure, a node must still know whose promises count. Everything else is in the log of a majority.
+    this.begin(entries.some((entry) => entry.members) ? 'FULL' : 'NORMAL');
     try {
       for (const { index, term, data, published = [], discarded = [], members: next } of entries) {
         // There must be no conflict, since every node has applied the same entries before.
@@ -356,7 +368,10 @@ export class ClusterWriter extends MetadataWriter {
     if (message.operation !== 'garbage') return result;
     const undecided = new Set(this.log.entries(this.applied + 1, Infinity).flatMap(({ published = [] }) => published));
     const files = (result as string[]).filter((file) => !undecided.has(file));
-    for (const file of files) this.removing.add(file);
+    for (const file of files) {
+      this.removing.add(file);
+      this.stored.delete(file);
+    }
     return files;
   }
 
@@ -378,10 +393,10 @@ export class ClusterWriter extends MetadataWriter {
 
   private found(cluster: string, members: Members): void {
     if (this.raft) throw new Error('This node belongs to a cluster already');
-    this.log.restore(1, 1);
-    this.log.cluster = cluster;
     this.members = members;
-    this.alone(() => { this.settle(1, 1); }, 'FULL');
+    // This node belongs to the cluster from the moment when its log says so. Before that, it can still start again.
+    this.alone(() => { this.settle(1, 1, cluster); }, 'FULL');
+    this.log.found(cluster);
     this.applied = 1;
     this.participate();
     // By then the others know that there is a cluster.
@@ -404,6 +419,8 @@ export class ClusterWriter extends MetadataWriter {
       state = this.row('SELECT * FROM copy.cluster');
       if (!state || state.cluster !== this.log.cluster) throw new Error('The copy of the database is from another cluster');
       if (Number(state.applied) <= this.applied) return;
+      // What arrived before may have become garbage since. Whether a file is there is looked up again.
+      this.stored.clear();
       const { members } = this;
       this.members = JSON.parse(String(state.members)) as Members;
       try {

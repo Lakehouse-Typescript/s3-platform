@@ -6,19 +6,10 @@ import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as sdk from '@aws-sdk/client-s3';
-import { eventually } from './server.mjs';
+import { eventually, freePort } from './server.mjs';
 
 const bin = new URL('../../dist/bin.js', import.meta.url).pathname;
 export const credentials = { accessKeyId: 'CLUSTERKEY', secretAccessKey: 'cluster-secret-key-1234567890' };
-
-async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address();
-  server.close();
-  await once(server, 'close');
-  return port;
-}
 
 /** Passes on connections from one node to another, until it is told not to. */
 class Wire {

@@ -28,6 +28,11 @@ const connectMs = 3_000;
 const maximumFrame = 1024 ** 3;
 const maximumWaiting = 64 * 1024 ** 2;
 const maximumEarly = 20;
+/** What a node answers on the connection for messages. */
+const [wholeMessage, partOfMessage] = ['.', '+'];
+const signMs = 200;
+/** The system finds out within about 15 seconds that the machine at the other end is gone. */
+const quietMs = 5000;
 export const clientHeader = 'x-s3-platform-client';
 
 export function splitAddress(address: string): { host: string; port: number } {
@@ -48,7 +53,7 @@ class Link {
   /** When the oldest message was sent that the other side has not confirmed. */
   private unheard: number | undefined;
 
-  constructor(private readonly open: () => Promise<Socket>) {}
+  constructor(private readonly open: () => Promise<Socket>, private readonly alive: () => void) {}
 
   send(message: Message): void {
     const { socket } = this;
@@ -59,7 +64,9 @@ class Link {
     }
     const now = performance.now();
     // After a network failure the system would go on for minutes with a connection that the other side has lost.
-    if (this.unheard !== undefined && now - this.unheard > connectMs || socket.writableLength > maximumWaiting) { socket.destroy(); return; }
+    if (this.unheard !== undefined && now - this.unheard > connectMs) { socket.destroy(); return; }
+    // A slow connection is of more use than a new one. What is missing is sent again later.
+    if (socket.writableLength > maximumWaiting) return;
     this.unheard ??= now;
     socket.cork();
     for (const piece of encode(message)) socket.write(piece);
@@ -75,7 +82,10 @@ class Link {
       this.socket = socket;
       this.unheard = undefined;
       socket.setNoDelay(true);
-      socket.on('data', () => { this.unheard = undefined; });
+      socket.on('data', (data: Buffer) => {
+        this.unheard = undefined;
+        if (data.includes(partOfMessage)) this.alive();
+      });
       socket.on('error', () => {});
       socket.on('close', () => { if (this.socket === socket) this.socket = undefined; });
       for (const message of this.waiting.splice(0)) this.send(message);
@@ -112,13 +122,19 @@ function decode(json: Buffer, data: Buffer): Message {
   return { ...message, entries: (message.entries as (Entry & { size: number })[]).map(({ size, ...entry }) => size < 0 ? entry : { ...entry, data: data.subarray(position, position += size) }) };
 }
 
-async function readMessages(socket: Socket, receive: (message: Message) => void): Promise<void> {
+async function readMessages(socket: Socket, receive: (message: Message) => void, alive: () => void): Promise<void> {
   let chunks: Buffer[] = [];
   let length = 0;
   let needed = 8;
+  let answered = performance.now();
   for await (const chunk of socket as AsyncIterable<Buffer>) {
     chunks.push(chunk);
     length += chunk.length;
+    if (length < needed && performance.now() - answered > signMs) {
+      answered = performance.now();
+      socket.write(partOfMessage);
+      alive();
+    }
     while (length >= needed) {
       const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, length);
       chunks = [bytes];
@@ -127,7 +143,8 @@ async function readMessages(socket: Socket, receive: (message: Message) => void)
       if (needed > maximumFrame) throw new RangeError('A message between nodes is too long');
       if (length < needed) break;
       receive(decode(bytes.subarray(8, 8 + text), bytes.subarray(8 + text, needed)));
-      socket.write('.');
+      answered = performance.now();
+      socket.write(wholeMessage);
       length -= needed;
       chunks = length ? [bytes.subarray(needed)] : [];
       needed = 8;
@@ -141,6 +158,8 @@ export interface Handlers {
   /** Answers requests of S3 clients that another node has passed on. */
   readonly forwarded: (request: IncomingMessage, response: ServerResponse, expectsContinue: boolean) => void;
   readonly message: (node: string, life: string, message: Message) => void;
+  /** A part of a long message from or to another node has arrived. */
+  readonly alive: (node: string) => void;
   /** Another node does not see this one as a member of the same cluster, at least not yet. */
   readonly refused: (node: string) => void;
   /** The life of this node, and the cluster that it belongs to. */
@@ -159,7 +178,7 @@ export class Transport {
     this.key = Buffer.from(hkdfSync('sha256', configuration.secret, '', 's3-platform cluster', 32));
     this.agent = new Agent({ keepAlive: true, maxFreeSockets: 32, scheduling: 'lifo', maxCachedSessions: 0 });
     this.server = createServer({
-      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true,
+      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true, keepAliveInitialDelay: quietMs,
     });
     // An upload may stand still for as long as its client likes.
     Object.assign(this.server, { requestTimeout: 0, headersTimeout: 60_000, keepAliveTimeout: 65_000 });
@@ -175,7 +194,7 @@ export class Transport {
     this.server.on('upgrade', (request: IncomingMessage, socket: Socket) => { this.accept(request, socket); });
     this.server.on('connection', (socket: Socket) => { this.sockets.add(socket); socket.once('close', () => this.sockets.delete(socket)); });
     this.server.on('tlsClientError', () => {});
-    for (const [name] of Object.entries(configuration.nodes)) if (name !== configuration.name) this.links.set(name, new Link(() => this.connect(name)));
+    for (const [name] of Object.entries(configuration.nodes)) if (name !== configuration.name) this.links.set(name, new Link(() => this.connect(name), () => { this.handlers.alive(name); }));
   }
 
   async listen(): Promise<void> {
@@ -193,7 +212,7 @@ export class Transport {
     if (cluster === undefined || request.headers['x-cluster'] !== cluster || request.headers['x-protocol'] !== protocol || !this.links.has(node)) { socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n'); return; }
     socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raft\r\n\r\n');
     socket.setNoDelay(true);
-    readMessages(socket, (message) => { this.handlers.message(node, life, message); }).catch(() => {}).finally(() => { socket.destroy(); });
+    readMessages(socket, (message) => { this.handlers.message(node, life, message); }, () => { this.handlers.alive(node); }).catch(() => {}).finally(() => { socket.destroy(); });
   }
 
   private async connect(node: string): Promise<Socket> {

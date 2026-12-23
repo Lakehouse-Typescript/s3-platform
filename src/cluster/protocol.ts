@@ -42,6 +42,8 @@ export type ClusterCommand =
   | { [K in ClusterOperation]: { readonly id: number; readonly cluster: K; readonly args: ClusterArgs<K> } }[ClusterOperation]
   /** A file from another node is on disk, and so is its name. */
   | { readonly stored: string }
+  /** A part of a long message from or to another node has arrived. */
+  | { readonly alive: string }
   | { readonly receive: Message; readonly node: string; readonly life: string };
 
 /** What the writer thread tells without being asked. */

@@ -236,7 +236,6 @@ export function createS3RequestHandler(options: S3ServerOptions): S3RequestHandl
   };
 
   const start = (request: IncomingMessage, response: ServerResponse, expectsContinue: boolean) => {
-    exchanges.set(request.socket, { request, response });
     const task = handle(request, response, expectsContinue).catch((error: unknown) => {
       report(error, String(response.getHeader('x-amz-request-id')));
       response.destroy();
@@ -278,6 +277,8 @@ function refuseConnection(error: Error & { readonly code?: string }, socket: Dup
 
 /** Connects a handler to a server and sets timeouts that suit uploads of any length. */
 export function attachS3Handler(server: Server, handler: S3RequestHandler): void {
+  const remember = (request: IncomingMessage, response: ServerResponse) => { exchanges.set(request.socket, { request, response }); };
+  for (const event of ['request', 'checkContinue', 'checkExpectation']) server.on(event, remember);
   server.on('request', handler);
   server.on('checkContinue', handler.checkContinue);
   // HTTP lets servers ignore expectations they do not know.

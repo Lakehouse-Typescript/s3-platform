@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { open, rm, stat, writeFile } from 'node:fs/promises';
+import { open, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -19,6 +19,9 @@ const fileName = /^[0-9a-z]{1,32}\/[0-9a-f]{32}$/u;
 const holdMs = 3_600_000;
 /** For how long a node that could not keep up leaves reads to the leader. */
 const lagMs = 1000;
+/** The leader ends an upload whose client is silent for five minutes. */
+const uploadIdleMs = 360_000;
+const fetchIdleMs = 30_000;
 const parallelFetches = 4;
 
 export interface Leadership { readonly role: Role; readonly leader?: string; readonly term: number }
@@ -42,7 +45,7 @@ export interface ClusterNodeOptions {
 /** Asks the node that leads to send all versions of a bucket to its replication destinations again. */
 export async function resyncCluster(configuration: Omit<ClusterConfiguration, 'name'>, bucket: string): Promise<readonly string[]> {
   const nobody = () => { throw new Error('This is not a node'); };
-  const transport = new Transport({ ...configuration, name: '' }, { request: nobody, forwarded: nobody, message: nobody, refused: nobody, state: () => ({ life: '' }) });
+  const transport = new Transport({ ...configuration, name: '' }, { request: nobody, forwarded: nobody, message: nobody, alive: nobody, refused: nobody, state: () => ({ life: '' }) });
   try {
     for (const node of Object.keys(configuration.nodes)) {
       let text = '';
@@ -83,6 +86,18 @@ async function readText(body: IncomingMessage): Promise<string> {
   return text;
 }
 
+/** Passes on what arrives, unless nothing does for too long. */
+async function* withoutPauses(body: IncomingMessage, milliseconds: number): AsyncGenerator<Uint8Array> {
+  const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  for (;;) {
+    const timer = setTimeout(() => { body.destroy(new Error('The other node has stopped sending')); }, milliseconds);
+    let chunk;
+    try { chunk = await chunks.next(); } finally { clearTimeout(timer); }
+    if (chunk.done) return;
+    yield chunk.value;
+  }
+}
+
 /** One of the machines of a cluster: finds the others, knows who leads, and exchanges files with them. */
 export class ClusterNode implements FileCopies {
   private readonly transport: Transport;
@@ -120,7 +135,7 @@ export class ClusterNode implements FileCopies {
         if (expectsContinue) this.forwarded.checkContinue(request, response); else this.forwarded(request, response);
       },
       message: (node, life, receive) => { this.post({ receive, node, life }); },
-      refused: (node) => { void this.explainRefusal(node); }, state: () => this.state ?? { life: '' },
+      alive: (node) => { this.post({ alive: node }); }, refused: (node) => { void this.explainRefusal(node); }, state: () => this.state ?? { life: '' },
     });
   }
 
@@ -225,6 +240,8 @@ export class ClusterNode implements FileCopies {
   // Finding the others
 
   async start(): Promise<void> {
+    // Copies of the database that a crash has left.
+    for (const name of await readdir(this.options.directory)) if (/^(?:outgoing-.*|incoming)\.sqlite/u.test(name)) await rm(join(this.options.directory, name), { force: true });
     this.state = await this.status();
     await this.transport.listen();
     if (this.state.cluster === undefined) this.formation = this.form().catch((error: unknown) => { if (!this.closing.signal.aborted) this.options.onError(error); });
@@ -334,7 +351,7 @@ export class ClusterNode implements FileCopies {
     const state = await this.options.writer.call('reserve', { file, instance: termInstance(term) }, term);
     if (state === 'present') { body.resume(); return; }
     try {
-      await this.arrive(file, term, body);
+      await this.arrive(file, term, body, uploadIdleMs);
       if (state === 'missing') await this.options.writer.call('arrived', { files: [file] }); else this.post({ stored: file });
     }
     catch (error) {
@@ -344,10 +361,12 @@ export class ClusterNode implements FileCopies {
     }
   }
 
-  private async arrive(file: string, term: number, body: AsyncIterable<Uint8Array>): Promise<void> {
+  private async arrive(file: string, term: number, body: IncomingMessage, idleMs: number): Promise<void> {
     if (this.arriving.has(file)) throw new S3Error('ServiceUnavailable', 'The file is arriving already');
     const abort = new AbortController();
-    const done = this.options.files().receive(file, body, abort.signal);
+    // Whoever deletes the file waits for the end, also when the other side has gone silent.
+    abort.signal.addEventListener('abort', () => { body.destroy(new Error('The file is not needed any more')); });
+    const done = this.options.files().receive(file, withoutPauses(body, idleMs), abort.signal);
     this.arriving.set(file, { term, abort, done: done.catch(() => {}) });
     try { await done; } finally { this.arriving.delete(file); }
   }
@@ -383,7 +402,7 @@ export class ClusterNode implements FileCopies {
     try {
       const response = await this.transport.ask(leader, '/database', { timeoutMs: holdMs });
       if (response.statusCode !== 200) { response.resume(); throw new Error(`${leader} could not send its database`); }
-      await pipeline(response, createWriteStream(path, { mode: 0o600 }), { signal: this.closing.signal });
+      await pipeline(withoutPauses(response, fetchIdleMs), createWriteStream(path, { mode: 0o600 }), { signal: this.closing.signal });
       await this.command('install', { file: path });
     } catch (error) {
       if (!this.closing.signal.aborted) { this.options.onError(error); await sleep(1000); }
@@ -462,7 +481,7 @@ export class ClusterNode implements FileCopies {
       if (response.statusCode !== 200) { response.resume(); throw new Error('The other node does not have the file any more'); }
       // While this node asked, the object may have been deleted.
       if (!this.options.missing.has(file)) { response.destroy(); return; }
-      await this.arrive(file, Infinity, response);
+      await this.arrive(file, Infinity, response, fetchIdleMs);
     }
     await this.options.writer.call('arrived', { files: [file] });
   }

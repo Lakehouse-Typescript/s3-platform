@@ -1,7 +1,8 @@
 // The writers of three nodes in one process, with messages that go from one to the other directly.
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -82,6 +83,13 @@ class Nodes {
   list(name, table) {
     const db = new DatabaseSync(join(this.directory(name), 'metadata.sqlite'), { readOnly: true });
     try { return db.prepare(`SELECT file FROM ${table} ORDER BY file`).all().map(({ file }) => file); } finally { db.close(); }
+  }
+  /** The database of a node as it is now. */
+  snapshot(name) {
+    const file = join(this.root, `snapshot-${++this.copies}`);
+    const db = new DatabaseSync(join(this.directory(name), 'metadata.sqlite'), { readOnly: true });
+    try { db.prepare('VACUUM INTO ?').run(file); } finally { db.close(); }
+    return file;
   }
   same(among = [...this.running.keys()]) {
     return eventually(async () => { for (const name of among) assert.deepEqual(this.content(name), this.content(among[0]), name); }, 20_000);
@@ -232,4 +240,94 @@ test('nodes keep the files that an object needs, and no others', async (t) => {
   await cluster.leader();
   await eventually(() => { for (const name of ['b', 'c']) assert.deepEqual(cluster.list(name, 'pending'), [], name); });
   assert.ok(cluster.list('c', 'garbage').includes(old) && !cluster.list('c', 'garbage').includes(late));
+});
+
+test('a node that leads stops looking for a file when it deletes the object', async (t) => {
+  const cluster = await nodes(t);
+  await cluster.form();
+  await cluster.write('a', 'createBucket', { name: 'one', owner: 'me' });
+  const { term } = await cluster.status('a');
+  const path = file();
+  await cluster.write('a', 'reserve', { file: path, instance: 'lock' });
+  for (const name of ['a', 'b']) await place(cluster, name, path);
+  await cluster.put('a', 'key', { blob: { file: path, term } });
+  await cluster.same();
+  assert.deepEqual(cluster.list('c', 'missing'), [path]);
+  // It leads before it has fetched the file.
+  cluster.stop('b');
+  await eventually(async () => { await cluster.command('a', 'yield'); await tick(100); assert.equal((await cluster.status('c')).role, 'leader'); }, 20_000);
+  await cluster.leader();
+  await cluster.write('c', 'deleteObjects', { inputs: [{ bucket: 'one', key: 'key', owner: 'me' }] });
+  await cluster.same();
+  assert.deepEqual([cluster.list('a', 'missing'), cluster.list('c', 'missing')], [[], []]);
+});
+
+test('a node does not count on files that it has deleted, and forgets none that it still has to delete', async (t) => {
+  const cluster = await nodes(t);
+  await cluster.form();
+  await cluster.write('a', 'createBucket', { name: 'one', owner: 'me' });
+  await cluster.same();
+  const { term } = await cluster.status('a');
+  const [used, unused] = [file(), file()];
+  await cluster.write('a', 'reserve', { file: used, instance: 'lock' });
+  await place(cluster, 'a', used);
+  // The leader has sent both to b, which hears nothing of what follows.
+  for (const path of [used, unused]) {
+    await cluster.write('b', 'reserve', { file: path, instance: `term:${term}` }, term);
+    await place(cluster, 'b', path);
+    cluster.running.get('b').take([{ stored: path }]);
+  }
+  cluster.lost = (from, to) => to === 'b';
+  await cluster.put('a', 'before');
+  const copy = cluster.snapshot('a');
+  await cluster.put('a', 'big', { blob: { file: used, term } });
+  await eventually(async () => { await cluster.command('a', 'yield'); await tick(100); assert.equal((await cluster.status('c')).role, 'leader'); }, 20_000);
+  // Another one leads. Now b learns of the new term, gets the copy, and deletes what the old leader has sent.
+  cluster.lost = (from, to, message) => to === 'b' && message.type !== 'ask';
+  cluster.running.get('b').take([{ receive: { type: 'behind', term: term + 1, round: 1 }, node: 'c', life: 'any' }]);
+  await cluster.command('b', 'install', { file: copy });
+  assert.deepEqual((await cluster.write('b', 'garbage', { limit: 10 })).sort(), [used, unused].sort());
+  await unlink(join(cluster.directory('b'), 'blobs', used));
+  // The process ends before it deletes the other one, but after another copy.
+  const later = cluster.snapshot('a');
+  await cluster.command('b', 'install', { file: later });
+  assert.deepEqual([cluster.list('b', 'garbage'), cluster.list('b', 'missing')], [[unused], [used]]);
+  cluster.lost = () => false;
+  await cluster.same();
+  assert.deepEqual([cluster.list('b', 'missing'), existsSync(join(cluster.directory('b'), 'blobs', used))], [[used], false]);
+});
+
+test('a server with data can start a cluster again after a crash in the middle of that', async (t) => {
+  const cluster = await nodes(t);
+  let writer = await cluster.start('a');
+  writer.execute([{ id: 1, operation: 'createBucket', args: { name: 'precious', owner: 'me' } }]);
+  for (const step of ['settle', 'found']) {
+    (step === 'found' ? writer.log : writer)[step] = () => { throw new Error('The process ends here'); };
+    await assert.rejects(cluster.command('a', 'found', { cluster: 'one', members: {} }), /ends here/u);
+    cluster.stop('a');
+    writer = await cluster.start('a');
+    const { data, cluster: found } = await cluster.status('a');
+    assert.deepEqual([data, found], [true, undefined]);
+  }
+  cluster.stop('a');
+  assert.equal(await cluster.form(), 'a');
+  await eventually(async () => { for (const name of names) assert.equal(cluster.content(name)[0].length, 1, name); });
+});
+
+test('many deletions do not become one huge entry', async (t) => {
+  const cluster = await nodes(t);
+  await cluster.form();
+  await cluster.write('a', 'createBucket', { name: 'one', owner: 'me' });
+  const data = randomBytes(60_000);
+  await Promise.all(Array.from({ length: 400 }, (_, index) => cluster.put('a', `key-${index}`, { size: data.length, blob: { inline: data } })));
+  const { log } = cluster.running.get('a');
+  const { bytes, last } = log;
+  await Promise.all(Array.from({ length: 4 }, (_, part) => cluster.write('a', 'deleteObjects', { inputs: Array.from({ length: 100 }, (_, index) => ({ bucket: 'one', key: `key-${part * 100 + index}`, owner: 'me' })) })));
+  assert.ok(log.last > last && (log.bytes - bytes < 200_000 || log.first > 2), `${log.bytes - bytes} bytes`);
+  // What is really large comes in several entries.
+  const big = { metadata: { userMetadata: { text: 'x'.repeat(1_000_000) } }, owner: 'me' };
+  await Promise.all(Array.from({ length: 60 }, (_, index) => cluster.put('a', `big-${index}`, { attributes: big })));
+  const sizes = log.entries(last, Infinity).map((entry) => entry.data?.byteLength ?? 0);
+  assert.ok(sizes.every((size) => size <= 16 * 1024 ** 2) && sizes.reduce((sum, size) => sum + size, 0) > 50e6 || log.first > last, String(sizes));
+  await cluster.same();
 });

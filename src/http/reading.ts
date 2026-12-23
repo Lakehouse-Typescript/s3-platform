@@ -92,9 +92,13 @@ export function drained(response: ServerResponse): Promise<boolean> {
 
 /** Sends data at the pace of the client. The headers, including the length, have already been written. */
 export async function sendData(response: ServerResponse, opened: OpenObject, range: ByteRange, dataKey?: Uint8Array): Promise<void> {
+  let missing = range.end - range.start;
   for await (const chunk of opened.read(range, dataKey)) {
     if (response.destroyed) return;
+    missing -= chunk.byteLength;
     if (!response.write(chunk) && await drained(response)) opened.recycle?.(chunk);
   }
+  // The client must not take the start of the next answer for the rest of this one.
+  if (missing) throw new Error('Some data of an object is missing');
   response.end();
 }

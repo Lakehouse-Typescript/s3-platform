@@ -1,7 +1,7 @@
 // Cuts the power of one node of a cluster, or of all of them at once.
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { buildLibrary, restorePower, watch } from './disk.mjs';
@@ -76,3 +76,38 @@ for (const [title, keep] of [['nothing', () => false], ['some', () => randomInt(
     for (const { code, text } of reports) assert.ok(code === 0 && text === reports[0].text && text.endsWith(' 0 damaged, 0 orphan files\n'), JSON.stringify(reports));
   });
 }
+
+test('two nodes go on after a power failure, although one of them had lost its disk before', async (t) => {
+  const library = await buildLibrary();
+  const cluster = await startCluster({ start: false });
+  t.after(() => cluster.stop());
+  let version = 0;
+  const power = async (name) => {
+    const node = cluster.nodes.get(name);
+    node.shadow = join(cluster.directory, `shadow-${name}-${++version}`);
+    await mkdir(node.directory, { recursive: true, mode: 0o700 });
+    node.environment = await watch(library, node.directory, node.shadow);
+    cluster.start(name);
+  };
+  for (const name of cluster.names) await power(name);
+  const leader = await cluster.leader();
+  const [emptied] = cluster.names.filter((name) => name !== leader);
+  await cluster.run(leader, 'CreateBucket', { Bucket: 'durable' });
+  await cluster.kill(emptied);
+  await cluster.wipe(emptied);
+  await power(emptied);
+  await cluster.settled();
+  await tick(1000);
+  for (let index = 0; index < 20; index++) await cluster.run(leader, 'PutObject', { Bucket: 'durable', Key: `key-${index}`, Body: String(index) });
+  await cluster.settled();
+  await Promise.all(cluster.names.map((name) => cluster.kill(name)));
+  for (const name of [leader, emptied]) {
+    const node = cluster.nodes.get(name);
+    const target = join(cluster.directory, `${name}-${++version}`);
+    await restorePower({ directory: node.directory, shadow: node.shadow, target, keep: () => false });
+    node.directory = target;
+    await power(name);
+  }
+  await cluster.leader([leader, emptied]);
+  for (const name of [leader, emptied]) assert.equal(await (await cluster.run(name, 'GetObject', { Bucket: 'durable', Key: 'key-19' })).Body.transformToString(), '19');
+});

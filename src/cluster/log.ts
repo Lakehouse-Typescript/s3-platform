@@ -123,5 +123,13 @@ export class ClusterLog implements LogStorage {
     this.bytes = 0;
   }
 
+  /** Starts the log of a new cluster. Its first entry stands for what this node had before. */
+  found(cluster: string): void {
+    this.transaction(() => { this.db.exec('DELETE FROM log'); this.set('first', 2); this.set('before', 1); this.set('cluster', cluster); });
+    this.terms = [1];
+    this.first = 2;
+    this.bytes = 0;
+  }
+
   close(): void { this.db.close(); }
 }

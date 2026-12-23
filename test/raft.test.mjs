@@ -247,3 +247,30 @@ test('a node in a new life counts once a majority of the others has had the entr
   joining.elect([]);
   assert.deepEqual([joining.raft.role, joining.sent], ['follower', []]);
 });
+
+test('an entry about members is on disk before others count on it, and none is overlooked', () => {
+  const { raft, log, sent, elect } = single(['a', 'b', 'c'], [first]);
+  elect([['b', 'b']]);
+  raft.receive('b', 'b', { type: 'appended', term: 2, ok: true, index: 2, round: 1 });
+  raft.receive('c', 'c', { type: 'appended', term: 2, ok: true, index: 2, round: 1 });
+  sent.length = 0;
+  const append = log.append.bind(log);
+  log.append = (entries) => { assert.deepEqual(sent, []); append(entries); };
+  raft.propose({ members: { a: 'a', b: 'b', c: 'new' } });
+  assert.deepEqual(sent.map(([to, { index, lastTerm, entries }]) => [to, index, lastTerm, entries.length]), [['b', 2, 2, 1], ['c', 2, 2, 1]]);
+
+  // Two changes of members, of which this node knows only the first one to be committed later.
+  const entries = [first, { index: 2, term: 1, members: { a: 'a', b: 'b', c: 'new' }, by: 'b' }, { index: 3, term: 1, members: { a: 'a', b: 'newer', c: 'new' }, by: 'c' }];
+  const both = single(['a', 'b', 'c'], entries);
+  both.elect([['b', 'newer']]);
+  assert.equal(both.raft.role, 'leader');
+});
+
+test('a long message counts as a sign of life while it is on its way', () => {
+  const { raft } = single(['a', 'b', 'c'], [first]);
+  raft.receive('b', 'b', { type: 'append', term: 1, index: 1, lastTerm: 1, entries: [], commit: 1, round: 1 });
+  for (let now = 0; now < electionMs * 4; now += 100) { raft.tick(now); if (now < electionMs * 3) raft.noteSign('b'); else break; }
+  assert.deepEqual([raft.role, raft.leader], ['follower', 'b']);
+  for (let now = electionMs * 3; now <= electionMs * 5; now += 100) { raft.tick(now); raft.noteSign('c'); }
+  assert.equal(raft.role, 'trial');
+});

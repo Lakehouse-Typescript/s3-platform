@@ -232,6 +232,63 @@ test('every node answers reads from its own data, and never old ones', async (t)
   await cluster.settled();
 });
 
+test('nodes do not wait for files from a leader that has gone silent', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const { run, names, nodes } = cluster;
+  await run('node1', 'CreateBucket', { Bucket: 'silent' });
+  await run('node1', 'PutObject', { Bucket: 'silent', Key: 'old', Body: randomBytes(200_000) });
+  await cluster.settled();
+  const leader = await cluster.leader();
+  const others = names.filter((name) => name !== leader);
+  // A client sends a part of its data, and then nothing for now.
+  const { headers } = sign({ method: 'PUT', path: '/silent/slow', headers: { host: `127.0.0.1:${nodes.get(leader).port}` }, payloadHash: 'UNSIGNED-PAYLOAD', credentials });
+  const socket = connect(nodes.get(leader).port, '127.0.0.1');
+  t.after(() => socket.destroy());
+  socket.on('error', () => {}).write(`PUT /silent/slow HTTP/1.1\r\ncontent-length: 9000000\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`);
+  socket.write(randomBytes(4_000_000));
+  await tick(500);
+  cluster.cut(leader);
+  await cluster.leader(others);
+  await run(others[0], 'DeleteObject', { Bucket: 'silent', Key: 'old' });
+  const files = async (name) => {
+    const root = join(nodes.get(name).directory, 'blobs');
+    return (await Promise.all((await readdir(root)).map((folder) => readdir(join(root, folder)).catch(() => [])))).flat().length;
+  };
+  await eventually(async () => { for (const name of others) assert.equal(await files(name), 0, name); }, 10_000);
+  cluster.cut(leader, false);
+  await cluster.settled();
+  const started = performance.now();
+  assert.equal(await cluster.kill(others[0], 'SIGTERM'), 0);
+  assert.ok(performance.now() - started < 5000);
+});
+
+test('bytes that are no request do not end up in the answer that is on its way', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const data = Buffer.alloc(20_000_000, 'x');
+  await cluster.run('node1', 'CreateBucket', { Bucket: 'mixed' });
+  await cluster.run('node1', 'PutObject', { Bucket: 'mixed', Key: 'key', Body: data });
+  await cluster.settled();
+  for (const name of cluster.names) {
+    const { port } = cluster.nodes.get(name);
+    const { headers } = sign({ method: 'GET', path: '/mixed/key', headers: { host: `127.0.0.1:${port}` }, body: '', credentials });
+    const socket = connect(port, '127.0.0.1');
+    const chunks = [];
+    socket.on('error', () => {}).on('data', (chunk) => {
+      chunks.push(chunk);
+      if (chunks.length > 1) return;
+      socket.pause();
+      socket.write('NOT HTTP AT ALL\r\n\r\n');
+      setTimeout(() => socket.resume(), 200);
+    });
+    socket.write(`GET /mixed/key HTTP/1.1\r\n${Object.entries(headers).map(([key, value]) => `${key}: ${value}\r\n`).join('')}\r\n`);
+    await once(socket, 'close');
+    const all = Buffer.concat(chunks);
+    assert.ok(all.subarray(all.indexOf('\r\n\r\n') + 4).equals(data), name);
+  }
+});
+
 test('a cluster takes over the data of one server, and one node can go on alone', async (t) => {
   const cluster = await startCluster({ start: false });
   t.after(() => cluster.stop());

@@ -95,7 +95,7 @@ test('a cluster goes on without any one of its nodes, and that catches up', asyn
   await assertSame(cluster);
 });
 
-for (const [size, usual] of [[3, 8], [5, 5]]) test(`nothing that was acknowledged is lost when ${(size - 1) / 2} of ${size} nodes are killed, frozen, cut off and emptied`, async (t) => {
+for (const [size, usual] of [[3, 8], [5, 5], [7, 4]]) test(`nothing that was acknowledged is lost when ${(size - 1) / 2} of ${size} nodes are killed, frozen, cut off and emptied`, async (t) => {
   const cluster = await startCluster({ size });
   t.after(() => cluster.stop());
   await cluster.run('node1', 'CreateBucket', { Bucket: 'chaos' });

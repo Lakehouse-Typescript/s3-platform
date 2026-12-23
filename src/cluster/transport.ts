@@ -161,7 +161,7 @@ export interface Handlers {
   /** A part of a long message from or to another node has arrived. */
   readonly alive: (node: string) => void;
   /** Another node does not see this one as a member of the same cluster, at least not yet. */
-  readonly refused: (node: string) => void;
+  readonly refused: (node: string, otherVersion: boolean) => void;
   /** The life of this node, and the cluster that it belongs to. */
   readonly state: () => { readonly life: string; readonly cluster?: string };
 }
@@ -212,7 +212,7 @@ export class Transport {
     const { cluster } = this.handlers.state();
     const node = String(request.headers['x-node']);
     const life = String(request.headers['x-life']);
-    if (cluster === undefined || request.headers['x-cluster'] !== cluster || request.headers['x-protocol'] !== protocol || !this.links.has(node)) { socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n'); return; }
+    if (cluster === undefined || request.headers['x-cluster'] !== cluster || request.headers['x-protocol'] !== protocol || !this.links.has(node)) { socket.end(`HTTP/1.1 409 Conflict\r\nConnection: close\r\nX-Protocol: ${protocol}\r\n\r\n`); return; }
     socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raft\r\n\r\n');
     socket.setNoDelay(true);
     readMessages(socket, (message) => { this.handlers.message(node, life, message); }, () => { this.handlers.alive(node); }).catch(() => {}).finally(() => { socket.destroy(); });
@@ -229,7 +229,7 @@ export class Transport {
       request.once('response', (response: IncomingMessage) => {
         response.resume();
         request.destroy(new Error('The other node refuses'));
-        this.handlers.refused(node);
+        this.handlers.refused(node, response.headers['x-protocol'] !== protocol);
       });
       request.once('error', (error) => { clearTimeout(timer); reject(error); });
     });

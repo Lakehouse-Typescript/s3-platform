@@ -97,38 +97,65 @@ export class FileCopy {
   }
 }
 
-/** Reads a file that this node does not have yet from another one, which keeps it open for as long. */
-export class RemoteSource implements BlobSource {
-  private constructor(private readonly transport: Transport, private readonly node: string, private readonly path: string, private readonly holding: IncomingMessage) {}
+/** A file that another node keeps open for this one. */
+interface Held { readonly node: string; readonly path: string; readonly holding: IncomingMessage }
 
-  /** Gives nothing if the other node does not have the file. */
-  static async open(transport: Transport, node: string, file: string): Promise<RemoteSource | undefined> {
-    const holding = await transport.ask(node, `/files/${file}?hold=1`, { timeoutMs: 3000 });
-    if (holding.statusCode === 200) {
-      holding.on('error', () => {}).resume();
-      return new RemoteSource(transport, node, `/files/${file}?held=${String(holding.headers[heldHeader])}`, holding);
+/** Reads a file that this node does not have yet from another one, and from the next one if that fails. */
+export class RemoteSource implements BlobSource {
+  private constructor(private readonly transport: Transport, private readonly nodes: readonly string[], private readonly file: string, private held: Promise<Held | undefined>) {}
+
+  /** Gives nothing if no other node has the file. */
+  static async open(transport: Transport, nodes: readonly string[], file: string): Promise<RemoteSource | undefined> {
+    const held = await RemoteSource.hold(transport, nodes, file);
+    return held && new RemoteSource(transport, nodes, file, Promise.resolve(held));
+  }
+
+  private static async hold(transport: Transport, nodes: readonly string[], file: string): Promise<Held | undefined> {
+    let failure: unknown;
+    for (const node of nodes) {
+      try {
+        const holding = await transport.ask(node, `/files/${file}?hold=1`, { timeoutMs: 3000 });
+        holding.on('error', () => {}).resume();
+        if (holding.statusCode === 200) return { node, path: `/files/${file}?held=${String(holding.headers[heldHeader])}`, holding };
+        if (holding.statusCode !== 404) throw new Error(`${node} answers with ${holding.statusCode}`);
+      } catch (error) { failure = error; }
     }
-    holding.resume();
-    if (holding.statusCode === 404) return;
-    throw new Error(`${node} answers with ${holding.statusCode}`);
+    if (failure === undefined) return;
+    throw new S3Error('ServiceUnavailable', 'No server of the cluster can send the data right now. Please try again.', { cause: failure });
   }
 
   async read(position: number, length: number): Promise<Uint8Array> {
-    const response = await this.transport.ask(this.node, this.path, { headers: { range: `bytes=${position}-${position + length - 1}` } });
-    const timer = setTimeout(() => { response.destroy(new Error('The other node has stopped sending')); }, readMs);
-    try { return await this.collect(response, length); } finally { clearTimeout(timer); }
-  }
-
-  private async collect(response: IncomingMessage, length: number): Promise<Uint8Array> {
-    const bytes = Buffer.allocUnsafe(length);
-    let filled = 0;
-    for await (const chunk of response as AsyncIterable<Buffer>) {
-      if (response.statusCode !== 206 || filled + chunk.length > length) break;
-      filled += chunk.copy(bytes, filled);
+    for (let attempt = 1; ; attempt++) {
+      const { held } = this;
+      const source = await held;
+      if (!source) throw new S3Error('ServiceUnavailable', 'No server of the cluster has the data any more. Please try again.');
+      try { return await this.piece(source, position, length); }
+      catch (error) {
+        if (attempt > this.nodes.length) throw error;
+        source.holding.destroy();
+        // Others may read at the same time, and one of them may have gone on to the next node already.
+        if (this.held === held) {
+          this.held = RemoteSource.hold(this.transport, [...this.nodes.filter((node) => node !== source.node), source.node], this.file);
+          this.held.catch(() => {});
+        }
+      }
     }
-    if (filled !== length) throw new Error('The other node did not send all of the file');
-    return bytes;
   }
 
-  close(): Promise<void> { this.holding.destroy(); return Promise.resolve(); }
+  private async piece({ node, path }: Held, position: number, length: number): Promise<Uint8Array> {
+    const response = await this.transport.ask(node, path, { headers: { range: `bytes=${position}-${position + length - 1}` }, timeoutMs: 5000 });
+    const timer = setTimeout(() => { response.destroy(new Error('The other node has stopped sending')); }, readMs);
+    try {
+      const bytes = Buffer.allocUnsafe(length);
+      let filled = 0;
+      for await (const chunk of response as AsyncIterable<Buffer>) {
+        if (response.statusCode !== 206 || filled + chunk.length > length) break;
+        filled += chunk.copy(bytes, filled);
+      }
+      if (filled !== length) throw new Error('The other node did not send all of the file');
+      return bytes;
+    } finally { clearTimeout(timer); }
+  }
+
+  async close(): Promise<void> { (await this.held.catch(() => undefined))?.holding.destroy(); }
 }

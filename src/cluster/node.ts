@@ -87,6 +87,17 @@ async function readText(body: IncomingMessage): Promise<string> {
   return text;
 }
 
+/** A stream would leave a listener on the handle, which can be in use for many pieces. */
+async function* piecesOf(handle: FileHandle, start: number, end: number): AsyncGenerator<Uint8Array> {
+  for (let position = start; position < end;) {
+    const piece = Buffer.allocUnsafe(Math.min(end - position, 512 * 1024));
+    const { bytesRead } = await handle.read(piece, 0, piece.length, position);
+    if (!bytesRead) throw new Error('The file is shorter than it was');
+    position += bytesRead;
+    yield piece.subarray(0, bytesRead);
+  }
+}
+
 /** Passes on what arrives, unless nothing does for too long. */
 async function* withoutPauses(body: IncomingMessage, milliseconds: number): AsyncGenerator<Uint8Array> {
   const chunks = (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
@@ -138,7 +149,7 @@ export class ClusterNode implements FileCopies {
         if (expectsContinue) this.forwarded.checkContinue(request, response); else this.forwarded(request, response);
       },
       message: (node, life, receive) => { this.post({ receive, node, life }); },
-      alive: (node) => { this.post({ alive: node }); }, refused: (node) => { void this.explainRefusal(node); }, state: () => this.state ?? { life: '' },
+      alive: (node) => { this.post({ alive: node }); }, refused: (node, otherVersion) => { void this.explainRefusal(node, otherVersion); }, state: () => this.state ?? { life: '' },
     });
   }
 
@@ -256,9 +267,10 @@ export class ClusterNode implements FileCopies {
     this.lastComplaint = text;
   }
 
-  private async explainRefusal(node: string): Promise<void> {
+  private async explainRefusal(node: string, otherVersion: boolean): Promise<void> {
     const state = await this.ask(node).catch(() => undefined);
-    if (state?.cluster === undefined) return;
+    // A node that has just started may have joined since.
+    if (state?.cluster === undefined || state.cluster === this.state?.cluster && !otherVersion) return;
     this.complain(state.cluster === this.state?.cluster ? `${node} runs a version that does not work together with this one` : `${node} belongs to another cluster than ${this.name}. Empty the directory of the one that should join the other`);
   }
 
@@ -361,7 +373,11 @@ export class ClusterNode implements FileCopies {
       if (start > end || end > size) { response.writeHead(416).end(); return; }
       response.writeHead(range ? 206 : 200, { 'content-length': end - start });
       if (request.method === 'HEAD' || start === end) response.end();
-      else await pipeline(handle.createReadStream({ start, end: end - 1, autoClose: false, highWaterMark: 512 * 1024 }), response);
+      else await pipeline(piecesOf(handle, start, end), response);
+    } catch (error) {
+      // Whoever has read enough does not wait for the rest.
+      if (!known || this.held.has(held!)) throw error;
+      response.destroy();
     } finally { if (!known) await handle.close(); }
   }
 
@@ -458,14 +474,10 @@ export class ClusterNode implements FileCopies {
   async source(file: string): Promise<BlobSource | undefined> {
     // If the node does not wait for it, the object has just been replaced, or the file has just arrived.
     if (!this.options.missing.has(file)) return;
-    let failure: unknown;
-    for (const node of this.holders()) {
-      try {
-        const source = await RemoteSource.open(this.transport, node, file);
-        if (source) return source;
-      } catch (error) { failure = error; }
-    }
-    if (failure !== undefined && this.options.missing.has(file)) throw new S3Error('ServiceUnavailable', 'No server of the cluster can send the data right now. Please try again.', { cause: failure });
+    try {
+      const source = await RemoteSource.open(this.transport, this.holders(), file);
+      if (source) return source;
+    } catch (error) { if (this.options.missing.has(file)) throw error; }
     // All others have deleted it. This node will learn why in a moment.
     await sleep(50);
     return;

@@ -19,9 +19,9 @@ async function pair(t, bytesPerSecond) {
     for (const [from, to] of [[socket, other], [other, socket]]) from.on('error', () => {}).on('close', () => to.destroy());
   }).listen(0, '127.0.0.1');
   await once(wire, 'listening');
-  const seen = { sockets: new Set(), messages: [], signs: { a: 0, b: 0 } };
+  const seen = { refusals: [], sockets: new Set(), messages: [], signs: { a: 0, b: 0 } };
   const make = (name, nodes) => new Transport({ name, nodes, secret }, {
-    request: (request, response) => { seen.sockets.add(request.socket); response.end('ok'); }, forwarded: (_request, response) => response.end(), refused: () => {}, state: () => ({ life: name, cluster: 'one' }),
+    request: (request, response) => { seen.sockets.add(request.socket); response.end('ok'); }, forwarded: (_request, response) => response.end(), refused: (_node, otherVersion) => { seen.refusals.push(otherVersion); }, state: () => ({ life: name, cluster: seen.clusters?.[name] ?? 'one' }),
     message: (node, life, message) => { seen.messages.push([node, life, message]); }, alive: () => { seen.signs[name]++; },
   });
   const a = make('a', { a: `127.0.0.1:${ports[0]}`, b: `127.0.0.1:${wire.address().port}` });
@@ -63,6 +63,14 @@ test('strangers at the port for nodes get nothing and do no harm', async (t) => 
   a.send('b', { type: 'yield', term: 7 });
   await eventually(() => { assert.deepEqual(seen.messages, [['a', 'a', { type: 'yield', term: 7 }]]); });
   a.send('nobody', { type: 'yield', term: 7 });
+});
+
+test('a node that refuses says whether the versions fit', async (t) => {
+  const { a, seen } = await pair(t, 1e9);
+  seen.clusters = { b: 'two' };
+  a.send('b', { type: 'append', term: 1, index: 0, lastTerm: 0, entries: [], commit: 0, round: 1 });
+  await eventually(() => assert.ok(seen.refusals.length));
+  assert.equal(seen.refusals[0], false);
 });
 
 test('requests between nodes use a connection again', async (t) => {

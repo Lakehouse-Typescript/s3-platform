@@ -290,7 +290,7 @@ test('nobody waits for a leader whose machine is gone', async (t) => {
   assert.ok(longest < 16_000, `${longest}`);
 });
 
-test('a node reads on from another one when the object is deleted, before it has the file itself', async (t) => {
+test('a node reads on from others when the object is deleted or the sender lost, before it has the file itself', async (t) => {
   const cluster = await startCluster({ args: ['--request-log'] });
   t.after(() => cluster.stop());
   const { run, names, nodes } = cluster;
@@ -298,7 +298,7 @@ test('a node reads on from another one when the object is deleted, before it has
   const leader = await cluster.leader();
   const late = names.find((name) => name !== leader);
   await cluster.kill(late);
-  const objects = Array.from({ length: 10 }, (_, index) => ({ Key: `${index}`, Body: randomBytes(4_000_000) }));
+  const objects = Array.from({ length: 10 }, (_, index) => ({ Key: `${index}`, Body: randomBytes(index < 5 ? 4_000_000 : 16_000_000) }));
   for (const { Key, Body } of objects) await run(leader, 'PutObject', { Bucket: 'late', Key, Body });
   cluster.slow(late, 1e6);
   cluster.start(late);
@@ -314,18 +314,22 @@ test('a node reads on from another one when the object is deleted, before it has
     return { pieces, chunks: [(await pieces.next()).value] };
   }));
   assert.ok((await cluster.metrics(late)).s3_cluster_missing_files > 3);
-  await run(leader, 'DeleteObjects', { Bucket: 'late', Delete: { Objects: objects.map(({ Key }) => ({ Key })) } });
+  await run(leader, 'DeleteObjects', { Bucket: 'late', Delete: { Objects: objects.slice(0, 5).map(({ Key }) => ({ Key })) } });
   const files = async (name) => {
     const root = join(nodes.get(name).directory, 'blobs');
     return (await Promise.all((await readdir(root)).map((folder) => readdir(join(root, folder)).catch(() => [])))).flat().length;
   };
-  await eventually(async () => { for (const name of names) assert.equal(await files(name), 0, name); }, 20_000);
+  await eventually(async () => { for (const name of names) if (name !== late) assert.equal(await files(name), 5, name); }, 20_000);
   cluster.slow(late, undefined);
   for (const [index, { pieces, chunks }] of reads.entries()) {
+    // The other node has the rest as well.
+    if (index === 5) await cluster.kill(leader);
     for (let piece = await pieces.next(); !piece.done; piece = await pieces.next()) chunks.push(piece.value);
     assert.ok(Buffer.concat(chunks).equals(objects[index].Body));
   }
   await eventually(() => assert.equal(answered('GetObject'), objects.length));
+  assert.ok(!cluster.output().includes('MaxListeners'), cluster.output());
+  cluster.start(leader);
   await cluster.settled();
 });
 

@@ -559,7 +559,8 @@ export class FileObjectStore implements ObjectStore {
     });
     const orphans: string[] = [];
     for (const file of present) {
-      if (!known.has(file) && await stat(this.files.path(file)).then(() => true, () => false)) orphans.push(file);
+      // A node of a cluster gives files their names once they are complete.
+      if (!known.has(file.replace(/\.part$/u, '')) && await stat(this.files.path(file)).then(() => true, () => false)) orphans.push(file);
     }
     return { objects, bytes, damaged, orphans };
   }

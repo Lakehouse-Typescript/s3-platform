@@ -40,7 +40,7 @@ export interface ClusterNodeOptions {
 /** Asks the node that leads to send all versions of a bucket to its replication destinations again. */
 export async function resyncCluster(configuration: Omit<ClusterConfiguration, 'name'>, bucket: string): Promise<readonly string[]> {
   const nobody = () => { throw new Error('This is not a node'); };
-  const transport = new Transport({ ...configuration, name: '' }, { request: nobody, forwarded: nobody, message: nobody, state: () => ({ life: '' }) });
+  const transport = new Transport({ ...configuration, name: '' }, { request: nobody, forwarded: nobody, message: nobody, refused: nobody, state: () => ({ life: '' }) });
   try {
     for (const node of Object.keys(configuration.nodes)) {
       let text = '';
@@ -92,7 +92,7 @@ export class ClusterNode implements FileCopies {
         if (expectsContinue) this.forwarded.checkContinue(request, response); else this.forwarded(request, response);
       },
       message: (node, life, receive) => { this.post({ receive, node, life }); },
-      state: () => this.state ?? { life: '' },
+      refused: (node) => { void this.explainRefusal(node); }, state: () => this.state ?? { life: '' },
     });
   }
 
@@ -186,6 +186,12 @@ export class ClusterNode implements FileCopies {
   private complain(text: string): void {
     if (text !== this.lastComplaint) this.options.onError(new Error(text));
     this.lastComplaint = text;
+  }
+
+  private async explainRefusal(node: string): Promise<void> {
+    const state = await this.ask(node).catch(() => undefined);
+    if (state?.cluster === undefined) return;
+    this.complain(state.cluster === this.state?.cluster ? `${node} runs a version that does not work together with this one` : `${node} belongs to another cluster than ${this.name}. Empty the directory of the one that should join the other`);
   }
 
   private async ask(node: string): Promise<NodeState & { nodes: readonly string[] }> {

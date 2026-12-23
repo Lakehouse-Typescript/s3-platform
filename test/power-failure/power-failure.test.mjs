@@ -1,78 +1,23 @@
 // Cuts the power, as far as that can be simulated: whatever the server did not flush is lost or not, by chance.
 // Needs Linux, a C compiler and a file system that knows when files were created. Run it with npm run test:power.
 import assert from 'node:assert/strict';
-import { execFile, fork } from 'node:child_process';
+import { fork } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { buildLibrary, restorePower, watch } from './disk.mjs';
 import { FileObjectStore } from '../../dist/index.js';
 
 const local = (name) => fileURLToPath(new URL(name, import.meta.url));
 const rounds = Number(process.env.POWER_ROUNDS ?? 12);
 const queue = 'arn:aws:sqs:us-east-1:111111111111:queue';
-const pageBytes = 4096;
 let library;
-before(async () => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-disk-'));
-  library = join(directory, 'disk.so');
-  await promisify(execFile)('cc', ['-shared', '-fPIC', '-O2', '-Wall', '-o', library, local('disk.c'), '-ldl']);
-});
-
-async function identify(path) {
-  const info = await stat(path, { bigint: true });
-  return { id: `${info.ino}-${info.birthtimeNs}`, type: info.isDirectory() ? 'directory' : 'file' };
-}
-
-/** What a directory tree looks like to the programs that use it. */
-async function survey(path, found = new Map()) {
-  const own = await identify(path);
-  const names = new Map();
-  found.set(own.id, { path, names });
-  if (own.type === 'directory') for (const name of await readdir(path)) names.set(name, await survey(join(path, name), found).then((entry) => entry.own));
-  return { own, found };
-}
-
-/** Builds the tree that is left after the power came back. */
-class Remains {
-  constructor(shadow, live, keep) { Object.assign(this, { shadow, live, keep }); }
-
-  async read(id) { try { return await readFile(join(this.shadow, id)); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
-
-  async build({ id, type }, target) { await (type === 'directory' ? this.directory(id, target) : this.file(id, target)); }
-
-  async directory(id, target) {
-    await mkdir(target, { mode: 0o700 });
-    const flushed = new Map(((await this.read(id)) ?? '').toString().split('\n').filter(Boolean).map((line) => {
-      const [name, type, own] = line.split('\t');
-      return [name, { type, id: own }];
-    }));
-    const current = this.live.get(id)?.names ?? new Map();
-    for (const name of new Set([...flushed.keys(), ...current.keys()])) {
-      const [before, after] = [flushed.get(name), current.get(name)];
-      const entry = before?.id === after?.id || !this.keep() ? before : after;
-      if (entry) await this.build(entry, join(target, name));
-    }
-  }
-
-  async file(id, target) {
-    const flushed = (await this.read(id)) ?? Buffer.alloc(0);
-    const found = this.live.get(id);
-    const current = found ? await readFile(found.path) : flushed;
-    const result = Buffer.alloc(this.keep() ? current.length : flushed.length);
-    for (let at = 0; at < result.length; at += pageBytes) {
-      // Pages without data read as zeros.
-      const source = this.keep() ? current : flushed;
-      if (at < source.length) source.copy(result, at, at, Math.min(at + pageBytes, result.length));
-    }
-    await writeFile(target, result, { mode: 0o600 });
-  }
-}
+before(async () => { library = await buildLibrary(); });
 
 async function digest(store, key) {
   let opened;
@@ -98,13 +43,7 @@ async function run(t, { processes, keep }) {
   let events = new Set();
   for (let round = 1; round <= rounds; round++) {
     const shadow = join(root, `shadow-${round}`);
-    await mkdir(shadow);
-    const env = { ...process.env, LD_PRELOAD: library, POWER_ROOT: directory, POWER_SHADOW: shadow };
-    // Everything that is there at the start counts as flushed.
-    await new Promise((resolve, reject) => {
-      const child = fork(local('settle.mjs'), [directory], { env });
-      child.once('error', reject).once('exit', (code) => { if (code === 0) resolve(); else reject(new Error('Could not settle')); });
-    });
+    const env = await watch(library, directory, shadow);
     const underWay = new Map();
     const limit = randomInt(20, 250);
     let count = 0;
@@ -121,8 +60,7 @@ async function run(t, { processes, keep }) {
     await Promise.all(children.map(async (child) => { const [, signal] = await once(child, 'close'); assert.equal(signal, 'SIGKILL'); }));
 
     const next = join(root, `data-${round}`);
-    const { own, found } = await survey(directory);
-    await new Remains(shadow, found, keep).build(own, next);
+    await restorePower({ directory, shadow, target: next, keep });
     const store = await FileObjectStore.open({ directory: next });
     try {
       const { damaged, orphans } = await store.verify();
@@ -165,8 +103,7 @@ test('a store survives a power failure right after its creation', async (t) => {
     let expected;
     child.on('message', ({ type, key, md5 }) => { if (key === 'first') { if (type === 'start') expected = md5; else child.kill('SIGKILL'); } });
     await once(child, 'close');
-    const { own, found } = await survey(parent);
-    await new Remains(shadow, found, () => round > 0 && randomInt(round) > 0).build(own, rest);
+    await restorePower({ directory: parent, shadow, target: rest, keep: () => round > 0 && randomInt(round) > 0 });
     const store = await FileObjectStore.open({ directory: join(rest, 'data') });
     try { assert.equal(await digest(store, 'first'), expected); } finally { await store.close(); }
   }

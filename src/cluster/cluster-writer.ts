@@ -18,7 +18,7 @@ const tickMs = 50;
 const maximumGroup = 512;
 const maximumGroupBytes = 8 * 1024 ** 2;
 /** Nodes that were away for a while can go on from the log as long as it is not longer than this. */
-export const maximumLog = { entries: 200_000, bytes: 256 * 1024 ** 2 };
+const usualLog = { entries: 200_000, bytes: 256 * 1024 ** 2 };
 
 /** The disk of this node does not have what the cluster expects there. Going on would make it worse. */
 class DivergedError extends Error {
@@ -35,6 +35,8 @@ export interface ClusterWriterOptions {
   readonly nodes: readonly string[];
   readonly reply: (reply: WriterReply) => void;
   readonly notify: (notice: ClusterNotice) => void;
+  /** How long the log may get before its first half goes. */
+  readonly maximumLog?: { readonly entries: number; readonly bytes: number };
   /** For errors after which this node must not go on. */
   readonly halt: (error: unknown) => void;
 }
@@ -71,6 +73,17 @@ export class ClusterWriter extends MetadataWriter {
     super(directory);
     this.db.exec(clusterSchema);
     this.log = new ClusterLog(directory);
+    try { this.resume(); }
+    catch (error) {
+      this.log.close();
+      super.close();
+      throw error;
+    }
+    this.timer = setInterval(() => { this.guard(() => { this.raft?.tick(performance.now()); this.advance(); }); }, tickMs);
+  }
+
+  /** Goes on where this node stopped, if it belongs to a cluster. */
+  private resume(): void {
     const state = this.row('SELECT * FROM cluster');
     if (this.log.cluster === undefined) {
       // Whoever deletes the log takes the node out of its cluster.
@@ -84,7 +97,6 @@ export class ClusterWriter extends MetadataWriter {
     } else if (this.log.first > 1 || this.hasData()) throw new DivergedError(`${metadataFile} is not the one that this node of the cluster had`);
     else this.participate();
     this.releaseIncomplete();
-    this.timer = setInterval(() => { this.guard(() => { this.raft?.tick(performance.now()); this.advance(); }); }, tickMs);
   }
 
   private hasData(): boolean {
@@ -187,7 +199,7 @@ export class ClusterWriter extends MetadataWriter {
     const members = raft.admissible();
     if (members) { raft.propose({ members }); return; }
     if (this.shared.length) this.start(this.group());
-    else if (this.log.last - this.log.first > maximumLog.entries || this.log.bytes > maximumLog.bytes) this.compact();
+    else if (this.logIsLong) this.compact();
   }
 
   private refuse(messages: readonly WriterMessage[]): void {
@@ -247,7 +259,7 @@ export class ClusterWriter extends MetadataWriter {
       for (const reply of open.replies) this.cluster.reply(reply);
     }
     while (this.applied < index) this.apply(this.log.entries(this.applied + 1, maximumGroupBytes).filter((entry) => entry.index <= index));
-    if (this.raft?.role !== 'leader' && (this.log.last - this.log.first > maximumLog.entries || this.log.bytes > maximumLog.bytes)) this.compact();
+    if (this.raft?.role !== 'leader' && this.logIsLong) this.compact();
   }
 
   private settle(applied: number, term: number): void {
@@ -328,6 +340,11 @@ export class ClusterWriter extends MetadataWriter {
     const files = (result as string[]).filter((file) => !undecided.has(file));
     for (const file of files) this.removing.add(file);
     return files;
+  }
+
+  private get logIsLong(): boolean {
+    const { entries, bytes } = this.cluster.maximumLog ?? usualLog;
+    return this.log.last - this.log.first > entries || this.log.bytes > bytes;
   }
 
   /** Shortens the log. Its changes have to be safe in the database first. */

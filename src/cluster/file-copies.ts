@@ -5,6 +5,8 @@ import type { Transport } from './transport.js';
 
 /** What a node may fall behind while a file is written. It fetches the file later. */
 const maximumWaiting = 16 * 1024 ** 2;
+/** With this much on the way to too many nodes, the client has to wait. */
+const enough = 4 * 1024 ** 2;
 const stalledMs = 10_000;
 /** Flushing a large file can take a while. */
 const flushMs = 60_000;
@@ -66,10 +68,9 @@ export class FileCopy {
       if (copy.state !== 'open') continue;
       if (copy.request.writableLength > maximumWaiting) { copy.request.destroy(); continue; }
       copy.request.cork();
-      let room = true;
-      for (const chunk of chunks) room = copy.request.write(chunk);
+      for (const chunk of chunks) copy.request.write(chunk);
       copy.request.uncork();
-      if (!room && !copy.full) { copy.full = true; this.expect(copy, stalledMs); }
+      if (copy.request.writableLength > enough && !copy.full) { copy.full = true; this.expect(copy, stalledMs); }
     }
     await this.until(() => this.count(({ state, full }) => state === 'open' && !full) >= this.needed);
   }

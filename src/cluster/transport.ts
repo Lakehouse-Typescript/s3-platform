@@ -20,8 +20,10 @@ export interface ClusterConfiguration {
 }
 
 const identity = 's3-platform';
+/** Changes with the messages between nodes, and with the tables that they share. */
+const protocol = '1';
 // Both ends have the secret, so there is no need for certificates. Every connection gets keys of its own.
-const ciphers = 'ECDHE-PSK-CHACHA20-POLY1305';
+const ciphers = 'DHE-PSK-AES256-GCM-SHA384';
 const connectMs = 3_000;
 const maximumFrame = 1024 ** 3;
 const maximumWaiting = 64 * 1024 ** 2;
@@ -139,6 +141,8 @@ export interface Handlers {
   /** Answers requests of S3 clients that another node has passed on. */
   readonly forwarded: (request: IncomingMessage, response: ServerResponse, expectsContinue: boolean) => void;
   readonly message: (node: string, life: string, message: Message) => void;
+  /** Another node does not see this one as a member of the same cluster, at least not yet. */
+  readonly refused: (node: string) => void;
   /** The life of this node, and the cluster that it belongs to. */
   readonly state: () => { readonly life: string; readonly cluster?: string };
 }
@@ -155,7 +159,7 @@ export class Transport {
     this.key = Buffer.from(hkdfSync('sha256', configuration.secret, '', 's3-platform cluster', 32));
     this.agent = new Agent({ keepAlive: true, maxFreeSockets: 32, scheduling: 'lifo', maxCachedSessions: 0 });
     this.server = createServer({
-      ciphers, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true,
+      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true,
     });
     // An upload may stand still for as long as its client likes.
     Object.assign(this.server, { requestTimeout: 0, headersTimeout: 60_000, keepAliveTimeout: 65_000 });
@@ -165,6 +169,8 @@ export class Transport {
       else this.handlers.request(request, response, String(request.headers['x-node']));
     };
     this.server.on('request', (request, response) => { answer(request, response, false); });
+    // HTTP lets servers ignore expectations they do not know.
+    this.server.on('checkExpectation', (request, response) => { answer(request, response, false); });
     this.server.on('checkContinue', (request, response) => { answer(request, response, true); });
     this.server.on('upgrade', (request: IncomingMessage, socket: Socket) => { this.accept(request, socket); });
     this.server.on('connection', (socket: Socket) => { this.sockets.add(socket); socket.once('close', () => this.sockets.delete(socket)); });
@@ -184,7 +190,7 @@ export class Transport {
     const { cluster } = this.handlers.state();
     const node = String(request.headers['x-node']);
     const life = String(request.headers['x-life']);
-    if (cluster === undefined || request.headers['x-cluster'] !== cluster || !this.links.has(node)) { socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n'); return; }
+    if (cluster === undefined || request.headers['x-cluster'] !== cluster || request.headers['x-protocol'] !== protocol || !this.links.has(node)) { socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n'); return; }
     socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: raft\r\n\r\n');
     socket.setNoDelay(true);
     readMessages(socket, (message) => { this.handlers.message(node, life, message); }).catch(() => {}).finally(() => { socket.destroy(); });
@@ -193,12 +199,16 @@ export class Transport {
   private async connect(node: string): Promise<Socket> {
     const { life, cluster } = this.handlers.state();
     if (cluster === undefined) throw new Error('This node does not belong to a cluster');
-    const request = this.request(node, { path: '/raft', agent: false, headers: { connection: 'Upgrade', upgrade: 'raft', 'x-life': life, 'x-cluster': cluster } });
+    const request = this.request(node, { path: '/raft', agent: false, headers: { connection: 'Upgrade', upgrade: 'raft', 'x-life': life, 'x-cluster': cluster, 'x-protocol': protocol } });
     request.end();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { request.destroy(new Error('The other node does not answer')); }, connectMs);
       request.once('upgrade', (_response: IncomingMessage, socket: Duplex) => { clearTimeout(timer); resolve(socket as Socket); });
-      request.once('response', (response: IncomingMessage) => { response.resume(); request.destroy(new Error('The other node refuses')); });
+      request.once('response', (response: IncomingMessage) => {
+        response.resume();
+        request.destroy(new Error('The other node refuses'));
+        this.handlers.refused(node);
+      });
       request.once('error', (error) => { clearTimeout(timer); reject(error); });
     });
   }

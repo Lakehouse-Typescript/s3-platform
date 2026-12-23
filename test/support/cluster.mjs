@@ -66,7 +66,7 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
     start(name) {
       const node = nodes.get(name);
       const child = spawn(process.execPath, [bin, 'serve', '--data-dir', node.directory, '--port', node.port, '--admin-port', node.admin, '--cluster-file', node.file, '--cluster-node', name, ...args], {
-        env: { ...process.env, S3_ACCESS_KEY_ID: credentials.accessKeyId, S3_SECRET_ACCESS_KEY: credentials.secretAccessKey, ...environment }, stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, S3_ACCESS_KEY_ID: credentials.accessKeyId, S3_SECRET_ACCESS_KEY: credentials.secretAccessKey, ...environment, ...node.environment }, stdio: ['ignore', 'pipe', 'pipe'],
       });
       const add = (text) => { node.output += text; if (process.env.S3_TEST_CLUSTER_OUTPUT) process.stderr.write(`${name}: ${text}`); };
       child.stdout.on('data', add);

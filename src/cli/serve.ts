@@ -165,7 +165,10 @@ class AdminServer implements Service {
         const path = request.url?.replace(/\?.*$/u, '');
         if (path === '/health') { await store.check(); await check(); response.setHeader('content-type', 'text/plain').end('ok\n'); }
         else if (path === '/metrics') { const text = await (await metrics()).render(store, replicator()?.progress()) + await details(); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
-        else { response.statusCode = 404; response.end('Not found\n'); }
+        else if (path === '/leader' && store.cluster) {
+          response.statusCode = store.cluster.leads ? 200 : 503;
+          response.setHeader('content-type', 'text/plain').end(`${store.cluster.leader ?? 'nobody'}\n`);
+        } else { response.statusCode = 404; response.end('Not found\n'); }
       })().catch((error: unknown) => { report(error); response.statusCode = 503; response.end('failed\n'); });
     });
   }

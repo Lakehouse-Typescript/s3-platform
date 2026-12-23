@@ -55,7 +55,8 @@ Services
   --lifecycle-interval <seconds>  Time between lifecycle runs (default 3600)
   --lifecycle-day <seconds>       Shorten a lifecycle day, to test rules
   --access-log-interval <seconds> Time between deliveries of bucket access logs (default 300)
-  --admin-port <number>           Serve /health and /metrics on this port of the listen address
+  --admin-port <number>           Serve /health and /metrics on this port of the listen address,
+                                  and /leader, which only answers 200 on the leader of a cluster
   --request-log                   Write every request to standard output as a line of JSON
 
   --help                          Show this help

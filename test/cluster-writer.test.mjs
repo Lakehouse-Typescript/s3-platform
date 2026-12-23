@@ -13,7 +13,7 @@ const names = ['a', 'b', 'c'];
 const limit = { entries: 40, bytes: 1e9 };
 
 class Nodes {
-  running = new Map(); halted = new Map(); behind = []; copies = 0; sequence = 0; replies = new Map();
+  running = new Map(); halted = new Map(); behind = []; copies = 0; sequence = 0; replies = new Map(); lost = () => false;
   constructor(root) { this.root = root; }
   directory(name) { return join(this.root, name); }
   async start(name) {
@@ -23,7 +23,7 @@ class Nodes {
       name, nodes: names, maximumLog: limit, halt: (error) => { this.halted.set(name, error); this.stop(name); },
       reply: ({ id, result, error }) => { this.replies.get(id)?.(error ?? { result }); this.replies.delete(id); },
       notify: (notice) => {
-        if (notice.notice === 'send') setImmediate(() => { this.running.get(notice.node)?.take([{ receive: notice.message, node: name, life: writer.log.life }]); });
+        if (notice.notice === 'send' && !this.lost(name, notice.node, notice.message)) setImmediate(() => { this.running.get(notice.node)?.take([{ receive: notice.message, node: name, life: writer.log.life }]); });
         if (notice.notice === 'behind') void this.copy(notice.leader, name);
       },
     });
@@ -126,9 +126,15 @@ test('writers make the same changes, and a node that was away long gets a copy',
   cluster.stop('c');
   for (let index = 0; index < 150; index++) await cluster.put('a', `long-${index % 7}`);
   assert.ok(cluster.running.get('a').log.last - cluster.running.get('a').log.first <= limit.entries + 1);
+  // While a node takes a copy, the log has to keep what comes after it.
+  const hold = await cluster.command('a', 'hold', {});
+  for (let index = 0; index < 100; index++) await cluster.put('a', `held-${index % 7}`);
+  assert.ok(cluster.running.get('a').log.first <= hold + 1);
+  await cluster.command('a', 'hold', { release: hold });
+  await cluster.put('a', 'held');
+  await eventually(() => { const { last, first } = cluster.running.get('a').log; assert.ok(last - first <= limit.entries + 1); });
   await cluster.start('c');
-  const busy = (async () => { for (let index = 0; index < 200; index++) await cluster.put('a', `busy-${index}`); })();
-  await busy;
+  for (let index = 0; index < 200; index++) await cluster.put('a', `busy-${index}`);
   await cluster.same();
   assert.ok(cluster.copies > before);
   await eventually(async () => { assert.deepEqual((await cluster.status('a')).followers.map(({ behind }) => behind), [0, 0]); });
@@ -199,6 +205,19 @@ test('nodes keep the files that an object needs, and no others', async (t) => {
   await assert.rejects(cluster.write('b', 'reserve', { file: file(), instance: `term:${term - 1}` }, term - 1), { code: 'ServiceUnavailable' });
   await cluster.write('b', 'release', { file: refused }, term);
   assert.deepEqual([cluster.list('b', 'garbage'), cluster.list('b', 'pending')], [[refused], [old]]);
+
+  // A node has an entry and does not know whether it counts. Its file must stay, although its transfer has ended.
+  const undecided = file();
+  await cluster.write('a', 'reserve', { file: undecided, instance: 'lock' });
+  await cluster.write('c', 'reserve', { file: undecided, instance: `term:${term}` }, term);
+  for (const name of ['a', 'c']) await place(cluster, name, undecided);
+  cluster.lost = (from, to, message) => to === 'c' && !message.entries?.length;
+  await cluster.put('a', 'undecided', { blob: { file: undecided, term } });
+  await cluster.write('c', 'release', { file: undecided }, term);
+  assert.deepEqual([cluster.list('c', 'garbage').includes(undecided), (await cluster.write('c', 'garbage', { limit: 10 })).includes(undecided)], [true, false]);
+  cluster.lost = () => false;
+  await cluster.same();
+  assert.ok(!cluster.list('c', 'garbage').includes(undecided) && !cluster.list('c', 'missing').includes(undecided));
 
   // Replacing an object discards its file on every node.
   await cluster.put('a', 'everywhere');

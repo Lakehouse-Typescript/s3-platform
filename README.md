@@ -1,9 +1,10 @@
 # s3-platform
 
-A self-hosted object storage server that speaks the S3 API, written in TypeScript. It runs on one machine, needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure.
+A self-hosted object storage server that speaks the S3 API, written in TypeScript. It needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure. It runs on one machine, or on three, five or seven that replace each other when one fails.
 
 - **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites, conditional writes, and SQL over CSV, JSON and Parquet with S3 Select. See [what is supported and how it was checked](docs/compatibility.md).
 - **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
+- **Available.** A [cluster](#cluster) keeps every object on all of its machines and goes on without a minority of them.
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
 
@@ -144,6 +145,38 @@ s3-platform serve --encryption-keys-file keys.json
 
 Clients can now ask for `AES256` or `aws:kms`, per object or as the default of a bucket. Each object gets its own key, and the keys in the file wrap those. Keep the file apart from your backups, because encrypted objects cannot be read without it. Keys that clients send themselves (SSE-C) work without the file, but only over TLS.
 
+## Cluster
+
+Three machines go on when one is lost, five when two are, and seven when three are. All of them have all of the data. A write is acknowledged when a majority has it on disk, and a read through any node sees every write that was acknowledged before it. Conditions such as `If-None-Match` hold across the whole cluster.
+
+Give every node the same file, which only you can read. The secret gives full access to the cluster. `openssl rand -hex 32` makes one:
+
+```json
+{
+  "secret": "at-least-32-random-characters-that-all-nodes-share",
+  "nodes": { "a": "10.0.0.1:9100", "b": "10.0.0.2:9100", "c": "10.0.0.3:9100" }
+}
+```
+
+Start each node with its own name, and otherwise with the same options, credentials and encryption keys:
+
+```sh
+s3-platform serve --data-dir ./data --host 0.0.0.0 --admin-port 9001 --cluster-file cluster.json --cluster-node a
+```
+
+The nodes talk to each other over the ports in the file, encrypted and authenticated with the secret. At most one of them may start with data, which the cluster then takes over. That turns an existing server into a cluster.
+
+- **Clients.** Every node answers every request. One node leads, and the others pass requests on to it, which costs time. Put a load balancer in front that prefers the node whose `/leader` on the admin port answers 200, or use `/health`, which does so on every node that can reach a leader.
+- **Failures.** If the leader is lost, another one takes over within a few seconds. Requests wait for that for up to 15 seconds. A node that is stopped with SIGTERM hands over first, in a fraction of a second. So update one node after the other, and wait for `/health` in between.
+- **No majority.** Requests get the error `ServiceUnavailable` with status 503, reads as well. A write that gets it may have happened or not, as with S3.
+- **Clocks.** Elections do not depend on them, but signatures, lifecycle rules and locks do. Keep them in sync.
+- **A new machine.** Start it under the name of the lost one with an empty data directory. If its address has changed, change it in the file of every node and restart them one after the other. The node copies everything, and `s3_cluster_missing_files` in `/metrics` falls to 0. Wait for that before you take away another one.
+- **Backups.** Never put an old copy of a data directory back into a node, since the node then no longer has what it has confirmed. Empty the directory instead. To go back to a backup, start a new cluster with it.
+- **Majority lost for good.** Pick the node with the highest `s3_cluster_applied_entries` in `/metrics`, stop all, and delete `cluster.sqlite` and the files `cluster.sqlite-wal` and `cluster.sqlite-shm` in its data directory. Start it together with nodes that have empty directories. The last writes before the loss can be gone, even if they were acknowledged.
+- **Limits.** The number of nodes is fixed at the start. Each node uses `--workers 1`. Nodes belong into one data center or into close ones, because every write waits for a round trip. If the leader is lost, so are up to five minutes of access log lines that it had not delivered.
+
+A cluster protects from the loss of machines. It does not protect from deleting by mistake, for which there is versioning, nor from the loss of the whole place, for which there is replication.
+
 ## Replication
 
 Buckets can send their versions to other servers, with the replication rules of S3. Two servers that replicate to each other both take writes, and in the end agree on every version and on the current one.
@@ -225,7 +258,7 @@ try {
 
 **Processes.** `--workers 4` answers requests in four processes. Hashing, file access, the database and S3 Select run on other threads in any case, so one process goes a long way. Two help with many small downloads and with large uploads.
 
-**Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. A metrics configuration of a bucket adds counters of its own there, for a prefix or for tags. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
+**Monitoring.** `--admin-port` serves `/health`, `/leader` for clusters, and Prometheus `/metrics`. A metrics configuration of a bucket adds counters of its own there, for a prefix or for tags. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
 
 **Notifications.** `--event-targets-file` maps ARNs to webhooks: `{ "arn:aws:sqs:us-east-1:111111111111:queue": { "url": "https://example.com/hook" } }`. Buckets name the ARN in their notification configuration. If the server has several accounts, each webhook needs a list of the `accounts` whose buckets may use it. An event is stored in the same transaction as the change it reports, so neither exists without the other. It is kept until the webhook accepts it, for a day at most, and may arrive twice after a crash.
 
@@ -252,6 +285,8 @@ Metadata is in a SQLite database. Objects up to 64 KiB are stored in it too, lar
 
 `npm run test:power` checks this against power failures. It records what the server flushes, stops it at a random moment, and starts it again from a copy of the disk that holds only the flushed data, or that and a random part of the rest. Every acknowledged change has to be there, and no other file may be left over. Disks that report a flush before it is done are outside what software can check.
 
+In a cluster, the leader keeps a transaction open until a majority has the same change on disk, with the [Raft](https://raft.github.io) algorithm, and the files that belong to it. The tests cut connections, freeze and kill processes, and wipe disks at random while clients write, and compare every node with what was acknowledged. The power failures hit all nodes at once.
+
 Several server processes on one machine can share a directory. It has to be on a local file system. Network file systems such as NFS are not supported.
 
 ## Performance
@@ -277,7 +312,8 @@ Four virtual cores, shared with the load generator, one local ext4 disk, Node.js
 
 ## Limits
 
-- Each server holds all of its data on one machine. There is no cluster and no erasure coding. Use redundant disks, and [replication](#replication) for a second copy. It is asynchronous, so conditions such as `If-None-Match` hold on one server and not across two.
+- Every node of a [cluster](#cluster) holds all of the data. There is no erasure coding, and more nodes add safety, not space or speed. The largest disk of one machine is the limit.
+- [Replication](#replication) between servers is asynchronous, so conditions such as `If-None-Match` do not hold across them.
 - New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
 - What else differs from AWS is in [docs/compatibility.md](docs/compatibility.md).
 

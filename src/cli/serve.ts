@@ -336,6 +336,7 @@ async function clusterMetrics(node: ClusterNode, store: FileObjectStore): Promis
     ...family('s3_cluster_leader', 'Whether this node leads the cluster.', [['', Number(node.leads)]]),
     ...family('s3_cluster_has_leader', 'Whether this node knows who leads.', [['', Number(node.leader !== undefined)]]),
     ...family('s3_cluster_term', 'Goes up with each election.', [['', term]]),
+    ...family('s3_cluster_applied_entries', 'Changes that this node has made since the cluster started.', [['', applied]]),
     ...family('s3_cluster_unapplied_entries', 'Changes that this node knows to be decided and has not made yet.', [['', commit - applied]]),
     ...family('s3_cluster_missing_files', 'Data files that this node still has to fetch from another one.', [['', store.missingFiles()]]),
     ...family('s3_cluster_follower_behind_entries', 'Changes that another node does not have yet.', followers.map(({ node: name, behind }) => [`{node="${name}"}`, behind])),

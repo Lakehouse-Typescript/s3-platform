@@ -29,7 +29,7 @@ Storage classes are labels here. A transition changes the class of an object and
 
 ## Ceph s3-tests
 
-The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough public test of S3 servers. Its file `test_s3.py` gives 1,278 passed, 134 failed and 89 skipped tests. Each failure was looked at one by one. In all of them, the test and the behaviour that AWS documents disagree, the test uses something only Ceph has, or the feature is listed as not supported above.
+The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough public test of S3 servers. Its file `test_s3.py` gives 1,278 passed, 134 failed and 89 skipped tests. The same tests pass on a cluster of three nodes, asked through a node that does not lead. Each failure was looked at one by one. In all of them, the test and the behaviour that AWS documents disagree, the test uses something only Ceph has, or the feature is listed as not supported above.
 
 | Tests | Number | Why they fail |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ It differs from AWS in this:
 
 ## Differences from AWS
 
-- Bucket names are unique per server, and creating a bucket that you own already succeeds, as in us-east-1.
+- Bucket names are unique per server or cluster, and creating a bucket that you own already succeeds, as in us-east-1.
 - `If-None-Match` on a write also accepts entity tags. AWS accepts only `*`.
 - DeleteObjects works without `Content-MD5` or a checksum.
 - Lifecycle rules move small objects to other classes too, unless the configuration asks for `all_storage_classes_128K`. AWS has not done that by default since September 2024.

@@ -168,7 +168,9 @@ test('writes inventories only where the owner of the destination allows it', asy
   const inventory = worker({ onError: (error) => errors.push(error) });
   const written = async (at) => (await inventory.run(at)).filter(({ bucket }) => bucket === Bucket).length;
   await putInventory(Bucket, 'x', inventoryOf(target, {}, { Encryption: { SSEKMS: { KeyId: 'reports' } } }));
-  assert.deepEqual([await written(), await written(), errors.length], [0, 0, 1]);
+  // The same refusal is only told once, also when time goes on.
+  const now = Date.now();
+  assert.deepEqual([await written(now), await written(now + 60_000), await written(now + day), errors.length], [0, 0, 0, 1]);
   assert.match(String(errors[0].cause), /AccessDenied|does not allow s3\.amazonaws\.com/u);
   await accept(target, 'another-bucket');
   assert.equal(await written(), 0);
@@ -185,6 +187,21 @@ test('writes inventories only where the owner of the destination allows it', asy
     const { ServerSideEncryption, SSEKMSKeyId, ObjectLockMode } = await s3.run('HeadObject', { Bucket: target, Key });
     assert.deepEqual([ServerSideEncryption, SSEKMSKeyId, ObjectLockMode], ['aws:kms', 'reports', 'GOVERNANCE']);
   }
+  // Nothing stays behind of a report that cannot be finished, however often it is tried.
+  const half = await s3.bucket();
+  const policy = (Resource) => s3.run('PutBucketPolicy', { Bucket: half, Policy: JSON.stringify({ Statement: [
+    { Effect: 'Allow', Principal: { Service: 's3.amazonaws.com' }, Action: 's3:PutObject', Resource: arn(half) + '/*' }, { Effect: 'Deny', Principal: '*', Action: 's3:PutObject', Resource }] }) });
+  await putInventory(Bucket, 'x', inventoryOf(half));
+  for (const part of ['data', 'hive', '*manifest.json', '*manifest.checksum']) {
+    await policy(`${arn(half)}/*/${part}*`);
+    assert.equal(await written(), 0, part);
+  }
+  await policy(arn(half) + '/none');
+  const failing = { __proto__: s3.store, putObject: (input, body) => input.key.endsWith('manifest.json') ? Promise.reject(new Error('disk full')) : s3.store.putObject(input, body) };
+  errors.length = 0;
+  assert.deepEqual((await worker({ store: failing, onError: (error) => errors.push(error) }).run()).filter(({ bucket }) => bucket === Bucket), []);
+  assert.match(String(errors[0].cause), /disk full/u);
+  assert.equal((await s3.run('ListObjectVersions', { Bucket: half })).Versions, undefined);
   // A destination that is gone.
   const lost = await s3.bucket();
   await putInventory(Bucket, 'x', inventoryOf(lost));

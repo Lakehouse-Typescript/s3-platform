@@ -164,7 +164,7 @@ export class InventoryWorker {
   }
 
   /** The bucket that a report goes to, once it is clear that its owner wants it there. */
-  private async destination(source: BucketInfo, { destination: { bucket, account, encryption } }: InventoryConfiguration, key: string): Promise<BucketInfo> {
+  private async destination(source: BucketInfo, { destination: { bucket, account, encryption } }: InventoryConfiguration, folder: string, key: string): Promise<BucketInfo> {
     const target = await findBucket(this.options.store, bucket);
     if (!target) throw new S3Error('InvalidS3DestinationBucket', `The destination bucket ${bucket} does not exist`);
     if (account !== undefined && owningAccount(this.options, target).id !== account) throw new S3Error('InvalidS3DestinationBucket', `The destination bucket ${bucket} belongs to another account than ${account}`);
@@ -172,7 +172,8 @@ export class InventoryWorker {
       's3:x-amz-acl': 'bucket-owner-full-control', 's3:x-amz-server-side-encryption': encryption?.algorithm,
       's3:x-amz-server-side-encryption-aws-kms-key-id': encryption?.algorithm === 'aws:kms' ? encryption.keyId : undefined,
     });
-    if (decision !== 'allow') throw new S3Error('AccessDenied', `The policy of the bucket ${bucket} does not allow ${service} to do s3:PutObject for ${key}`);
+    // The name of the file is new each time. With it, every attempt would look like another failure.
+    if (decision !== 'allow') throw new S3Error('AccessDenied', `The policy of the bucket ${bucket} does not allow ${service} to do s3:PutObject for every file below ${folder}`);
     return target;
   }
 
@@ -196,17 +197,31 @@ export class InventoryWorker {
     };
   }
 
+  /** Removes what there is of a report that failed. Each new attempt writes files with new names, so they would pile up. */
+  private async discard(bucket: string, written: readonly ObjectVersion[]): Promise<void> {
+    for (const { key, versionId, owner } of written) {
+      // Files that a lock protects stay, and so does everything if the store itself is what failed.
+      await this.options.store.deleteObject({ bucket, key, versionId, owner }).catch(() => {});
+    }
+  }
+
   private async write(bucket: BucketInfo, id: string, configuration: InventoryConfiguration, now: number): Promise<InventoryReport> {
     const { destination: { format, prefix, encryption }, destination } = configuration;
     const folder = `${prefix === undefined ? '' : prefix + '/'}${bucket.name}/${id}/`;
     const stamp = new Date(now).toISOString().slice(0, 16).replace(':', '-');
     const manifest = `${folder}${stamp}Z/manifest.json`;
+    const checksum = `${folder}${stamp}Z/manifest.checksum`;
+    const symlinks = `${folder}hive/dt=${stamp.replace('T', '-')}/symlink.txt`;
+    const dataFile = () => `${folder}data/${randomUUID()}.${format === 'CSV' ? 'csv.gz' : 'parquet'}`;
+    const written: ObjectVersion[] = [];
     const put = async (key: string, contentType: string, body: ReturnType<typeof objectBody>) => {
-      const target = await this.destination(bucket, configuration, key);
-      return deliver(this.options, { source: bucket, target, key, contentType, ...(encryption ? { encryption } : {}) }, body);
+      const target = await this.destination(bucket, configuration, folder, key);
+      const stored = await deliver(this.options, { source: bucket, target, key, contentType, ...(encryption ? { encryption } : {}) }, body);
+      written.push(stored);
+      return stored;
     };
     // Before the bucket is read at all.
-    await this.destination(bucket, configuration, manifest);
+    for (const key of [dataFile(), symlinks, manifest, checksum]) await this.destination(bucket, configuration, folder, key);
     const columns = reportColumns(configuration);
     const rows = this.rows(bucket, configuration);
     const pages = Math.ceil((this.options.rowsPerFile ?? 1_000_000) / pageRows);
@@ -221,8 +236,8 @@ export class InventoryWorker {
       }
     };
     const root = 's3.inventory';
-    do {
-      const key = `${folder}data/${randomUUID()}.${format === 'CSV' ? 'csv.gz' : 'parquet'}`;
+    const writeFile = async () => {
+      const key = dataFile();
       const lines = async function* () {
         for await (const batch of batches()) yield batch.map((row) => row.map((value, index) => csvValue(columns[index]!, value)).join(',') + '\n').join('');
       };
@@ -230,15 +245,22 @@ export class InventoryWorker {
       const body = objectBody(format === 'CSV' ? pipeline(Readable.from(lines()), createGzip(), () => {}) : parquetFile(root, columns, batches()));
       const { size } = await put(key, format === 'CSV' ? 'application/x-gzip' : 'application/vnd.apache.parquet', body);
       files.push({ key, size, MD5checksum: body.digests().md5 });
-    } while (page);
-    const text = JSON.stringify({
+    };
+    const manifestText = () => JSON.stringify({
       sourceBucket: bucket.name, destinationBucket: 'arn:aws:s3:::' + destination.bucket, version: '2016-11-30', creationTimestamp: String(now), fileFormat: format,
       fileSchema: format === 'CSV' ? columns.map(({ field }) => field).join(', ') : parquetSchema(root, columns), files,
     }, null, 2);
-    await put(`${folder}hive/dt=${stamp.replace('T', '-')}/symlink.txt`, 'text/plain', objectBody(files.map(({ key }) => `s3://${destination.bucket}/${key}`).join('\n') + '\n'));
-    // Whoever waits for a report looks for the checksum, so it comes last.
-    await put(manifest, 'application/json', objectBody(text));
-    await put(manifest.replace(/json$/u, 'checksum'), 'text/plain', objectBody(createHash('md5').update(text).digest('hex')));
+    try {
+      do await writeFile(); while (page);
+      await put(symlinks, 'text/plain', objectBody(files.map(({ key }) => `s3://${destination.bucket}/${key}`).join('\n') + '\n'));
+      const text = manifestText();
+      await put(manifest, 'application/json', objectBody(text));
+      // Whoever waits for a report looks for the checksum, so it comes last.
+      await put(checksum, 'text/plain', objectBody(createHash('md5').update(text).digest('hex')));
+    } catch (error) {
+      await this.discard(destination.bucket, written);
+      throw error;
+    }
     return { bucket: bucket.name, id, manifest, files: files.length, rows: count };
   }
 }

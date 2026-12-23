@@ -56,7 +56,7 @@ test('calls it does not know never end up as the plain call', async () => {
   for (const [method, path] of [
     ['PUT', 'key?annotation&annotationName=a'], ['DELETE', 'key?annotation&annotationName=a'], ['GET', 'key?annotation'], ['PUT', 'key?renameObject'], ['PUT', 'key?encryption'],
     ['PUT', 'key?some-new-call'], ['DELETE', 'key?some-new-call='], ['DELETE', '?some-new-call'], ['DELETE', '?metadataConfiguration'], ['DELETE', '?metadataTable'], ['POST', '?metadataTable'],
-    ['PUT', '?metadataJournalTable'], ['PUT', '?abac'], ['GET', '?abac'], ['GET', '?session'],
+    ['PUT', '?metadataJournalTable'], ['PUT', '?metadataInventoryTable'], ['GET', '?session'],
   ]) {
     const { status, text } = await s3.raw(method, `/${Bucket}/${path}`.replace('/?', '?'), { body: method === 'PUT' ? 'other' : '' });
     assert.deepEqual([status, errorCode(text)], [501, 'NotImplemented'], `${method} ${path}`);

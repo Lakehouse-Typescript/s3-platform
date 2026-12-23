@@ -5,7 +5,7 @@ import { createServer, Agent, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { after, before, test } from 'node:test';
 import { createS3RequestHandler, FileObjectStore } from '../dist/index.js';
-import { errorCode, eventually, startServer, users } from './support/server.mjs';
+import { errorCode, eventually, fails, startServer, users } from './support/server.mjs';
 import { chunked, sign } from './support/signer.mjs';
 
 const mib = 1024 ** 2;
@@ -247,6 +247,14 @@ test('requester pays only applies to others', async () => {
   assert.equal((await s3.raw('GET', `/${Bucket}/a`, { user: 'other' })).status, 403);
   assert.equal((await s3.raw('GET', `/${Bucket}/a`, { user: null })).status, 403);
   assert.equal((await s3.get(Bucket, 'a', { RequestPayer: 'requester' }, 'other')).RequestCharged, 'requester');
+  // The source of a copy is read as well.
+  const own = await s3.bucket({}, 'other');
+  const copy = { Bucket: own, Key: 'b', CopySource: `${Bucket}/a` };
+  const { UploadId } = await s3.run('CreateMultipartUpload', { Bucket: own, Key: 'b' }, 'other');
+  for (const [name, input] of [['CopyObject', copy], ['UploadPartCopy', { ...copy, UploadId, PartNumber: 1 }]]) {
+    await assert.rejects(s3.run(name, input, 'other'), fails(403, 'AccessDenied'));
+    assert.equal((await s3.run(name, { ...input, RequestPayer: 'requester' }, 'other')).RequestCharged, 'requester');
+  }
 });
 
 test('failures of the store and of callbacks do not reach the client', async (t) => {

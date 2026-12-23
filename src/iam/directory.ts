@@ -81,7 +81,7 @@ class Snapshot {
   private parse(documents: readonly string[]): Policy[] {
     return documents.map((document) => {
       let policy = this.policies.get(document);
-      if (!policy) this.policies.set(document, policy = parsePolicy(document, { kind: 'identity' }));
+      if (!policy) this.policies.set(document, policy = parsePolicy(document, { kind: 'identity', stored: true }));
       return policy;
     });
   }

@@ -45,7 +45,7 @@ export function parsedBucketPolicy(bucket: BucketInfo): ParsedBucketPolicy | und
 
 /** Checks conditions that concern the bucket as a whole, whatever the call does with it. */
 export async function admitToBucket(context: RequestContext): Promise<void> {
-  const { bucketName, principal } = context;
+  const { bucketName } = context;
   const expected = context.option('x-amz-expected-bucket-owner');
   const bucket = await context.bucket().catch((error: unknown) => {
     if (error instanceof S3Error && error.code === 'NoSuchBucket') return;
@@ -55,6 +55,12 @@ export async function admitToBucket(context: RequestContext): Promise<void> {
   if (expected !== undefined && expected !== bucket.owner) {
     if (context.accountOf(bucket.owner)?.id !== expected) throw new S3Error('AccessDenied', 'Access Denied');
   }
+  assertPayer(context, bucket);
+}
+
+/** Checks that callers from other accounts agree to pay, if the bucket wants that. */
+export function assertPayer(context: RequestContext, bucket: BucketInfo): void {
+  const { principal } = context;
   if (bucket.configuration.requestPayment !== 'Requester' || principal.account?.canonicalId === bucket.owner) return;
   if (principal.type === 'anonymous' || context.option('x-amz-request-payer')?.toLowerCase() !== 'requester') {
     throw new S3Error('AccessDenied', 'Access Denied');

@@ -149,6 +149,20 @@ test('policies can tell what makes an object, and which version is meant', async
   await assert.rejects(as('GetObject', { Key: 'new' }), denied);
 });
 
+test('a copy needs the permission for the tags of the version that it names', async () => {
+  const Bucket = await s3.bucket();
+  await s3.run('PutBucketVersioning', { Bucket, VersioningConfiguration: { Status: 'Enabled' } });
+  const { VersionId } = await s3.put(Bucket, 'key', '', { Tagging: 'a=1' });
+  const allow = { Effect: 'Allow', Principal: { AWS: 'arn:aws:iam::111111111111:user/nobody' }, Action: 's3:*' };
+  const copy = (version = '') => s3.run('CopyObject', { Bucket, Key: 'copy', CopySource: `${Bucket}/key${version}` }, 'nobody');
+  await policy(Bucket, allow, { Effect: 'Deny', Principal: '*', Action: 's3:GetObjectVersionTagging' });
+  await copy();
+  await assert.rejects(copy('?versionId=' + VersionId), denied);
+  await policy(Bucket, allow, { Effect: 'Deny', Principal: '*', Action: 's3:GetObjectTagging' });
+  await copy('?versionId=' + VersionId);
+  await assert.rejects(copy(), denied);
+});
+
 test('only the account of the owner can work with a bucket policy', async () => {
   const Bucket = await s3.bucket();
   const Policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: '*', Action: 's3:*', Resource: `arn:aws:s3:::${Bucket}` }] });

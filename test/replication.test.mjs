@@ -504,11 +504,57 @@ test('a server that does not know a checksum gets the data anyway, with its MD5 
   await one.run('CompleteMultipartUpload', { Bucket: source, Key: 'parts', UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag: part.ETag, ChecksumXXHASH3 }] } });
   await settled(one);
   assert.deepEqual(one.errors, []);
-  assert.deepEqual(digests, Array(2).fill([createHash('md5').update(body).digest('base64'), true]));
+  assert.deepEqual(digests, [true, false].map((sent) => [createHash('md5').update(body).digest('base64'), sent]));
   for (const [Key, tag] of [['small', ETag], ['parts', (await one.run('HeadObject', { Bucket: source, Key: 'parts' })).ETag]]) {
     // The SDK cannot read it, because it does not know the checksum either.
     const copy = await two.raw('GET', `/${target}/${Key}`);
     assert.deepEqual([copy.bytes.equals(body), copy.headers.etag], [true, tag]);
+  }
+});
+
+test('only a checksum that the destination refuses is left out', async (t) => {
+  const [one, two] = await sites(t);
+  const [source, target] = [await one.versioned(), await two.versioned()];
+  let answer; let refusals = 0;
+  const sent = [];
+  const strict = await gateway(t, two, ({ request: { method, url, headers }, response, answer: reply }) => {
+    if (reply) return;
+    const checksums = Object.keys(headers).filter((name) => /^x-amz-checksum-(?!type)/u.test(name));
+    const upload = method === 'PUT' || method === 'POST' && url.includes('uploads');
+    if (!upload) return;
+    sent.push(checksums);
+    if (!checksums.length || answer.once && refusals > 0) return;
+    refusals += 1;
+    response.writeHead(answer.status, { connection: 'close' }).end(`<Error><Code>${answer.code}</Code></Error>`);
+    return true;
+  });
+  one.replicateTo({ [arn(target)]: strict });
+  await one.replicate(source, rule(target));
+  const body = randomBytes(1000);
+  const upload = async (Key) => {
+    const { UploadId } = await one.run('CreateMultipartUpload', { Bucket: source, Key, ChecksumAlgorithm: 'SHA256' });
+    const { ETag, ChecksumSHA256 } = await one.run('UploadPart', { Bucket: source, Key, UploadId, PartNumber: 1, Body: body, ChecksumAlgorithm: 'SHA256' });
+    await one.run('CompleteMultipartUpload', { Bucket: source, Key, UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag, ChecksumSHA256 }] } });
+  };
+  const checksum = async (site, Bucket, Key) => (await site.run('HeadObject', { Bucket, Key, ChecksumMode: 'ENABLED' })).ChecksumSHA256;
+  const writes = { small: (Key) => one.put(source, Key, body, { ChecksumAlgorithm: 'SHA256' }), parts: upload };
+  for (const [kind, write] of Object.entries(writes)) {
+    for (const [status, code] of [[400, 'InvalidRequest'], [400, 'InvalidArgument'], [501, 'NotImplemented']]) {
+      [answer, sent.length] = [{ status, code }, 0];
+      const Key = `${kind}-${code}`;
+      await write(Key);
+      await settled(one);
+      assert.ok((await two.get(target, Key)).bytes.equals(body));
+      assert.equal(await checksum(two, target, Key), undefined);
+      // The first request is refused, and none after it names a checksum.
+      assert.deepEqual(sent.map((names) => names.length), kind === 'small' ? [1, 0] : [1, 0, 0]);
+    }
+    // Anything else that goes wrong is no reason to do without it.
+    [answer, refusals] = [{ status: 400, code: 'RequestTimeout', once: true }, 0];
+    await write(kind);
+    await eventually(async () => assert.ok(await checksum(two, target, kind)));
+    assert.equal(await checksum(two, target, kind), await checksum(one, source, kind));
+    assert.equal(refusals, 1);
   }
 });
 

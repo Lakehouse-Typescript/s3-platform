@@ -1,3 +1,4 @@
+import { assertPayer } from './bucket-access.js';
 import type { RequestContext } from './context.js';
 import { addCorsHeaders } from './cors.js';
 import { objectHeaders } from './objects.js';
@@ -109,6 +110,8 @@ export async function serveWebsite(context: RequestContext): Promise<void> {
     const bucket = await context.bucket();
     const website = bucket.configuration.website as WebsiteConfiguration | undefined;
     if (!website) throw new S3Error('NoSuchWebsiteConfiguration', 'The specified bucket does not have a website configuration');
+    // Browsers cannot agree to pay.
+    assertPayer(context, bucket);
     const requested = context.key ?? '';
     if (website.redirectAll) {
       const { host, protocol } = website.redirectAll;

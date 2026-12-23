@@ -169,6 +169,11 @@ function digestHeaders(etag: string, encryption: ObjectVersion['encryption']): R
   return digest ? { 'content-md5': Buffer.from(etag, 'hex').toString('base64') } : {};
 }
 
+/** Whether a server may have refused a request because it does not know a checksum algorithm. Then the request is worth another try without it. */
+function refusesArgument(error: unknown): boolean {
+  return error instanceof ResponseError && ['InvalidArgument', 'InvalidRequest', 'NotImplemented'].includes(error.code);
+}
+
 function writtenVersion({ headers }: ClientResponse): string {
   const versionId = headers['x-amz-version-id'];
   if (typeof versionId !== 'string') throw new UnsuitableTarget('The destination bucket must have versioning enabled');
@@ -440,20 +445,26 @@ export class Replicator extends QueueService implements ReplicationTargets {
     const { key, size, encryption, checksums, checksumType } = version;
     const dataKey = encryption && await openManagedKey(this.options.keyProvider, encryption, bucket, key);
     if (version.partCount === undefined) {
-      return writtenVersion(await destination.send('PUT', key, {
-        headers: { ...headers, ...digestHeaders(version.etag, encryption), ...(checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {}) }, body: { size, data: opened.read(undefined, dataKey) },
+      const put = (checksum: Record<string, string>) => destination.send('PUT', key, {
+        headers: { ...headers, ...digestHeaders(version.etag, encryption), ...checksum }, body: { size, data: opened.read(undefined, dataKey) },
+      });
+      const checksum = checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {};
+      return writtenVersion(await put(checksum).catch((error: unknown) => {
+        if (!Object.keys(checksum).length || !refusesArgument(error)) throw error;
+        return put({});
       }));
     }
     // With the same parts, the entity tag and the checksum stay the same.
     const parts = await this.options.store.objectParts({ bucket, key, versionId: version.versionId });
     let [algorithm] = Object.keys(checksums ?? {});
+    let known = true;
     const create = () => destination.send('POST', key, { query: { uploads: '' }, headers: {
       ...headers, ...(algorithm ? { 'x-amz-checksum-algorithm': algorithm.toUpperCase(), 'x-amz-checksum-type': checksumType! } : {}),
     } });
     const created = await create().catch((error: unknown) => {
-      // Not every server knows all algorithms. The digests of the parts are enough to protect the data.
-      if (!algorithm || !(error instanceof ResponseError) || error.status !== 400) throw error;
+      if (!algorithm || !refusesArgument(error)) throw error;
       algorithm = undefined;
+      known = false;
       return create();
     });
     const uploadId = childText(parseXml(created.body, 'InitiateMultipartUploadResult'), 'UploadId', true);
@@ -461,7 +472,7 @@ export class Replicator extends QueueService implements ReplicationTargets {
       const etags = new Map<number, string>();
       const send = async (part: ObjectPart) => {
         const response = await this.persistently(() => destination.send('PUT', key, {
-          query: { uploadId, partNumber: String(part.partNumber) }, headers: { ...digestHeaders(part.etag, encryption), ...checksumHeaders(part.checksums, algorithm) },
+          query: { uploadId, partNumber: String(part.partNumber) }, headers: { ...digestHeaders(part.etag, encryption), ...(known ? checksumHeaders(part.checksums, algorithm) : {}) },
           body: { size: part.size, data: opened.read({ start: part.offset, end: part.offset + part.size }, dataKey) },
         }));
         etags.set(part.partNumber, String(response.headers.etag));

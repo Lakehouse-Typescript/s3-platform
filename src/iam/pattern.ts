@@ -26,9 +26,10 @@ export function compilePattern(source: string, options: { readonly variables?: b
       index += match[0].length;
       const text = match[1]!;
       if (text === '*' || text === '?' || text === '$') { tokens.push(text); continue; }
-      const parts = /^([^,]*?)\s*(?:,\s*'([^']*)'\s*)?$/u.exec(text);
+      const comma = text.indexOf(',');
+      const fallback = comma < 0 ? undefined : /^'([^']*)'$/u.exec(text.slice(comma + 1).trim())?.[1];
       hasVariables = true;
-      tokens.push({ name: (parts?.[1] ?? text).trim(), ...(parts?.[2] === undefined ? {} : { fallback: parts[2] }) });
+      tokens.push({ name: (fallback === undefined ? text : text.slice(0, comma)).trim(), ...(fallback === undefined ? {} : { fallback }) });
       continue;
     }
     const character = source[index++]!;
@@ -70,17 +71,28 @@ export function matchesPattern(pattern: Pattern, value: string, resolve?: Variab
   return token === tokens.length;
 }
 
-const arnPart = String.raw`((?:\$\{[^{}]*\}|[^:])*?)`;
-const arnParts = new RegExp(`^${`${arnPart}:`.repeat(5)}(.*)$`, 'su');
+/** The six parts of an ARN, or undefined if it has fewer. Colons in variables, such as ${aws:username}, separate nothing. */
+function arnParts(source: string, variables: boolean): string[] | undefined {
+  const parts: string[] = [];
+  const separator = variables ? /:|\$\{[^{}]*\}/gu : /:/gu;
+  let start = 0;
+  for (const { 0: text, index } of source.matchAll(separator)) {
+    if (text !== ':') continue;
+    parts.push(source.slice(start, index));
+    start = index + 1;
+    if (parts.length === 5) return [...parts, source.slice(start)];
+  }
+  return;
+}
 
 /** Prepares a pattern for ARNs. A wildcard in one of the six parts does not reach into the next one. */
 export function compileArn(source: string, variables: boolean): readonly Pattern[] {
-  return (arnParts.exec(source)?.slice(1) ?? [source]).map((part) => compilePattern(part, { variables }));
+  return (arnParts(source, variables) ?? [source]).map((part) => compilePattern(part, { variables }));
 }
 
 export function matchesArn(patterns: readonly Pattern[], value: string, resolve?: VariableResolver): boolean {
   // A pattern with fewer parts, such as "*", stands for the whole ARN.
-  const parts = patterns.length === 1 ? [value] : arnParts.exec(value)?.slice(1);
+  const parts = patterns.length === 1 ? [value] : arnParts(value, false);
   return parts !== undefined && patterns.every((pattern, index) => matchesPattern(pattern, parts[index]!, resolve));
 }
 

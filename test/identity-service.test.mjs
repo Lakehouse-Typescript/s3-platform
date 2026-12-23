@@ -462,6 +462,12 @@ test('every process sees a change, and none is lost', async () => {
     const found = elements(await iam('ListUsers', { MaxItems: 1000 }), 'UserName');
     assert.deepEqual(names.filter((name) => !found.includes(name)), []);
     assert.equal(theirs.resolveCredential('K' + names[0]).principal.arn, arn(`user/${names[0]}`));
+    // A policy from an earlier version may have a condition key that is no longer known. The rest of it still counts.
+    const [keeper, older] = [unique('older'), document(allow('s3:GetObject', '*'), allow('s3:PutObject', '*', { Condition: { Bool: { 's3:BucketKeyEnabled': 'true' } } }))];
+    await theirs.identities.change(first, (account) => { account.users.add({ ...record(keeper), policies: [{ name: 'own', document: older }] }); });
+    const { accessKeyId, secretAccessKey } = await newKey(keeper);
+    assert.equal(await get({ accessKeyId, secretAccessKey }), 'content');
+    await assert.rejects(s3.put('lakehouse', 'b', '', {}, { accessKeyId, secretAccessKey }), denied);
     // An account that is no longer configured cannot be used.
     assert.ok(accounts.byId(first));
     assert.equal(resolveCredential('K' + names[0]), undefined);

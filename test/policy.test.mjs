@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { aclAllows, allUsers, authenticatedUsers, cannedAcl, isPublicAcl } from '../dist/iam/acl.js';
-import { compilePattern, expandPattern, matchesPattern, overlaps } from '../dist/iam/pattern.js';
+import { compileArn, compilePattern, expandPattern, matchesArn, matchesPattern, overlaps } from '../dist/iam/pattern.js';
 import { evaluatePolicies, isPublicPolicy, normalizeAddress, parsePolicy } from '../dist/iam/policy.js';
 import { accountDirectory, anonymous, rootPrincipal } from '../dist/iam/principal.js';
 import { createAccount, createStaticAuthenticator, grantStatements } from '../dist/iam/static.js';
@@ -28,6 +28,22 @@ test('matches wildcards without exponential backtracking', () => {
   assert.ok(overlaps('a*c', 'ab?') && overlaps('*', '') && !overlaps('a*', 'b*') && !overlaps('abc', 'ab'));
 });
 
+test('variables cost no more time than other text', () => {
+  const [ana, root] = ['${a}', '${' + ' '.repeat(19_000) + 'a}'];
+  const started = performance.now();
+  for (const value of [ana.repeat(4000), ana.repeat(4000) + ':', root, ':'.repeat(15_000), '${'.repeat(9000)]) {
+    for (const operator of ['ArnLike', 'StringLike']) {
+      parsePolicy({ Version: '2012-10-17', Statement: { Effect: 'Allow', Action: 's3:*', Resource: '*', Condition: { [operator]: { 'aws:PrincipalArn': value } } } }, { kind: 'identity' });
+    }
+  }
+  assert.ok(performance.now() - started < 500);
+  // A colon in a variable does not end a part of an ARN, and one in a value always does.
+  const matches = (pattern, value) => matchesArn(compileArn(pattern, true), value, (name) => ({ 'aws:username': 'ana' })[name]);
+  assert.ok(matches("arn:aws:iam::${aws:x, '1:2'}:user/${aws:username}", 'arn:aws:iam::1:2:user/ana') === false);
+  assert.ok(matches("arn:aws:iam::${aws:x, '1'}:user/${aws:username}", 'arn:aws:iam::1:user/ana'));
+  assert.ok(matches('arn:aws:s3:::*', 'arn:aws:s3:::${a:b}') && !matches('arn:aws:*:::x', 'arn:aws:${a:b}:::x'));
+});
+
 test('policy variables are literal text', () => {
   const pattern = compilePattern('home/${aws:username}/${*}', { variables: true });
   const resolve = (name) => ({ 'aws:username': '*' })[name];
@@ -35,6 +51,9 @@ test('policy variables are literal text', () => {
   assert.equal(matchesPattern(pattern, 'home/ana/x', resolve), false);
   assert.equal(matchesPattern(pattern, 'home/ana/x'), false);
   assert.equal(matchesPattern(compilePattern("${aws:x, 'none'}/*", { variables: true }), 'none/1', () => undefined), true);
+  for (const [text, name, fallback] of [["${ aws:x ,'a, b' }", 'aws:x', 'a, b'], ['${aws:x, none}', 'aws:x, none'], ["${,''}", '', ''], ["${a, 'b'c'}", "a, 'b'c'"]]) {
+    assert.deepEqual(compilePattern(text, { variables: true }).tokens, [{ name, ...(fallback === undefined ? {} : { fallback }) }]);
+  }
   assert.equal(expandPattern(compilePattern('${aws:username}-?*', { variables: true }), () => 'ana'), 'ana-?*');
   assert.equal(expandPattern(compilePattern('plain')), 'plain');
   // Policies from before 2012 have no variables.

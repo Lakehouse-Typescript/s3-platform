@@ -1,4 +1,5 @@
 import { newObjectAccess } from './acls.js';
+import { assertPayer } from './bucket-access.js';
 import type { RequestContext } from './context.js';
 import { createWriteKey, encryptionHeaders, openKey, requestedEncryption } from './encryption.js';
 import { expirationHeader } from './lifecycle-rules.js';
@@ -38,7 +39,9 @@ export function parseCopySource(value: string): CopySource {
 }
 
 /** Opens the source of a copy after checking permissions and conditions. The caller closes it. */
-export async function openCopySource(context: RequestContext): Promise<{ source: OpenObject; bucket: BucketInfo; dataKey: Uint8Array | undefined }> {
+export async function openCopySource(
+  context: RequestContext,
+): Promise<{ source: OpenObject; bucket: BucketInfo; versionId: string | undefined; dataKey: Uint8Array | undefined }> {
   const { bucket: name, key, versionId } = parseCopySource(context.option('x-amz-copy-source')!);
   validateBucketName(name);
   const bucket = await context.store.getBucket(name);
@@ -46,6 +49,7 @@ export async function openCopySource(context: RequestContext): Promise<{ source:
   if (expected !== undefined && expected !== bucket.owner && context.accountOf(bucket.owner)?.id !== expected) {
     throw new S3Error('AccessDenied', 'Access Denied');
   }
+  assertPayer(context, bucket);
   const source = await openForReading(context, { bucket, key, versionId, actions: ['s3:GetObject', 's3:GetObjectVersion'] });
   try {
     if (readConditions(source.info, context.headers, 'x-amz-copy-source-')) {
@@ -54,7 +58,7 @@ export async function openCopySource(context: RequestContext): Promise<{ source:
       });
     }
     assertNotArchived(source.info);
-    return { source, bucket, dataKey: await openKey(context, source.info.encryption, name, key, 'copy-source') };
+    return { source, bucket, versionId, dataKey: await openKey(context, source.info.encryption, name, key, 'copy-source') };
   } catch (error) {
     await source.close();
     throw error;
@@ -86,7 +90,7 @@ export async function copyObject(context: RequestContext): Promise<void> {
   const replacedTags = taggingDirective === 'REPLACE' ? requestedTags(context) ?? {} : undefined;
   await authorizeWrite(context, bucket, key, { tags: replacedTags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
   const encryption = requestedEncryption(context, bucket);
-  const { source, bucket: sourceBucket, dataKey: sourceKey } = await openCopySource(context);
+  const { source, bucket: sourceBucket, versionId, dataKey: sourceKey } = await openCopySource(context);
   try {
     const { info } = source;
     const redirect = context.option('x-amz-website-redirect-location');
@@ -102,7 +106,7 @@ export async function copyObject(context: RequestContext): Promise<void> {
     }
     let tags = replacedTags;
     if (!tags && info.tags) {
-      await context.authorize({ action: info.isLatest ? 's3:GetObjectTagging' : 's3:GetObjectVersionTagging', bucket: sourceBucket, key: info.key, versionId: info.isLatest ? undefined : info.versionId, object: info });
+      await context.authorize({ action: versionId === undefined ? 's3:GetObjectTagging' : 's3:GetObjectVersionTagging', bucket: sourceBucket, key: info.key, versionId, object: info });
       await context.authorize({ action: 's3:PutObjectTagging', bucket, key });
       tags = { ...info.tags };
     }

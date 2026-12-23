@@ -45,6 +45,18 @@ test('serves index pages, files and error pages', async () => {
   assert.match((await visit(await publish(undefined, []), '/')).text, /NoSuchWebsiteConfiguration/u);
 });
 
+test('nobody pays for the visitors of a website', async () => {
+  const Bucket = await publish(site, [['index.html', 'home'], ['error.html', 'oops']]);
+  const pay = (Payer) => s3.run('PutBucketRequestPayment', { Bucket, RequestPaymentConfiguration: { Payer } });
+  await pay('Requester');
+  for (const options of [{}, { headers: { 'x-amz-request-payer': 'requester' } }]) {
+    const { status, text } = await visit(Bucket, '/', options);
+    assert.deepEqual([status, /AccessDenied/u.test(text), /home|oops/u.test(text)], [403, true, false]);
+  }
+  await pay('BucketOwner');
+  assert.equal((await visit(Bucket, '/')).text, 'home');
+});
+
 test('redirects by rule', async () => {
   const all = await publish({ RedirectAllRequestsTo: { HostName: 'example.test', Protocol: 'https' } }, []);
   assert.equal((await visit(all, '/a/b')).headers.location, 'https://example.test/a/b');

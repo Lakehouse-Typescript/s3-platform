@@ -53,7 +53,7 @@ export class Metrics {
       if (this.filters.size >= maximumFilters) this.filters.delete(this.filters.keys().next().value!);
       this.filters.set(series, counts = { requests: {}, failed: 0, broken: 0, received: 0, sent: 0, turnaround: 0, duration: 0 });
     }
-    const type = listings.has(record.operation) ? 'List' : record.operation === 'DeleteObjects' ? 'Delete' : record.method.charAt(0) + record.method.slice(1).toLowerCase();
+    const type = listings.has(record.operation) ? 'List' : record.operation === 'DeleteObjects' ? 'Delete' : record.operation === 'SelectObjectContent' ? 'Select' : record.method.charAt(0) + record.method.slice(1).toLowerCase();
     counts.requests[type] = (counts.requests[type] ?? 0) + 1;
     if (record.status >= 500) counts.broken += 1;
     else if (record.status >= 400) counts.failed += 1;

@@ -2,7 +2,7 @@
 
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It runs on one machine, needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure.
 
-- **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
+- **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites, conditional writes, and SQL over CSV, JSON and Parquet with S3 Select. See [what is supported and how it was checked](docs/compatibility.md).
 - **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
@@ -223,7 +223,7 @@ try {
 
 **Network.** The server listens on localhost until you set `--host`. Use `--tls-cert` and `--tls-key`, or a proxy that keeps the `Host` header and the path as they are. With a proxy, `--trust-proxy` takes the client address from `X-Forwarded-For`. `--virtual-host-suffix s3.example.com` enables bucket hosts such as `lakehouse.s3.example.com`.
 
-**Processes.** `--workers 4` answers requests in four processes. Hashing, file access and the database run on other threads in any case, so one process goes a long way.
+**Processes.** `--workers 4` answers requests in four processes. Hashing, file access, the database and S3 Select run on other threads in any case, so one process goes a long way.
 
 **Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. A metrics configuration of a bucket adds counters of its own there, for a prefix or for tags. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
 
@@ -279,7 +279,7 @@ Four virtual cores, shared with the load generator, one local ext4 disk, Node.js
 
 - Each server holds all of its data on one machine. There is no cluster and no erasure coding. Use redundant disks, and [replication](#replication) for a second copy. It is asynchronous, so conditions such as `If-None-Match` hold on one server and not across two.
 - New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
-- No S3 Select. [More details](docs/compatibility.md).
+- What else differs from AWS is in [docs/compatibility.md](docs/compatibility.md).
 
 ## Development
 

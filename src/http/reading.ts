@@ -80,7 +80,7 @@ export function assertNotArchived(info: ObjectVersion): void {
 }
 
 /** Waits until everything written so far has been handed to the system. Tells whether that happened before the client went away. */
-function drained(response: ServerResponse): Promise<boolean> {
+export function drained(response: ServerResponse): Promise<boolean> {
   return new Promise((resolve) => {
     const end = (flushed: boolean) => { response.off('drain', flush); response.off('close', close); resolve(flushed); };
     const flush = () => { end(true); };

@@ -7,7 +7,8 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Area | Supported | Not supported |
 | --- | --- | --- |
 | Buckets | Create, head, delete, list with paging, location, tags | |
-| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent, annotations, rename, adding data to an object, a change of the encryption in place |
+| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Torrent, annotations, rename, adding data to an object, a change of the encryption in place |
+| Select | SQL over CSV and JSON, also with GZIP and BZIP2, and over Parquet, with scan ranges and progress. See [S3 Select](#s3-select) | The types INT96, TIME, INTERVAL, FLOAT16 and BSON of Parquet, and its codecs LZ4 and LZO |
 | Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
 | Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
 | Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
@@ -51,6 +52,8 @@ The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough 
 
 In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed tests, where the client library repairs the header that the test had broken.
 
+`test_s3select.py` gives 28 passed and 6 failed tests. Its comparisons accept any result that is not empty. With strict ones, it is 24 and 10. The failures come from the SQL of Ceph: aliases of columns in `WHERE`, `FROM stdin`, ranges such as `[y-z]` in `LIKE`, lists that unfold on their own, `null` for empty fields, quotation marks in the middle of a field, and the texts of its errors.
+
 `test_iam.py` and `test_sts.py` give 56 passed and 70 failed tests as they are. Most of the failures come from the setup that they expect: the users, ARNs and tenants of Ceph, and an identity provider without TLS. Adapted to accounts of AWS and to Keycloak over HTTPS, they give this:
 
 | Tests | Passed | Why the others fail |
@@ -76,6 +79,21 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 
 - `s3cmd cp` and `s3cmd modify` set an ACL after each copy. Buckets with default settings refuse that, like at AWS. Use `--acl-private`.
 - rclone with `provider = AWS` cannot upload over plain HTTP, because its SDK needs HTTPS for streams. `provider = Other` works with both.
+
+## S3 Select
+
+`SelectObjectContent` knows the SQL that AWS documents: `WHERE`, `LIMIT`, the aggregate functions, `CASE`, `CAST`, `LIKE`, `IN`, `BETWEEN`, and the functions for dates, strings and conditions. Every example of that documentation is a test. The readers are checked with files that PyArrow and Python write, in all encodings of Parquet, with lists, maps and structures in each other.
+
+Queries run in threads of their own, one at a time in each, on up to four threads or half of the cores. Up to 100 more wait for their turn, and then clients get `503 Busy`. A query ends when its client leaves.
+
+It differs from AWS in this:
+
+- `SELECT *` works for Parquet and JSON with nested data, and lists and objects can be written as CSV. They come out as JSON text.
+- JSON of the type DOCUMENT may have values of up to 16 MB. All other records have the limit of 1 MB that AWS has.
+- Parquet can also be compressed with Brotli and ZSTD.
+- In a CSV file without header names, text in double quotation marks that can be no column counts as a string, as in Ceph. AWS wants single quotation marks.
+- The quotation mark escapes itself unless the request names another `QuoteEscapeCharacter`.
+- Divisions without an exact result have 38 digits.
 
 ## Differences from AWS
 

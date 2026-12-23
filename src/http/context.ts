@@ -42,7 +42,7 @@ export class RequestContext {
   /** Filled in once the bucket has been looked up. */
   bucketInfo: BucketInfo | undefined;
   /** Details for the access log and the metrics. */
-  readonly logged: { versionId?: string; objectSize?: number; tags?: Readonly<Record<string, string>>; aclRequired?: boolean; related?: RelatedObject[] } = {};
+  readonly logged: { bytesSent?: number; errorCode?: string; versionId?: string; objectSize?: number; tags?: Readonly<Record<string, string>>; aclRequired?: boolean; related?: RelatedObject[] } = {};
   /** The options of the operation: the request's headers, or the fields of an uploaded form. */
   headers: RequestHeaders;
   /** When the first byte of the response was sent. */

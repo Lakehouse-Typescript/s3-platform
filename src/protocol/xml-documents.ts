@@ -64,6 +64,14 @@ const documents = {
   },
   RequestPaymentConfiguration: texts('Payer'),
   RestoreRequest: { ...texts('Days', 'Type', 'Tier', 'Description'), GlacierJobParameters: texts('Tier'), SelectParameters: 'any', OutputLocation: 'any' },
+  SelectObjectContentRequest: {
+    ...texts('Expression', 'ExpressionType'), RequestProgress: texts('Enabled'), ScanRange: texts('Start', 'End'),
+    InputSerialization: {
+      CompressionType: null, JSON: texts('Type'), Parquet: {},
+      CSV: texts('AllowQuotedRecordDelimiter', 'Comments', 'FieldDelimiter', 'FileHeaderInfo', 'QuoteCharacter', 'QuoteEscapeCharacter', 'RecordDelimiter'),
+    },
+    OutputSerialization: { JSON: texts('RecordDelimiter'), CSV: texts('FieldDelimiter', 'QuoteCharacter', 'QuoteEscapeCharacter', 'QuoteFields', 'RecordDelimiter') },
+  },
   Retention: { ...texts('Mode', 'RetainUntilDate', 'EventHold'), EventHoldDuration: period },
   ServerSideEncryptionConfiguration: {
     Rule: { ApplyServerSideEncryptionByDefault: texts('SSEAlgorithm', 'KMSMasterKeyID'), BucketKeyEnabled: null, BlockedEncryptionTypes: texts('EncryptionType') },

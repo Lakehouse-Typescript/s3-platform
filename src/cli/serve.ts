@@ -7,6 +7,7 @@ import type { RequestRecord, S3ServerOptions } from '../http/options.js';
 import { attachS3Handler, createS3RequestHandler } from '../http/server.js';
 import { createStaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 import { limitDigestThreads } from '../protocol/digest-stream.js';
+import { limitQueryThreads } from '../select/query-threads.js';
 import { AccessLogWriter } from '../services/access-logs.js';
 import { EventDispatcher, type EventTarget } from '../services/events.js';
 import { InventoryWorker } from '../services/inventory.js';
@@ -241,6 +242,7 @@ async function serveWithStore(configuration: Configuration, store: FileObjectSto
 export async function serve(options: CommandOptions): Promise<void> {
   const configuration = await loadConfiguration(options);
   limitDigestThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
+  limitQueryThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
   if (cluster.isWorker) return serveAsWorker(configuration);
   const store = await FileObjectStore.open({ directory: configuration.directory, onError: report });
   try { await serveWithStore(configuration, store); }

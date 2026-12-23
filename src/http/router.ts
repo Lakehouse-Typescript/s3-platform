@@ -18,6 +18,7 @@ import {
   putObjectLegalHold, putObjectRetention, putObjectTagging, restoreObject,
 } from './object-config.js';
 import { deleteObject, putObject, readObject } from './objects.js';
+import { selectObjectContent } from './select.js';
 import { S3Error } from '../protocol/errors.js';
 
 type Handler = (context: RequestContext) => Promise<void>;
@@ -98,7 +99,7 @@ const objectSubresources: Readonly<Record<string, Methods>> = {
   renameObject: { PUT: unsupported('RenameObject') },
   restore: { POST: route('RestoreObject', restoreObject) },
   retention: { GET: route('GetObjectRetention', getObjectRetention), PUT: route('PutObjectRetention', putObjectRetention) },
-  select: { POST: unsupported('SelectObjectContent') },
+  select: { POST: route('SelectObjectContent', selectObjectContent) },
   tagging: {
     GET: route('GetObjectTagging', getObjectTagging), PUT: route('PutObjectTagging', putObjectTagging), DELETE: route('DeleteObjectTagging', deleteObjectTagging),
   },

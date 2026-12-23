@@ -41,7 +41,7 @@ test('answers carry IDs, and errors say what went wrong', async () => {
   assert.deepEqual([head.status, head.bytes.length, head.headers['content-type']], [404, 0, 'application/xml']);
   for (const [method, path, status, code] of [
     ['PATCH', `/${Bucket}/key`, 405, 'MethodNotAllowed'], ['PATCH', `/${Bucket}/key?uploadId=id`, 405, 'MethodNotAllowed'], ['PUT', '/', 405, 'MethodNotAllowed'],
-    ['GET', `/${Bucket}/key?torrent`, 501, 'NotImplemented'], ['POST', `/${Bucket}/key?select&select-type=2`, 501, 'NotImplemented'], ['GET', '/no%20name', 400, 'InvalidBucketName'],
+    ['GET', `/${Bucket}/key?torrent`, 501, 'NotImplemented'], ['POST', `/${Bucket}/key?select&select-type=2`, 404, 'NoSuchKey'], ['GET', '/no%20name', 400, 'InvalidBucketName'],
     ['GET', `/${Bucket}/%ff`, 400, 'InvalidURI'], ['GET', `/${Bucket}/%zz`, 400, 'InvalidURI'], ['GET', `/${Bucket}/a%00b`, 404, 'NoSuchKey'], ['POST', `/${Bucket}`, 412, 'PreconditionFailed'],
   ]) {
     const { status: actual, text } = path.includes('%zz') || path.includes('%ff') ? await s3.raw(method, path, { user: null }) : await s3.raw(method, path);

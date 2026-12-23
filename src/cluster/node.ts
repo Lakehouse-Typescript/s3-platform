@@ -17,6 +17,8 @@ import type { ThreadClient } from '../storage/thread-client.js';
 
 const fileName = /^[0-9a-z]{1,32}\/[0-9a-f]{32}$/u;
 const holdMs = 3_600_000;
+/** For how long a node that could not keep up leaves reads to the leader. */
+const lagMs = 1000;
 const parallelFetches = 4;
 
 export interface Leadership { readonly role: Role; readonly leader?: string; readonly term: number }
@@ -57,6 +59,30 @@ export async function resyncCluster(configuration: Omit<ClusterConfiguration, 'n
   } finally { await transport.close(); }
 }
 
+/** Runs something over and over, once for all who ask while the last run is still going. What it returns is never older than the question. */
+class Rounds<T> {
+  private waiting: Promise<T> | undefined;
+  private running: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly run: () => Promise<T>) {}
+
+  next(): Promise<T> {
+    if (this.waiting) return this.waiting;
+    const next = this.waiting = this.running.then(() => {
+      this.waiting = undefined;
+      return this.run();
+    });
+    this.running = next.catch(() => {});
+    return next;
+  }
+}
+
+async function readText(body: IncomingMessage): Promise<string> {
+  let text = '';
+  for await (const chunk of body.setEncoding('utf8')) text += String(chunk);
+  return text;
+}
+
 /** One of the machines of a cluster: finds the others, knows who leads, and exchanges files with them. */
 export class ClusterNode implements FileCopies {
   private readonly transport: Transport;
@@ -72,7 +98,9 @@ export class ClusterNode implements FileCopies {
   private installing = false;
   private fetching: Promise<void> | undefined;
   private fetchWanted = false;
-  private confirming: { readonly next: Promise<void>; started: boolean } | undefined;
+  private readonly confirmation = new Rounds(() => this.command('confirm', undefined));
+  private readonly approach = new Rounds(() => this.askLeader());
+  private laggingUntil = -Infinity;
   private formation: Promise<void> | undefined;
   private lastComplaint = '';
 
@@ -146,18 +174,36 @@ export class ClusterNode implements FileCopies {
   }
 
   /** Resolves if this node certainly leads, and sees every change that was acknowledged before the call. */
-  confirm(): Promise<void> {
-    // Those who ask while the writer thread is busy share the next round.
-    if (this.confirming && !this.confirming.started) return this.confirming.next;
-    const before = this.confirming?.next.catch(() => {});
-    const round: { next: Promise<void>; started: boolean } = { next: Promise.resolve(), started: false };
-    round.next = (async () => {
-      await before;
-      round.started = true;
-      await this.command('confirm', undefined);
-    })().finally(() => { if (this.confirming === round) this.confirming = undefined; });
-    this.confirming = round;
-    return round.next;
+  async confirm(): Promise<void> { await this.confirmation.next(); }
+
+  /** Resolves if this node, which does not have to lead, sees every change that was acknowledged before the call. */
+  async catchUp(): Promise<void> {
+    if (this.leads) return this.confirm();
+    if (performance.now() < this.laggingUntil) throw new Error('This node lags behind');
+    try { await this.approach.next(); }
+    catch (error) {
+      this.laggingUntil = performance.now() + lagMs;
+      throw error;
+    }
+  }
+
+  private async askLeader(): Promise<void> {
+    const { leader } = this;
+    if (leader === undefined || leader === this.name) throw new Error('Nobody leads');
+    const response = await this.transport.ask(leader, '/index', { timeoutMs: 1000 });
+    const text = await readText(response);
+    if (response.statusCode !== 200) throw new Error(`${leader} does not lead`);
+    await this.command('reach', { index: Number(text) });
+  }
+
+  /** Hands records of requests to the node that leads, which writes the access logs. */
+  async sendRecords(records: string): Promise<void> {
+    const { leader } = this;
+    if (leader === undefined) throw new Error('Nobody leads');
+    const request = this.transport.request(leader, { method: 'POST', path: '/records' });
+    const response = await new Promise<IncomingMessage>((resolve, reject) => { request.once('response', resolve).on('error', reject).setTimeout(10_000, () => { request.destroy(new Error('The other node does not answer')); }).end(records); });
+    response.resume();
+    if (response.statusCode !== 200) throw new Error(`${leader} does not take records`);
   }
 
   /** Lets another node lead, if one can. */
@@ -172,6 +218,8 @@ export class ClusterNode implements FileCopies {
 
   /** Lets other nodes pass on requests of their clients. */
   serve(handler: NonNullable<ClusterNode['forwarded']>): void { this.forwarded = handler; }
+  /** Takes the records of requests that other nodes have answered. Returns false if it cannot do that now. */
+  recorder: ((records: string) => boolean) | undefined;
   request(...args: Parameters<Transport['request']>): ReturnType<Transport['request']> { return this.transport.request(...args); }
 
   // Finding the others
@@ -196,8 +244,7 @@ export class ClusterNode implements FileCopies {
 
   private async ask(node: string): Promise<NodeState & { nodes: readonly string[] }> {
     const response = await this.transport.ask(node, '/state', { timeoutMs: 3000 });
-    let text = '';
-    for await (const chunk of response) text += String(chunk);
+    const text = await readText(response);
     if (response.statusCode !== 200) throw new Error(`${node} answers with ${response.statusCode}`);
     return JSON.parse(text) as NodeState & { nodes: readonly string[] };
   }
@@ -251,6 +298,12 @@ export class ClusterNode implements FileCopies {
       if (!this.leads) { response.writeHead(409).end(); return; }
       try { response.end(JSON.stringify({ targets: await this.options.resync(file) })); }
       catch (error) { response.end(JSON.stringify({ error: error instanceof Error ? error.message : '' })); }
+    } else if (area === 'index') {
+      const index = this.leads ? await this.confirmation.next() : undefined;
+      if (index === undefined) response.writeHead(409).end(); else response.end(String(index));
+    } else if (area === 'records' && request.method === 'POST') {
+      const records = await readText(request);
+      response.writeHead(this.recorder?.(records) ? 200 : 409).end();
     } else if (area === 'database') await this.sendDatabase(response);
     else if (area !== 'files' || !fileName.test(file) || !this.peers.includes(node)) response.writeHead(404).end();
     else if (request.method === 'PUT') {

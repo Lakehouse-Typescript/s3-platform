@@ -63,7 +63,8 @@ interface Commands {
   garbage: { args: { limit: number }; result: string[] };
   /** In a cluster: files are here that were missing. */
   arrived: { args: { files: readonly string[] }; result: void };
-  forget: { args: { files: string[] }; result: void };
+  /** Deletes the rows of files that are gone. Some may have been kept after all. */
+  forget: { args: { files: string[]; kept?: string[] }; result: void };
   checkpoint: { args: undefined; result: void };
   close: { args: undefined; result: void };
 }

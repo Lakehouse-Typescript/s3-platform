@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -167,6 +167,69 @@ test('uploads through any node behave as at a single server', async (t) => {
   await assert.rejects(run('node2', 'HeadObject', { Bucket: 'uploads', Key: 'broken' }), fails(404));
   for (const name of names) assert.equal(await cluster.kill(name, 'SIGTERM'), 0);
   for (const name of names) assert.match((await cluster.verify(name)).text, /^0 object versions, 0 bytes, 0 damaged, 0 orphan files\n$/u);
+});
+
+test('every node answers reads from its own data, and never old ones', async (t) => {
+  const cluster = await startCluster({ args: ['--access-log-interval', '1', '--request-log'] });
+  t.after(() => cluster.stop());
+  const { run, names, nodes } = cluster;
+  const leader = await cluster.leader();
+  const [first, second] = names.filter((name) => name !== leader);
+  const answered = (name) => nodes.get(name).output.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line));
+  await run(first, 'CreateBucket', { Bucket: 'reads' });
+  await run(first, 'CreateBucket', { Bucket: 'logs' });
+  await run(first, 'PutBucketPolicy', { Bucket: 'logs', Policy: JSON.stringify({ Version: '2012-10-17', Statement: { Effect: 'Allow', Principal: { Service: 'logging.s3.amazonaws.com' }, Action: 's3:PutObject', Resource: 'arn:aws:s3:::logs/*' } }) });
+  await run(first, 'PutBucketLogging', { Bucket: 'reads', BucketLoggingStatus: { LoggingEnabled: { TargetBucket: 'logs', TargetPrefix: 'l/' } } });
+  for (let index = 0; index < 60; index++) {
+    const Body = index % 3 ? `value ${index}` : Buffer.alloc(300_000, String(index));
+    await run(names[index % 3], 'PutObject', { Bucket: 'reads', Key: 'key', Body });
+    const found = await Promise.all(names.map(async (name) => Buffer.from(await (await run(name, 'GetObject', { Bucket: 'reads', Key: 'key' })).Body.transformToByteArray())));
+    for (const bytes of found) assert.ok(bytes.equals(Buffer.from(Body)), String(index));
+  }
+  for (const name of [first, second]) {
+    const own = answered(name).map(({ operation }) => operation);
+    assert.ok(own.filter((operation) => operation === 'GetObject').length > 40 && !own.includes('PutObject'), `${name} answered ${own.length}`);
+    assert.ok(Object.entries(await cluster.metrics(name)).some(([label, value]) => label.startsWith('s3_requests_total') && label.includes('GetObject') && value > 40));
+  }
+  // The access logs have the reads of all nodes, too.
+  await eventually(async () => {
+    const lines = [];
+    for (const { Key } of (await run(first, 'ListObjectsV2', { Bucket: 'logs' })).Contents ?? []) lines.push(...(await text(await run(first, 'GetObject', { Bucket: 'logs', Key }))).trim().split('\n'));
+    assert.equal(lines.filter((line) => line.includes('REST.GET.OBJECT')).length, 180);
+    assert.equal(lines.filter((line) => line.includes('REST.PUT.OBJECT')).length, 60);
+  }, 20_000);
+
+  // An object with many parts is replaced while a client reads it through a node that does not lead.
+  const { UploadId } = await run(first, 'CreateMultipartUpload', { Bucket: 'reads', Key: 'long' });
+  const part = randomBytes(5 * 1024 ** 2);
+  const Parts = [];
+  for (let PartNumber = 1; PartNumber <= 18; PartNumber++) Parts.push({ PartNumber, ETag: (await run(names[PartNumber % 3], 'UploadPart', { Bucket: 'reads', Key: 'long', UploadId, PartNumber, Body: PartNumber < 18 ? part : 'end' })).ETag });
+  await run(first, 'CompleteMultipartUpload', { Bucket: 'reads', Key: 'long', UploadId, MultipartUpload: { Parts } });
+  await cluster.settled();
+  const files = async (name) => {
+    const root = join(nodes.get(name).directory, 'blobs');
+    return (await Promise.all((await readdir(root)).map((folder) => readdir(join(root, folder)).catch(() => [])))).flat().length;
+  };
+  const { Body, ContentLength } = await run(second, 'GetObject', { Bucket: 'reads', Key: 'long' });
+  const pieces = Body[Symbol.asyncIterator]();
+  const hash = createHash('md5').update((await pieces.next()).value);
+  await run(first, 'PutObject', { Bucket: 'reads', Key: 'long', Body: 'short' });
+  assert.equal(await text(await run(second, 'GetObject', { Bucket: 'reads', Key: 'long' })), 'short');
+  await eventually(async () => { assert.ok(await files(leader) < 3 && await files(first) < 3); });
+  assert.ok(await files(second) > 16);
+  for (let piece = await pieces.next(); !piece.done; piece = await pieces.next()) hash.update(piece.value);
+  const expected = createHash('md5');
+  for (let index = 0; index < 17; index++) expected.update(part);
+  assert.equal(hash.digest('hex'), expected.update('end').digest('hex'));
+  assert.equal(ContentLength, 17 * part.length + 3);
+  await eventually(async () => { assert.ok(await files(second) < 3); });
+
+  // A node without contact to the others knows nothing for certain.
+  cluster.cut(second);
+  const refused = await raw(nodes.get(second), 'GET', '/reads/key');
+  assert.deepEqual([refused.status, errorCode(refused.text)], [503, 'ServiceUnavailable']);
+  cluster.cut(second, false);
+  await cluster.settled();
 });
 
 test('a cluster takes over the data of one server, and one node can go on alone', async (t) => {

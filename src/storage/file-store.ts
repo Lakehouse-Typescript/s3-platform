@@ -78,6 +78,8 @@ function attributesOnly(input: NewObjectAttributes): ObjectAttributes {
 export class FileObjectStore implements ObjectStore {
   private garbageFlight: Promise<number> | undefined;
   private garbageWanted = false;
+  /** Files that this node of a cluster is reading, with the number of readers. */
+  private readonly reading = new Map<string, number>();
   private recoveryFlight: Promise<void> | undefined;
   private recoveryTimer: NodeJS.Timeout | undefined;
   private closeFlight: Promise<void> | undefined;
@@ -200,12 +202,12 @@ export class FileObjectStore implements ObjectStore {
       for (;;) {
         this.garbageWanted = false;
         while (this.reader.abandonedUploads() && (!this.cluster || this.cluster.leads && !this.closing)) await this.write('dropUploads', undefined);
-        const files = await this.write('garbage', { limit: 512 });
-        if (files.length) {
-          await this.files.remove(files);
-          await this.write('forget', { files });
-          removed += files.length;
-        }
+        const found = await this.write('garbage', { limit: 512 + this.reading.size });
+        const kept = found.filter((file) => this.reading.has(file));
+        const files = found.filter((file) => !kept.includes(file));
+        if (files.length) await this.files.remove(files);
+        if (found.length) await this.write('forget', { files, kept });
+        removed += files.length;
         if (!files.length && !this.garbageWanted) return removed;
       }
     })().finally(() => { this.garbageFlight = undefined; });
@@ -286,6 +288,18 @@ export class FileObjectStore implements ObjectStore {
     return opened;
   }
 
+  /** Keeps files on this node until the function that it returns is called. The node has to be the only process here. */
+  private keep(files: readonly string[]): () => void {
+    for (const file of files) this.reading.set(file, (this.reading.get(file) ?? 0) + 1);
+    return () => {
+      for (const file of files) {
+        const others = this.reading.get(file)! - 1;
+        if (others) this.reading.set(file, others); else this.reading.delete(file);
+      }
+      this.scheduleGarbage();
+    };
+  }
+
   private async openSegments(info: ObjectVersion, upload: string): Promise<OpenObject | undefined> {
     // Opened files survive their removal. With many parts, a lease keeps the parts and their files in place instead.
     const opened = new Map<string, BlobSource>();
@@ -293,7 +307,18 @@ export class FileObjectStore implements ObjectStore {
     const closeAll = async () => { await Promise.all([...opened.values()].map((source) => source.close())); };
     const partCount = info.partCount ?? 1;
     let lease: string | undefined;
-    if (partCount > maxOpenSegments) {
+    let release: (() => void) | undefined;
+    if (partCount > maxOpenSegments && this.cluster) {
+      // Any node may be reading it, and the one that leads would not know of a lease.
+      segments = this.reader.segments(upload);
+      if (!segments.length && info.size > 0) return;
+      release = this.keep(segments.flatMap(({ blob }) => blob.startsWith('f:') ? [blob.slice(2)] : []));
+      for (const { blob } of segments.filter(({ blob: reference }) => reference.startsWith('i:'))) {
+        const source = await this.source(blob);
+        if (!source) { release(); return; }
+        opened.set(blob, source);
+      }
+    } else if (partCount > maxOpenSegments) {
       lease = randomUUID();
       await this.write('lease', { id: lease, upload, instance: this.instance.id });
       if (!this.reader.segments(upload, 0, 1).length && info.size > 0) {
@@ -327,6 +352,7 @@ export class FileObjectStore implements ObjectStore {
         if (closed) return;
         closed = true;
         await closeAll();
+        release?.();
         if (lease !== undefined) {
           await this.write('endLease', { id: lease });
           this.scheduleGarbage();

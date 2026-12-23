@@ -19,8 +19,10 @@ export interface ClusterStatus extends NodeState {
 }
 
 interface Commands {
-  /** Resolves once this node is certain to lead, and to have everything that was committed before. */
-  confirm: { args: undefined; result: void };
+  /** Resolves once this node is certain to lead, and to have everything that was committed before. Returns the index of the last such entry. */
+  confirm: { args: undefined; result: number };
+  /** Resolves once this node has made the changes up to an entry, unless that takes long. */
+  reach: { args: { readonly index: number }; result: void };
   /** Starts a cluster with this node. Its data becomes that of the others. */
   found: { args: { readonly cluster: string; readonly members: Members }; result: void };
   join: { args: { readonly cluster: string }; result: void };

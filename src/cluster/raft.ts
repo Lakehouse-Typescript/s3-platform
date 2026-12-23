@@ -80,7 +80,7 @@ export const electionMs = 2500;
 const maximumBatchBytes = 8 * 1024 ** 2;
 
 interface Progress { next: number; match: number; heard: number; round: number; busy: number; behind: boolean; life: string | undefined }
-interface Waiting { readonly resolve: () => void; readonly reject: (error: Error) => void }
+interface Waiting { readonly resolve: (commit: number) => void; readonly reject: (error: Error) => void }
 
 /** Somebody else leads, or nobody does. What was asked for may still happen. */
 export class LeadershipLostError extends Error {}
@@ -106,7 +106,7 @@ export class Raft {
   /** New members that are not known to be committed, and the nodes that have had this entry. */
   private pending: { readonly position: Position; readonly members: Members; readonly holders: Set<string> } | undefined;
   /** Those who wait until it is certain that this node still leads: with the round that runs, and with the next one. */
-  private confirming: { round: number; readonly waiting: Waiting[] } | undefined;
+  private confirming: { readonly round: number; readonly commit: number; readonly waiting: Waiting[] } | undefined;
   private asking: Waiting[] = [];
 
   constructor(private readonly options: RaftOptions) {
@@ -254,8 +254,8 @@ export class Raft {
     return entry.index;
   }
 
-  /** Resolves when this node still led after the call, and had committed everything from before it. */
-  confirm(): Promise<void> {
+  /** Resolves when this node still led after the call. Everything from before the call is committed up to the index that it returns. */
+  confirm(): Promise<number> {
     if (this.role !== 'leader') return Promise.reject(new LeadershipLostError('This node does not lead'));
     return new Promise((resolve, reject) => {
       this.asking.push({ resolve, reject });
@@ -266,18 +266,18 @@ export class Raft {
   private askRound(): void {
     if (this.confirming || !this.asking.length || this.commit < this.start) return;
     this.beat();
-    this.confirming = { round: this.round, waiting: this.asking };
+    this.confirming = { round: this.round, commit: this.commit, waiting: this.asking };
     this.asking = [];
     this.settleRound();
   }
 
   private settleRound(): void {
     if (!this.confirming) return;
-    const { round, waiting } = this.confirming;
+    const { round, commit, waiting } = this.confirming;
     const heard = [...this.progress].filter(([node, progress]) => progress.round >= round && this.counts(node, progress.life)).length + 1;
     if (heard < this.majority) return;
     this.confirming = undefined;
-    for (const { resolve } of waiting) resolve();
+    for (const { resolve } of waiting) resolve(commit);
     this.askRound();
   }
 

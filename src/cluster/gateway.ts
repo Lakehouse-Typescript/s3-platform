@@ -26,7 +26,7 @@ function withoutHeaders(raw: readonly string[], names: ReadonlySet<string>): str
   return kept;
 }
 
-/** Takes the requests of clients. The node that leads answers them, and the others pass them on to it. */
+/** Takes the requests of clients. Every node answers reads, once it has made all changes that the leader knows of. The others go to the leader. */
 export class Gateway {
   private readonly active = new Set<Promise<void>>();
   /** Changes that this node is making for its own clients, or for those of others. */
@@ -34,8 +34,14 @@ export class Gateway {
   private leaving = false;
   private leaderlessSince: number | undefined;
 
-  /** @param handler Answers requests while this node leads. */
-  constructor(private readonly node: ClusterNode, private readonly handler: () => S3RequestHandler | undefined, private readonly report: (error: unknown) => void) {
+  /**
+   * @param handler Answers requests while this node leads.
+   * @param reader Answers reads while it does not.
+   */
+  constructor(
+    private readonly node: ClusterNode, private readonly handler: () => S3RequestHandler | undefined, private readonly reader: () => S3RequestHandler | undefined,
+    private readonly report: (error: unknown) => void,
+  ) {
     node.watch(({ leader }) => { this.leaderlessSince = leader === undefined ? this.leaderlessSince ?? performance.now() : undefined; });
     node.serve(Object.assign((request: IncomingMessage, response: ServerResponse) => { void this.answerForOther(request, response, false); }, {
       checkContinue: (request: IncomingMessage, response: ServerResponse) => { void this.answerForOther(request, response, true); },
@@ -73,6 +79,16 @@ export class Gateway {
     return true;
   }
 
+  /** Has a read answered from the data of this node, although another one leads. */
+  private async readHere(request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+    const handler = this.reader();
+    if (!handler) return false;
+    try { await this.node.catchUp(); } catch { return false; }
+    if (!request.destroyed || request.complete) handler(request, response);
+    return true;
+  }
+
   /** Lets another node take over before this one stops, so that nobody has to wait for an election. */
   async leave(): Promise<void> {
     this.leaving = true;
@@ -101,7 +117,7 @@ export class Gateway {
     const deadline = Math.max((this.leaderlessSince ?? performance.now()) + patienceMs, performance.now() + 1000);
     for (let attempt = 0; !request.destroyed || request.complete; attempt++) {
       if (response.destroyed) return;
-      if (await this.answerHere(request, response, expectsContinue)) {
+      if (await this.answerHere(request, response, expectsContinue) || !this.node.leads && !expectsContinue && await this.readHere(request, response)) {
         if (!response.writableFinished && !response.destroyed) await new Promise((resolve) => { response.once('close', resolve); });
         return;
       }

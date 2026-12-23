@@ -15,6 +15,8 @@ const isShared = (table: string): boolean => (sharedTables as readonly string[])
 const localOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>(['reserve', 'release', 'lease', 'endLease', 'recover', 'garbage', 'forget', 'arrived']);
 
 const tickMs = 50;
+/** How long a request may wait for this node to make the latest changes. Asking the leader does not take longer. */
+const reachMs = 500;
 const maximumGroup = 512;
 const maximumGroupBytes = 8 * 1024 ** 2;
 /** Nodes that were away for a while can go on from the log as long as it is not longer than this. */
@@ -57,6 +59,7 @@ export class ClusterWriter extends MetadataWriter {
   private raft: Raft | undefined;
   private readonly timer: NodeJS.Timeout;
   private applied = 0;
+  private reaching: { readonly id: number; readonly index: number; readonly until: number }[] = [];
   private members: Members = {};
   private local: WriterMessage[] = [];
   private shared: WriterMessage[] = [];
@@ -79,7 +82,7 @@ export class ClusterWriter extends MetadataWriter {
       super.close();
       throw error;
     }
-    this.timer = setInterval(() => { this.guard(() => { this.raft?.tick(performance.now()); this.advance(); }); }, tickMs);
+    this.timer = setInterval(() => { this.guard(() => { this.raft?.tick(performance.now()); this.advance(); this.settleReaching(); }); }, tickMs);
   }
 
   /** Goes on where this node stopped, if it belongs to a cluster. */
@@ -152,8 +155,12 @@ export class ClusterWriter extends MetadataWriter {
     };
     switch (message.cluster) {
       case 'confirm':
-        if (this.raft) this.raft.confirm().then(() => { this.cluster.reply({ id }); }, () => { this.cluster.reply({ id, error: serializeError(notLeading()) }); });
+        if (this.raft) this.raft.confirm().then((result) => { this.cluster.reply({ id, result }); }, () => { this.cluster.reply({ id, error: serializeError(notLeading()) }); });
         else this.cluster.reply({ id, error: serializeError(notLeading()) });
+        break;
+      case 'reach':
+        this.reaching.push({ id, index: message.args.index, until: performance.now() + reachMs });
+        this.settleReaching();
         break;
       case 'found': answer(() => { this.found(message.args.cluster, message.args.members); }); break;
       case 'join': answer(() => { this.joinCluster(message.args.cluster); }); break;
@@ -200,6 +207,16 @@ export class ClusterWriter extends MetadataWriter {
     if (members) { raft.propose({ members }); return; }
     if (this.shared.length) this.start(this.group());
     else if (this.logIsLong) this.compact();
+  }
+
+  /** Answers those who wait until this node has made a change. */
+  private settleReaching(): void {
+    if (!this.reaching.length) return;
+    const now = performance.now();
+    this.reaching = this.reaching.filter(({ id, index, until }) => {
+      if (this.applied >= index) this.cluster.reply({ id }); else if (now > until) this.cluster.reply({ id, error: serializeError(notLeading()) }); else return true;
+      return false;
+    });
   }
 
   private refuse(messages: readonly WriterMessage[]): void {
@@ -259,6 +276,7 @@ export class ClusterWriter extends MetadataWriter {
       for (const reply of open.replies) this.cluster.reply(reply);
     }
     while (this.applied < index) this.apply(this.log.entries(this.applied + 1, maximumGroupBytes).filter((entry) => entry.index <= index));
+    this.settleReaching();
     if (this.raft?.role !== 'leader' && this.logIsLong) this.compact();
   }
 
@@ -332,7 +350,7 @@ export class ClusterWriter extends MetadataWriter {
       if (existsSync(this.pathOf(file))) return 'present';
     }
     if (message.operation === 'release') this.stored.delete(message.args.file);
-    if (message.operation === 'forget') for (const file of message.args.files) this.removing.delete(file);
+    if (message.operation === 'forget') for (const file of [...message.args.files, ...message.args.kept ?? []]) this.removing.delete(file);
     const result = super.dispatch(message);
     // Files that an entry would publish must stay, even if nobody here waits for it any more.
     if (message.operation !== 'garbage') return result;
@@ -409,11 +427,10 @@ export class ClusterWriter extends MetadataWriter {
       syncDirectory(join(root, folder));
       return readdirSync(join(root, folder)).map((name) => `${folder}/${name}`);
     }));
-    for (const file of this.removing) present.delete(file);
     this.db.exec("DELETE FROM missing; DELETE FROM garbage; CREATE TEMP TABLE used (file TEXT PRIMARY KEY) WITHOUT ROWID;");
     this.db.exec("INSERT OR IGNORE INTO used SELECT substr(blob,3) FROM (SELECT blob FROM objects UNION ALL SELECT blob FROM versions UNION ALL SELECT blob FROM parts) WHERE blob GLOB 'f:*'");
     for (const { file } of this.rows('SELECT file FROM used')) {
-      if (!present.delete(String(file))) this.run('INSERT INTO missing(file) VALUES(?)', String(file));
+      if (!present.delete(String(file)) || this.removing.has(String(file))) this.run('INSERT INTO missing(file) VALUES(?)', String(file));
     }
     this.db.exec('DELETE FROM pending WHERE file IN (SELECT file FROM used); DROP TABLE used;');
     const arriving = new Set(this.rows('SELECT file FROM pending WHERE instance=?', termInstance(this.log.term)).map((row) => String(row.file)));

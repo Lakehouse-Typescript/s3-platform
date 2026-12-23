@@ -12,11 +12,13 @@ import { createStaticAuthenticator, type StaticConfiguration } from '../iam/stat
 import { limitDigestThreads } from '../protocol/digest-stream.js';
 import { limitQueryThreads } from '../select/query-threads.js';
 import { AccessLogWriter } from '../services/access-logs.js';
+import { findBucket } from '../services/deliveries.js';
 import { acceptsEvents, EventDispatcher, type EventTarget } from '../services/events.js';
 import { InventoryWorker } from '../services/inventory.js';
 import { LifecycleWorker } from '../services/lifecycle.js';
 import { Metrics } from '../services/metrics.js';
 import { Replicator, type ReplicationTarget } from '../services/replication.js';
+import { Schedule } from '../services/schedule.js';
 import { FileObjectStore } from '../storage/file-store.js';
 import type { EventTargets } from '../storage/notifications.js';
 import {
@@ -110,7 +112,8 @@ class Application {
   readonly handler: S3RequestHandler;
   readonly accessLogs: AccessLogWriter;
 
-  constructor(configuration: Configuration, store: FileObjectStore, metrics: Metrics, onEvent: () => void, replicationTargets?: Replicator) {
+  /** @param logs Takes the records of requests in place of the access log writer. */
+  constructor(configuration: Configuration, store: FileObjectStore, metrics: Metrics, onEvent: () => void, replicationTargets?: Replicator, logs?: { record(record: RequestRecord): void }) {
     const { credentials, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
     const { accounts, defaultAccount, identities, resolveCredential, sessions } = createStaticAuthenticator(credentials, { store });
     this.accessLogs = new AccessLogWriter({
@@ -122,7 +125,7 @@ class Application {
       ...(eventTargets || replicationTargets ? { onEvent } : {}),
       onRequest: (record) => {
         metrics.record(record);
-        this.accessLogs.record(record);
+        (logs ?? this.accessLogs).record(record);
         if (requestLog) console.log(requestLine(record));
       },
       onError: (error, id) => { console.error(`Request ${id} failed`); report(error); },
@@ -275,8 +278,52 @@ async function serveWithStore(configuration: Configuration, store: FileObjectSto
   await run(store, [front, background, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
 }
 
-/** Answers requests and runs the services while this node of a cluster leads. */
-class LeaderServices implements Service {
+const maximumRecordBytes = 16 * 1024 ** 2;
+
+/** Hands the records of requests for access logs to the node that leads. */
+class RecordSender {
+  private waiting: string[] = [];
+  private bytes = 0;
+  private lost = false;
+  private readonly schedule = new Schedule(() => this.flush(), 500, report);
+
+  constructor(private readonly store: FileObjectStore, private readonly node: ClusterNode) {}
+
+  start(): void { this.schedule.start(); }
+  async stop(): Promise<void> {
+    await this.schedule.stop();
+    await this.flush();
+    this.warn(this.waiting.length > 0);
+  }
+
+  private warn(lost: boolean): void {
+    if (lost && !this.lost) report(new Error('Some lines of access logs are lost, because no node takes them'));
+    this.lost = lost;
+  }
+
+  record(record: RequestRecord): void {
+    if (record.bucket === undefined) return;
+    void findBucket(this.store, record.bucket).then((bucket) => {
+      if (!bucket?.configuration.logging) return;
+      const text = JSON.stringify(record);
+      if (this.bytes + text.length > maximumRecordBytes) { this.warn(true); return; }
+      this.waiting.push(text);
+      this.bytes += text.length;
+    }).catch(report);
+  }
+
+  private async flush(): Promise<void> {
+    if (!this.waiting.length) return;
+    const count = this.waiting.length;
+    // It may be this node by now, or nobody. Then there is another attempt later.
+    try { await this.node.sendRecords(`[${this.waiting.join()}]`); } catch { return; }
+    for (const text of this.waiting.splice(0, count)) this.bytes -= text.length;
+    this.warn(false);
+  }
+}
+
+/** Answers requests, and runs the services while this node of a cluster leads. */
+class ClusterServices implements Service {
   readonly metrics = new Metrics();
   handler: S3RequestHandler | undefined;
   background: BackgroundServices | undefined;
@@ -285,10 +332,36 @@ class LeaderServices implements Service {
   private work: Promise<void> = Promise.resolve();
   private unwatch: () => void = () => {};
   private leader: string | undefined;
+  private readonly records: RecordSender;
+  private reading: { handler?: S3RequestHandler } | undefined;
 
-  constructor(private readonly configuration: Configuration, private readonly store: FileObjectStore, private readonly node: ClusterNode) {}
+  constructor(private readonly configuration: Configuration, private readonly store: FileObjectStore, private readonly node: ClusterNode) {
+    this.records = new RecordSender(store, node);
+    node.recorder = (records) => {
+      const { accessLogs } = this;
+      if (accessLogs) for (const record of JSON.parse(records) as RequestRecord[]) accessLogs.record(record);
+      return accessLogs !== undefined;
+    };
+  }
 
-  start(): void { this.unwatch = this.node.watch((leadership) => { this.change(leadership); }); }
+  /** Answers reads while another node leads. */
+  get reader(): S3RequestHandler | undefined {
+    if (!this.reading) {
+      const reading: { handler?: S3RequestHandler } = this.reading = {};
+      // As below, the secret of the cluster has to be here first.
+      this.node.catchUp().then(() => {
+        const { configuration, store } = this;
+        // Only the leader sends replicas. This one has to know the destinations.
+        reading.handler = new Application(configuration, store, this.metrics, () => {}, createReplicator(configuration, store), this.records).handler;
+      }).catch(() => { this.reading = undefined; });
+    }
+    return this.reading.handler;
+  }
+
+  start(): void {
+    this.unwatch = this.node.watch((leadership) => { this.change(leadership); });
+    this.records.start();
+  }
 
   private change({ role, leader, term }: Leadership): void {
     if (leader !== undefined && leader !== this.leader) console.log(leader === this.node.name ? `This node leads the cluster in term ${term}` : `The cluster is led by ${leader} in term ${term}`);
@@ -324,6 +397,7 @@ class LeaderServices implements Service {
     this.unwatch();
     this.wanted = undefined;
     await this.work;
+    await this.records.stop();
     await this.end();
   }
 }
@@ -345,8 +419,8 @@ async function clusterMetrics(node: ClusterNode, store: FileObjectStore): Promis
 }
 
 async function serveInCluster(configuration: Configuration, store: FileObjectStore, node: ClusterNode): Promise<void> {
-  const services = new LeaderServices(configuration, store, node);
-  const gateway = new Gateway(node, () => services.handler, report);
+  const services = new ClusterServices(configuration, store, node);
+  const gateway = new Gateway(node, () => services.handler, () => services.reader, report);
   const endpoint = new Endpoint(configuration.listener, gateway.listener);
   const admin = new AdminServer(configuration, store, () => {
     if (node.leader === undefined) throw new Error('This node does not know who leads the cluster');

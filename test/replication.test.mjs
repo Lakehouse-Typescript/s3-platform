@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { createServer, request as httpRequest } from 'node:http';
 import { after, before, describe, test } from 'node:test';
 import { LifecycleWorker, LocalKeyProvider, Replicator } from '../dist/index.js';
+import { createChecksum } from '../dist/protocol/checksums.js';
 import { errorCode, eventually, fails, startServer, tick, users } from './support/server.mjs';
 
 const arn = (bucket) => `arn:aws:s3:::${bucket}`;
@@ -480,6 +481,35 @@ test('other S3 servers can be destinations too', async (t) => {
   await one.replicate(source, rule(target, { ExistingObjectReplication: { Status: 'Enabled' } }));
   await eventually(() => assert.match(String(one.errors[0]?.cause?.message), /already has a newer version/u));
   assert.equal((await two.get(target, 'early')).bytes.toString(), '1');
+});
+
+test('a server that does not know a checksum gets the data anyway, with its MD5 digest', async (t) => {
+  const [one, two] = await sites(t);
+  const [source, target] = [await one.versioned(), await two.versioned()];
+  const digests = [];
+  const older = await gateway(t, two, ({ request, response, answer }) => {
+    if (answer) return void delete answer.headers['x-s3-platform-replicas'];
+    if (request.headers['x-amz-checksum-algorithm'] === 'XXHASH3') return response.writeHead(400).end('<Error><Code>InvalidArgument</Code></Error>');
+    if (request.headers['content-length'] === '1000') digests.push([request.headers['content-md5'], request.headers['x-amz-checksum-xxhash3'] !== undefined]);
+  });
+  one.replicateTo({ [arn(target)]: older });
+  await one.replicate(source, rule(target));
+  const body = randomBytes(1000);
+  const checksum = createChecksum('xxhash3');
+  checksum.update(body);
+  const ChecksumXXHASH3 = checksum.digest().toString('base64');
+  const { ETag } = await one.put(source, 'small', body, { ChecksumXXHASH3 });
+  const { UploadId } = await one.run('CreateMultipartUpload', { Bucket: source, Key: 'parts', ChecksumAlgorithm: 'XXHASH3' });
+  const part = await one.run('UploadPart', { Bucket: source, Key: 'parts', UploadId, PartNumber: 1, Body: body, ChecksumXXHASH3 });
+  await one.run('CompleteMultipartUpload', { Bucket: source, Key: 'parts', UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag: part.ETag, ChecksumXXHASH3 }] } });
+  await settled(one);
+  assert.deepEqual(one.errors, []);
+  assert.deepEqual(digests, Array(2).fill([createHash('md5').update(body).digest('base64'), true]));
+  for (const [Key, tag] of [['small', ETag], ['parts', (await one.run('HeadObject', { Bucket: source, Key: 'parts' })).ETag]]) {
+    // The SDK cannot read it, because it does not know the checksum either.
+    const copy = await two.raw('GET', `/${target}/${Key}`);
+    assert.deepEqual([copy.bytes.equals(body), copy.headers.etag], [true, tag]);
+  }
 });
 
 describe('replication settings', () => {

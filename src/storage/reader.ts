@@ -20,6 +20,7 @@ export interface Segment {
   readonly number: number;
   readonly size: number;
   readonly start: number;
+  readonly etag: string;
   readonly blob: string;
   readonly checksums?: Checksums;
 }
@@ -117,9 +118,9 @@ export class MetadataReader {
   segments(upload: string, start = 0, end = Number.MAX_SAFE_INTEGER): Segment[] {
     const first = this.row('SELECT start FROM parts WHERE upload=? AND start<=? ORDER BY start DESC LIMIT 1', upload, start);
     if (!first) return [];
-    return this.rows('SELECT number,size,start,blob,checksums FROM parts WHERE upload=? AND start>=? AND start<? ORDER BY start,number',
+    return this.rows('SELECT number,size,start,etag,blob,checksums FROM parts WHERE upload=? AND start>=? AND start<? ORDER BY start,number',
       upload, first.start!, end).map((row) => ({
-      number: Number(row.number), size: Number(row.size), start: Number(row.start), blob: String(row.blob),
+      number: Number(row.number), size: Number(row.size), start: Number(row.start), etag: String(row.etag), blob: String(row.blob),
       ...(row.checksums ? { checksums: JSON.parse(String(row.checksums)) as Checksums } : {}),
     }));
   }

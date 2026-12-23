@@ -167,7 +167,7 @@ aws s3api put-bucket-replication --bucket lakehouse --replication-configuration 
 }'
 ```
 
-- **What arrives.** Data, metadata, tags, locks, delete markers and later changes to tags and locks. Between s3-platform servers, version IDs, times, entity tags and checksums stay the same. Other S3 servers get the versions of an object in the same order, under IDs of their own, and may get one twice after a crash.
+- **What arrives.** Data, metadata, tags, locks, delete markers and later changes to tags and locks. Between s3-platform servers, version IDs, times, entity tags and checksums stay the same. Other S3 servers get the versions of an object in the same order, under IDs of their own, and may get one twice after a crash. If they do not know the checksum algorithm of an object, they get it without that checksum.
 - **What does not.** Bucket settings, ACLs, and versions that somebody deletes for good. As in AWS, replicas are not sent on to a third server. Set up lifecycle rules on each server.
 - **When.** A version is queued in the same transaction that creates it and usually arrives in less than a second. The writer does not wait for that. If a machine is lost for good, so is what was still in its queue.
 - **Failures.** While a destination is away, versions wait. If it refuses one, the others go on and that one is tried again, at least once an hour. `x-amz-replication-status` shows the state of a version. `/metrics` counts the waiting and refused ones, and how long the first has been waiting.

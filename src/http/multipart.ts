@@ -11,7 +11,7 @@ import {
 import { authorizeReplica, replicaIdentity } from './replicas.js';
 import { limitParameter, validateKey } from './validation.js';
 import { objectBody } from '../protocol/body.js';
-import { checksumAlgorithm, multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
+import { checksumAlgorithms, multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
 import { copyRange, quoteEtag, writeConditions } from '../protocol/conditions.js';
 import { S3Error } from '../protocol/errors.js';
 import { awsEncode } from '../protocol/request.js';
@@ -123,8 +123,6 @@ async function uploadPartCopy(context: RequestContext): Promise<void> {
   } finally { await source.close(); }
 }
 
-const partChecksums = ['crc32', 'crc32c', 'crc64nvme', 'sha1', 'sha256'] as const;
-
 async function completedParts(context: RequestContext): Promise<CompletedPart[]> {
   // Checksum headers of this request describe the finished object and not the XML document.
   const document = await context.document({ maximumBytes: 8 * 1024 ** 2, verifyDeclared: false });
@@ -134,7 +132,7 @@ async function completedParts(context: RequestContext): Promise<CompletedPart[]>
     const etag = childText(node, 'ETag', true).trim().replace(/^"(.*)"$/u, '$1');
     if (number === undefined) throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema');
     if (number < 1 || number > 10_000) throw new S3Error('InvalidArgument', 'PartNumber must be >= 1 and <= 10000');
-    const checksums = Object.fromEntries(partChecksums.flatMap((name) => {
+    const checksums = Object.fromEntries(checksumAlgorithms.flatMap((name) => {
       const value = childText(node, 'Checksum' + name.toUpperCase());
       return value === undefined ? [] : [[name, value]];
     }));
@@ -166,9 +164,9 @@ export async function completeMultipartUpload(context: RequestContext): Promise<
   const parts = await completedParts(context);
   const size = context.option('x-amz-mp-object-size');
   if (size !== undefined && !/^\d{1,15}$/u.test(size)) throw new S3Error('InvalidRequest', 'Value for x-amz-mp-object-size header is invalid.');
-  const supplied = partChecksums.flatMap((algorithm) => {
+  const supplied = checksumAlgorithms.flatMap((algorithm) => {
     const value = context.option('x-amz-checksum-' + algorithm);
-    return value === undefined ? [] : [{ algorithm: checksumAlgorithm(algorithm)!, value }];
+    return value === undefined ? [] : [{ algorithm, value }];
   });
   if (supplied.length > 1) throw new S3Error('InvalidRequest', 'Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.');
   const checksumType = requestedChecksumType(context);

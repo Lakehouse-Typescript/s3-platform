@@ -6,14 +6,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { createChecksum } from '../dist/protocol/checksums.js';
+import { checksumAlgorithms as algorithms, createChecksum } from '../dist/protocol/checksums.js';
 import { digestStream } from '../dist/protocol/digest-stream.js';
 import { maximumPieceBytes, Md5, md5Lanes, updateTogether } from '../dist/protocol/md5.js';
 import { errorCode, eventually, startServer, users } from './support/server.mjs';
 import { chunked, sha256, sign } from './support/signer.mjs';
 
 const hex = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
-const algorithms = ['md5', 'crc32', 'crc32c', 'crc64nvme', 'sha1', 'sha256'];
 
 /** Sends the bytes in uneven pieces and ends sections at the given places. */
 async function send(stream, bytes, ends, seen) {

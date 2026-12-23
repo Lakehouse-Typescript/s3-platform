@@ -11,7 +11,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
 | Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
 | Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
-| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, `Content-MD5`, trailers, signed and unsigned chunks | The newer checksums SHA-512, MD5 and XXHash |
+| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512, MD5, XXHASH64, XXHASH3, XXHASH128, `Content-MD5`, trailers, signed and unsigned chunks | |
 | Versioning | Versions, delete markers, suspension | MFA delete |
 | Object Lock | Governance, compliance, legal hold, bucket defaults | Event holds |
 | Encryption | SSE-S3, SSE-KMS with local keys, SSE-C, bucket defaults | Two layers for `aws:kms:dsse`. It is accepted, but data is encrypted once |

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { assertChecksumFormat, checksumAlgorithm, verifyChecksum, type ChecksumAlgorithm, type Checksums } from './checksums.js';
+import { checksumAlgorithm, ExpectedDigests, type ChecksumAlgorithm, type Checksums } from './checksums.js';
 import { digestStream, type DigestStream, type FinalChecksums } from './digest-stream.js';
 import { S3Error } from './errors.js';
 import type { RequestHeaders, RequestTarget } from './request.js';
@@ -23,9 +23,12 @@ export interface ObjectBody extends AsyncIterable<Uint8Array> {
   digests(): BodyDigests;
 }
 
-function bodyDigests(values: FinalChecksums): BodyDigests {
-  const checksums = Object.fromEntries([...values].filter(([name]) => name !== 'md5').map(([name, value]) => [name, value.toString('base64')]));
-  return { md5: values.get('md5')?.toString('hex') ?? '', checksums };
+/** The MD5 is only a checksum if somebody asked for it as one. Otherwise it is there for the entity tag, or to check Content-MD5. */
+function bodyDigests(values: FinalChecksums, checksums: ReadonlySet<ChecksumAlgorithm>): BodyDigests {
+  return {
+    md5: values.get('md5')?.toString('hex') ?? '',
+    checksums: Object.fromEntries([...values].flatMap(([name, value]) => checksums.has(name) ? [[name, value.toString('base64')]] : [])),
+  };
 }
 
 /** Wraps plain data, such as a copy source or a library caller's stream. */
@@ -34,17 +37,18 @@ export function objectBody(
 ): ObjectBody {
   const bytes = typeof source === 'string' ? Buffer.from(source) : source;
   const known = bytes instanceof Uint8Array ? bytes.byteLength : size;
+  const wanted = new Set(algorithms);
   let digests: BodyDigests | undefined;
   return {
     size: known,
     async *[Symbol.asyncIterator]() {
-      const stream = digestStream({ size: known, algorithms: [...new Set([...algorithms, 'md5'] as const)], sections: false });
+      const stream = digestStream({ size: known, algorithms: [...new Set([...wanted, 'md5'] as const)], sections: false });
       try {
         for await (const chunk of bytes instanceof Uint8Array ? [bytes] : bytes) {
           await stream.update(chunk);
           yield chunk;
         }
-        digests = bodyDigests(await stream.finish());
+        digests = bodyDigests(await stream.finish(), wanted);
       } finally { stream.close(); }
     },
     digests() {
@@ -117,7 +121,7 @@ export function declaredChecksums(headers: RequestHeaders, target: RequestTarget
   const result = new Map<ChecksumAlgorithm, string>();
   const add = (name: string, value: string) => {
     const algorithm = checksumAlgorithm(name.slice(checksumPrefix.length));
-    if (!algorithm || algorithm === 'md5') throw new S3Error('InvalidRequest', 'The checksum algorithm is not supported');
+    if (!algorithm) throw new S3Error('InvalidRequest', 'The checksum algorithm is not supported');
     const previous = result.get(algorithm);
     if (previous !== undefined && previous !== value) throw new S3Error('InvalidRequest', 'Conflicting checksum values');
     result.set(algorithm, value);
@@ -147,8 +151,9 @@ export class RequestBody implements ObjectBody {
   private readonly streaming: boolean;
   private readonly signedChunks: boolean;
   private readonly trailers: readonly string[];
-  private readonly algorithms = new Set<ChecksumAlgorithm>();
-  private readonly expected = new Map<ChecksumAlgorithm, string>();
+  private readonly checksums = new Set<ChecksumAlgorithm>();
+  private readonly md5: boolean;
+  private readonly expected = new ExpectedDigests();
   /** The SHA-256 of the whole body was signed. */
   private readonly signedPayload: boolean;
   private received = 0;
@@ -170,25 +175,22 @@ export class RequestBody implements ObjectBody {
     }
     if (this.size !== undefined && this.size > options.maximumBytes) throw this.tooLarge(this.size);
     const md5 = headers.get('content-md5');
-    if (md5 !== undefined) this.expect('md5', md5);
+    if (md5 !== undefined) this.expected.addContentMd5(md5);
+    this.md5 = md5 !== undefined || options.etag === true;
     if (options.verifyDeclared !== false) {
       const declared = declaredChecksums(headers, target);
       if (declared.size > 1) throw new S3Error('InvalidRequest', 'Expecting a single x-amz-checksum- header. Multiple checksum Types are not allowed.');
-      for (const [algorithm, value] of declared) this.expect(algorithm, value);
+      for (const [algorithm, value] of declared) {
+        this.expected.add(algorithm, value);
+        this.checksums.add(algorithm);
+      }
     }
     this.trailers = this.streaming && payload.endsWith('-TRAILER')
       ? (headers.get('x-amz-trailer') ?? '').split(',').map((name) => name.trim().toLowerCase()).filter(Boolean) : [];
     if (new Set(this.trailers).size !== this.trailers.length) throw new S3Error('InvalidRequest', 'Invalid trailer declaration');
-    for (const name of this.trailers) this.algorithms.add(trailerAlgorithm(name));
-    if (options.etag) this.algorithms.add('md5');
-    for (const algorithm of options.algorithms ?? []) this.algorithms.add(algorithm);
+    for (const name of this.trailers) this.checksums.add(trailerAlgorithm(name));
+    for (const algorithm of options.algorithms ?? []) this.checksums.add(algorithm);
     this.signedPayload = /^[a-fA-F0-9]{64}$/u.test(payload);
-  }
-
-  private expect(algorithm: ChecksumAlgorithm, value: string): void {
-    assertChecksumFormat(algorithm, value);
-    this.algorithms.add(algorithm);
-    this.expected.set(algorithm, value);
   }
 
   private tooLarge(size: number): S3Error {
@@ -208,7 +210,8 @@ export class RequestBody implements ObjectBody {
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<Uint8Array> {
-    const digests = digestStream({ size: this.size, algorithms: [...this.algorithms], sections: this.signedPayload || this.signedChunks });
+    const algorithms = new Set([...this.checksums, ...(this.md5 ? ['md5' as const] : [])]);
+    const digests = digestStream({ size: this.size, algorithms: [...algorithms], sections: this.signedPayload || this.signedChunks });
     try {
       if (this.streaming) yield* this.chunks(digests);
       else for await (const bytes of this.source) yield await this.accept(bytes, digests);
@@ -261,11 +264,7 @@ export class RequestBody implements ObjectBody {
     for (const name of this.trailers) {
       const value = values.get(name);
       if (value === undefined) throw new S3Error('InvalidRequest', 'A declared trailer is missing');
-      const algorithm = trailerAlgorithm(name);
-      if (this.expected.has(algorithm) && this.expected.get(algorithm) !== value) {
-        throw new S3Error('InvalidRequest', 'Conflicting checksum values');
-      }
-      this.expect(algorithm, value);
+      this.expected.add(trailerAlgorithm(name), value);
     }
     if (this.signedChunks && this.trailers.length) {
       const canonical = [...this.trailers].sort().map((name) => `${name}:${values.get(name)}\n`).join('');
@@ -293,8 +292,8 @@ export class RequestBody implements ObjectBody {
   }
 
   private verify(values: FinalChecksums): void {
-    for (const [algorithm, expected] of this.expected) verifyChecksum(algorithm, values.get(algorithm)!, expected);
-    this.result = bodyDigests(values);
+    this.expected.verify(values);
+    this.result = bodyDigests(values, this.checksums);
   }
 
   digests(): BodyDigests {
@@ -305,6 +304,6 @@ export class RequestBody implements ObjectBody {
 
 function trailerAlgorithm(name: string): ChecksumAlgorithm {
   const algorithm = name.startsWith(checksumPrefix) ? checksumAlgorithm(name.slice(checksumPrefix.length)) : undefined;
-  if (!algorithm || algorithm === 'md5') throw new S3Error('InvalidRequest', 'The value specified in the x-amz-trailer header is not supported');
+  if (!algorithm) throw new S3Error('InvalidRequest', 'The value specified in the x-amz-trailer header is not supported');
   return algorithm;
 }

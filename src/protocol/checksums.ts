@@ -3,9 +3,14 @@ import { crc32 as nativeCrc32 } from 'node:zlib';
 import { crcModule } from './crc-wasm.js';
 import { S3Error } from './errors.js';
 import { loadModule } from './web-assembly.js';
+import { createXxHash } from './xxhash.js';
 
-/** The checksums that S3 knows, and MD5. */
-export type ChecksumAlgorithm = 'crc32' | 'crc32c' | 'crc64nvme' | 'sha1' | 'sha256' | 'md5';
+/** The checksums that S3 knows, with the length of their digests in bytes. */
+const digestBytes = {
+  crc32: 4, crc32c: 4, crc64nvme: 8, sha1: 20, sha256: 32, sha512: 64, md5: 16, xxhash64: 8, xxhash3: 8, xxhash128: 16,
+} as const;
+export type ChecksumAlgorithm = keyof typeof digestBytes;
+export const checksumAlgorithms = Object.keys(digestBytes) as readonly ChecksumAlgorithm[];
 /** Whether a checksum covers the whole object or the checksums of its parts. */
 export type ChecksumType = 'FULL_OBJECT' | 'COMPOSITE';
 /** Checksums in Base64, by algorithm. */
@@ -59,6 +64,7 @@ export function createChecksum(algorithm: ChecksumAlgorithm): Checksum {
       digest() { return uint64(~value); },
     };
   }
+  if (algorithm === 'xxhash64' || algorithm === 'xxhash3' || algorithm === 'xxhash128') return createXxHash(algorithm);
   const hash = createHash(algorithm);
   return {
     update(bytes) { hash.update(bytes); },
@@ -125,30 +131,38 @@ export function combineChecksums(
 }
 
 export function checksumAlgorithm(name: string): ChecksumAlgorithm | undefined {
-  switch (name.toLowerCase()) {
-    case 'crc32': case 'crc32c': case 'crc64nvme': case 'sha1': case 'sha256': case 'md5':
-      return name.toLowerCase() as ChecksumAlgorithm;
-    default: return undefined;
+  const lower = name.toLowerCase();
+  return Object.hasOwn(digestBytes, lower) ? lower as ChecksumAlgorithm : undefined;
+}
+
+/** Digests that a client sent, in Base64. The MD5 can come as a checksum, and in the older header Content-MD5 too. */
+export class ExpectedDigests {
+  private readonly checksums = new Map<ChecksumAlgorithm, string>();
+  private contentMd5: string | undefined;
+
+  private assertFormat(algorithm: ChecksumAlgorithm, encoded: string, error: () => S3Error): void {
+    const decoded = Buffer.from(encoded, 'base64');
+    if (decoded.length !== digestBytes[algorithm] || decoded.toString('base64') !== encoded) throw error();
   }
-}
 
-const digestBytes: Readonly<Record<ChecksumAlgorithm, number>> = {
-  crc32: 4, crc32c: 4, crc64nvme: 8, sha1: 20, sha256: 32, md5: 16,
-};
+  addContentMd5(encoded: string): void {
+    this.assertFormat('md5', encoded, () => new S3Error('InvalidDigest', 'The Content-MD5 you specified was invalid'));
+    this.contentMd5 = encoded;
+  }
 
-export function assertChecksumFormat(algorithm: ChecksumAlgorithm, encoded: string): void {
-  const decoded = Buffer.from(encoded, 'base64');
-  if (decoded.length === digestBytes[algorithm] && decoded.toString('base64') === encoded) return;
-  if (algorithm === 'md5') throw new S3Error('InvalidDigest', 'The Content-MD5 you specified was invalid');
-  throw new S3Error('InvalidRequest', `Value for x-amz-checksum-${algorithm} header is invalid`);
-}
+  add(algorithm: ChecksumAlgorithm, encoded: string): void {
+    this.assertFormat(algorithm, encoded, () => new S3Error('InvalidRequest', `Value for x-amz-checksum-${algorithm} header is invalid`));
+    if ((this.checksums.get(algorithm) ?? encoded) !== encoded) throw new S3Error('InvalidRequest', 'Conflicting checksum values');
+    this.checksums.set(algorithm, encoded);
+  }
 
-export function verifyChecksum(algorithm: ChecksumAlgorithm, actual: Buffer, encoded: string): void {
-  assertChecksumFormat(algorithm, encoded);
-  if (timingSafeEqual(actual, Buffer.from(encoded, 'base64'))) return;
-  throw new S3Error('BadDigest', algorithm === 'md5'
-    ? 'The Content-MD5 you specified did not match what we received'
-    : `The ${algorithm.toUpperCase()} you specified did not match the calculated checksum`);
+  verify(actual: ReadonlyMap<ChecksumAlgorithm, Buffer>): void {
+    const matches = (algorithm: ChecksumAlgorithm, encoded: string) => timingSafeEqual(actual.get(algorithm)!, Buffer.from(encoded, 'base64'));
+    if (this.contentMd5 !== undefined && !matches('md5', this.contentMd5)) throw new S3Error('BadDigest', 'The Content-MD5 you specified did not match what we received');
+    for (const [algorithm, encoded] of this.checksums) {
+      if (!matches(algorithm, encoded)) throw new S3Error('BadDigest', `The ${algorithm.toUpperCase()} you specified did not match the calculated checksum`);
+    }
+  }
 }
 
 /** The checksum type S3 uses for a multipart upload, after checking that the algorithm supports it. */

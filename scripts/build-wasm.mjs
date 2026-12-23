@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import wabt from 'wabt';
 import { crcSource } from '../wasm/crc.mjs';
 import { md5Source } from '../wasm/md5.mjs';
+import { xxhashSource } from '../wasm/xxhash.mjs';
 
 const { parseWat } = await wabt();
 
@@ -20,3 +21,4 @@ async function compile(name, source) {
 
 await compile('crc', crcSource());
 await compile('md5', md5Source());
+await compile('xxhash', xxhashSource());

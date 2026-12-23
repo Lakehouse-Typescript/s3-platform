@@ -158,13 +158,13 @@ function versionHeaders(version: ObjectVersion, rule: ReplicationRule, peer: boo
 }
 
 /** Parts can have a second checksum, of the algorithm that the client used. */
-function checksumHeaders(checksums: ObjectVersion['checksums'] = {}, algorithm = Object.keys(checksums)[0]): Record<string, string> {
+function checksumHeaders(checksums: ObjectVersion['checksums'] = {}, algorithm: string | undefined = Object.keys(checksums)[0]): Record<string, string> {
   const value = checksums[algorithm as ChecksumAlgorithm];
   return value === undefined ? {} : { ['x-amz-checksum-' + algorithm]: value };
 }
 
-/** Without a checksum, the entity tag can take its place if it is the MD5 digest of the data. */
-function digestHeaders({ etag, encryption }: ObjectVersion): Record<string, string> {
+/** The entity tag, if it is the MD5 digest of the data. Every server checks that, also one that ignores a checksum it does not know. */
+function digestHeaders(etag: string, encryption: ObjectVersion['encryption']): Record<string, string> {
   const digest = /^[0-9a-f]{32}$/u.test(etag) && (!encryption || encryption.algorithm === 'AES256');
   return digest ? { 'content-md5': Buffer.from(etag, 'hex').toString('base64') } : {};
 }
@@ -441,21 +441,27 @@ export class Replicator extends QueueService implements ReplicationTargets {
     const dataKey = encryption && await openManagedKey(this.options.keyProvider, encryption, bucket, key);
     if (version.partCount === undefined) {
       return writtenVersion(await destination.send('PUT', key, {
-        headers: { ...headers, ...(checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : digestHeaders(version)) }, body: { size, data: opened.read(undefined, dataKey) },
+        headers: { ...headers, ...digestHeaders(version.etag, encryption), ...(checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {}) }, body: { size, data: opened.read(undefined, dataKey) },
       }));
     }
     // With the same parts, the entity tag and the checksum stay the same.
     const parts = await this.options.store.objectParts({ bucket, key, versionId: version.versionId });
-    const [algorithm] = Object.keys(checksums ?? {});
-    const created = await destination.send('POST', key, { query: { uploads: '' }, headers: {
+    let [algorithm] = Object.keys(checksums ?? {});
+    const create = () => destination.send('POST', key, { query: { uploads: '' }, headers: {
       ...headers, ...(algorithm ? { 'x-amz-checksum-algorithm': algorithm.toUpperCase(), 'x-amz-checksum-type': checksumType! } : {}),
     } });
+    const created = await create().catch((error: unknown) => {
+      // Not every server knows all algorithms. The digests of the parts are enough to protect the data.
+      if (!algorithm || !(error instanceof ResponseError) || error.status !== 400) throw error;
+      algorithm = undefined;
+      return create();
+    });
     const uploadId = childText(parseXml(created.body, 'InitiateMultipartUploadResult'), 'UploadId', true);
     try {
       const etags = new Map<number, string>();
       const send = async (part: ObjectPart) => {
         const response = await this.persistently(() => destination.send('PUT', key, {
-          query: { uploadId, partNumber: String(part.partNumber) }, headers: checksumHeaders(part.checksums, algorithm),
+          query: { uploadId, partNumber: String(part.partNumber) }, headers: { ...digestHeaders(part.etag, encryption), ...checksumHeaders(part.checksums, algorithm) },
           body: { size: part.size, data: opened.read({ start: part.offset, end: part.offset + part.size }, dataKey) },
         }));
         etags.set(part.partNumber, String(response.headers.etag));
@@ -470,7 +476,7 @@ export class Replicator extends QueueService implements ReplicationTargets {
       const list = parts.map(({ partNumber, checksums: values }) => xmlWrap('Part', xmlElement('PartNumber', partNumber) + xmlElement('ETag', etags.get(partNumber)!) +
         (algorithm ? xmlOptional('Checksum' + algorithm.toUpperCase(), values?.[algorithm as ChecksumAlgorithm]) : ''))).join('');
       const completed = await destination.send('POST', key, {
-        query: { uploadId }, headers: checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {},
+        query: { uploadId }, headers: algorithm && checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {},
         body: xmlDocument('CompleteMultipartUpload', list),
       });
       // S3 may report a failure after it has started to answer with a success.

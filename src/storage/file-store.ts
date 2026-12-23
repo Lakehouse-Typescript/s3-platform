@@ -212,8 +212,8 @@ export class FileObjectStore implements ObjectStore {
   async objectParts(address: ObjectAddress): Promise<readonly ObjectPart[]> {
     const { blob } = this.reader.object(address);
     if (!blob?.startsWith('u:')) return [];
-    return this.reader.segments(blob.slice(2)).map(({ number, size, start, checksums }) =>
-      ({ partNumber: number, size, offset: start, ...(checksums ? { checksums } : {}) }));
+    return this.reader.segments(blob.slice(2)).map(({ number, size, start, etag, checksums }) =>
+      ({ partNumber: number, size, offset: start, etag, ...(checksums ? { checksums } : {}) }));
   }
 
   private async source(blob: string): Promise<BlobSource | undefined> {

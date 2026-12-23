@@ -230,6 +230,8 @@ export interface ObjectPart {
   readonly partNumber: number;
   readonly size: number;
   readonly offset: number;
+  /** The entity tag that the part got when it was uploaded. */
+  readonly etag: string;
   readonly checksums?: Checksums;
 }
 

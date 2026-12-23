@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import { LocalKeyProvider } from '../dist/index.js';
+import { checksumAlgorithms, createChecksum } from '../dist/protocol/checksums.js';
 import { errorCode, eventually, fails, startServer } from './support/server.mjs';
 
 const keyProvider = new LocalKeyProvider({ 'aws/s3': randomBytes(32).toString('base64'), 'my-key': randomBytes(32).toString('base64') });
@@ -132,6 +133,51 @@ test('checks what the client says about the body', async () => {
   ]) assert.equal(errorCode((await s3.raw('PUT', `/${Bucket}/b`, { body: 'body', headers })).text), code, JSON.stringify(headers));
   assert.equal(errorCode((await s3.raw('PUT', `/${Bucket}/b`, { body: 'body', signed: 'other' })).text), 'XAmzContentSHA256Mismatch');
   await assert.rejects(s3.get(Bucket, 'b'), fails(404, 'NoSuchKey'));
+});
+
+test('keeps each of the checksums that S3 knows, for objects and for parts', async () => {
+  const Bucket = await s3.bucket();
+  const [first, second] = [randomBytes(5 * mib), randomBytes(1000)];
+  const digest = (algorithm, ...pieces) => {
+    const checksum = createChecksum(algorithm);
+    for (const piece of pieces) checksum.update(piece);
+    return checksum.digest();
+  };
+  assert.equal(checksumAlgorithms.length, 10);
+  for (const algorithm of checksumAlgorithms) {
+    const [Key, ChecksumAlgorithm, name] = [algorithm, algorithm.toUpperCase(), 'Checksum' + algorithm.toUpperCase()];
+    const value = digest(algorithm, second).toString('base64');
+    const stored = await s3.put(Bucket, Key, second, { [name]: value });
+    assert.deepEqual([stored[name], stored.ChecksumType, stored.ETag], [value, 'FULL_OBJECT', `"${md5(second)}"`]);
+    const others = checksumAlgorithms.filter((other) => other !== algorithm);
+    for (const result of [await s3.run('HeadObject', { Bucket, Key, ChecksumMode: 'ENABLED' }), (await s3.run('GetObjectAttributes', { Bucket, Key, ObjectAttributes: ['Checksum'] })).Checksum]) {
+      assert.deepEqual([result[name], result.ChecksumType], [value, 'FULL_OBJECT']);
+      for (const other of others) assert.equal(result['Checksum' + other.toUpperCase()], undefined);
+    }
+    assert.equal(errorCode((await s3.raw('PUT', `/${Bucket}/bad`, { body: 'other', headers: { ['x-amz-checksum-' + algorithm]: value } })).text), 'BadDigest');
+    // A copy computes it anew if another one was asked for, and here from an object that has only the default.
+    await s3.put(Bucket, 'plain', second);
+    assert.equal((await s3.run('CopyObject', { Bucket, Key: 'copy', CopySource: `${Bucket}/plain`, ChecksumAlgorithm })).CopyObjectResult[name], value);
+
+    const ChecksumType = algorithm === 'crc64nvme' ? 'FULL_OBJECT' : 'COMPOSITE';
+    const { UploadId, ...created } = await s3.run('CreateMultipartUpload', { Bucket, Key: 'parts', ChecksumAlgorithm });
+    assert.deepEqual([created.ChecksumAlgorithm, created.ChecksumType], [ChecksumAlgorithm, ChecksumType]);
+    const Parts = [];
+    for (const [index, Body] of [first, second].entries()) {
+      const part = await s3.run('UploadPart', { Bucket, Key: 'parts', UploadId, PartNumber: index + 1, Body, [name]: digest(algorithm, Body).toString('base64') });
+      Parts.push({ PartNumber: index + 1, ETag: part.ETag, [name]: part[name] });
+    }
+    const listed = await s3.run('ListParts', { Bucket, Key: 'parts', UploadId });
+    assert.deepEqual(listed.Parts.map((part) => part[name]), Parts.map((part) => part[name]));
+    const wrong = [Parts[0], { ...Parts[1], [name]: Parts[0][name] }];
+    await assert.rejects(s3.run('CompleteMultipartUpload', { Bucket, Key: 'parts', UploadId, MultipartUpload: { Parts: wrong } }), fails(400, 'InvalidPart'));
+    const done = await s3.run('CompleteMultipartUpload', { Bucket, Key: 'parts', UploadId, MultipartUpload: { Parts } });
+    const whole = ChecksumType === 'FULL_OBJECT' ? digest(algorithm, first, second).toString('base64')
+      : digest(algorithm, digest(algorithm, first), digest(algorithm, second)).toString('base64') + '-2';
+    assert.deepEqual([done[name], done.ChecksumType], [whole, ChecksumType]);
+    assert.deepEqual((await s3.run('ListObjectsV2', { Bucket, Prefix: 'parts' })).Contents[0].ChecksumAlgorithm, [ChecksumAlgorithm]);
+  }
+  assert.deepEqual((await s3.store.verify()).damaged, []);
 });
 
 test('refuses requests that make no sense, and says why', async () => {

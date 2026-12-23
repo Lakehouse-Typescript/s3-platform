@@ -2,7 +2,7 @@ import type { NewObjectAccess } from './acls.js';
 import type { RequestContext } from './context.js';
 import { parseTagHeader } from './validation.js';
 import type { ObjectAction } from '../iam/actions.js';
-import { checksumAlgorithm, type ChecksumAlgorithm, type Checksums, type ChecksumType } from '../protocol/checksums.js';
+import { checksumAlgorithm, checksumAlgorithms, type ChecksumAlgorithm, type Checksums, type ChecksumType } from '../protocol/checksums.js';
 import { declaredChecksums } from '../protocol/body.js';
 import { quoteEtag } from '../protocol/conditions.js';
 import { S3Error } from '../protocol/errors.js';
@@ -145,7 +145,6 @@ export function writeConditionKeys(tags: Readonly<Record<string, string>> | unde
   };
 }
 
-/** Checks the permission to write an object, and those for each extra that comes with it. */
 /** Checks the permission to say who else may use a new object, if the request does that. */
 export async function authorizeAccess(
   context: RequestContext, bucket: BucketInfo, key: string, access: NewObjectAccess | undefined, conditions = writeConditionKeys(undefined),
@@ -155,6 +154,7 @@ export async function authorizeAccess(
   await context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: context.principal.account.canonicalId } });
 }
 
+/** Checks the permission to write an object, and those for each extra that comes with it. */
 export async function authorizeWrite(
   context: RequestContext, bucket: BucketInfo, key: string,
   { tags, lock = {}, access, replaces = false }: {
@@ -171,11 +171,9 @@ export async function authorizeWrite(
   if (replaces) await context.authorize({ action: 's3:GetObject', bucket, key });
 }
 
-const algorithms = ['crc32', 'crc32c', 'crc64nvme', 'sha1', 'sha256'] as const;
-
 function unsupportedAlgorithm(name: string): never {
   throw new S3Error('InvalidRequest', `Checksum algorithm provided is unsupported. Please try again with any of the valid types: [${
-    algorithms.map((item) => item.toUpperCase()).join(', ')}]`, { details: { ArgumentName: name } });
+    checksumAlgorithms.map((item) => item.toUpperCase()).join(', ')}]`, { details: { ArgumentName: name } });
 }
 
 /** The checksum algorithm a client chose through a value, a trailer or an announcement. */
@@ -187,9 +185,7 @@ export function requestedChecksum(context: RequestContext, announcements: readon
   for (const name of announcements) {
     const value = context.option(name);
     if (value === undefined) continue;
-    const algorithm = checksumAlgorithm(value);
-    if (!algorithm || algorithm === 'md5') return unsupportedAlgorithm(name);
-    return algorithm;
+    return checksumAlgorithm(value) ?? unsupportedAlgorithm(name);
   }
   return;
 }

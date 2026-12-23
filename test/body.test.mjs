@@ -24,11 +24,15 @@ async function read(value) {
 }
 
 test('computes digests while plain data passes through', async () => {
-  const value = objectBody('hello', ['crc32', 'md5', 'crc32']);
+  const value = objectBody('hello', ['crc32', 'crc32']);
   assert.equal(value.size, 5);
   assert.throws(() => value.digests(), /not been read/u);
   assert.equal(await read(value), 'hello');
   assert.deepEqual(value.digests(), { md5: md5('hello', 'hex'), checksums: { crc32: crc('hello') } });
+  // The MD5 is always there for the entity tag, but it is only a checksum if somebody wants it.
+  const both = objectBody('hello', ['md5']);
+  await read(both);
+  assert.deepEqual(both.digests(), { md5: md5('hello', 'hex'), checksums: { md5: md5('hello') } });
   const stream = objectBody(pieces(Buffer.from('hello'), 2));
   assert.equal(stream.size, undefined);
   assert.equal(await read(stream), 'hello');
@@ -52,6 +56,8 @@ test('verifies size, payload hash, MD5 and checksum headers', async () => {
   await reject('hello', { 'content-md5': 'bad' }, 'InvalidDigest');
   await reject('hello', { 'x-amz-checksum-crc32': 'bad' }, 'InvalidRequest');
   await reject('hello', { 'x-amz-checksum-sha1': 'bad' }, 'InvalidRequest');
+  await reject('hello', { 'x-amz-checksum-crc32': undefined, 'x-amz-checksum-md5': 'bad' }, 'InvalidRequest');
+  await reject('hello', { 'x-amz-checksum-crc32': undefined, 'x-amz-checksum-md5': md5('other') }, 'BadDigest');
   await reject('hello', { 'x-amz-checksum-other': 'bad' }, 'InvalidRequest');
   await reject('hello', { 'content-length': '-1' }, 'InvalidArgument');
   await reject('hello', { 'content-length': '1001' }, 'EntityTooLarge');
@@ -91,6 +97,9 @@ test('verifies trailers', async () => {
   const upload = plain.value();
   assert.equal(await read(upload), 'hello');
   assert.deepEqual(upload.digests().checksums, { crc32: crc('hello') });
+  const withMd5 = (await streamed(['hel', 'lo'], { trailers: { 'x-amz-checksum-md5': md5('hello') } })).value();
+  assert.equal(await read(withMd5), 'hello');
+  assert.deepEqual(withMd5.digests().checksums, { md5: md5('hello') });
 });
 
 test('refuses streams that were changed', async () => {
@@ -119,7 +128,7 @@ test('refuses streams that were changed', async () => {
   await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace(/x-amz-checksum-crc32:.*\r\n/u, ''));
   await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace(/x-amz-checksum-crc32:/u, ''));
   await reject({ changes: { 'x-amz-decoded-content-length': 9 } }, 'IncompleteBody');
-  await reject({ trailers: { 'x-amz-checksum-md5': md5('hello') } }, 'InvalidRequest');
+  await reject({ trailers: { 'x-amz-checksum-md5': md5('other') } }, 'BadDigest');
   await reject({ trailers: { other: 'x' } }, 'InvalidRequest');
   await reject({ trailers, changes: { 'x-amz-trailer': 'x-amz-checksum-crc32,x-amz-checksum-crc32' } }, 'InvalidRequest');
   await reject({ trailers, changes: { 'x-amz-checksum-crc32': crc('other') } }, 'InvalidRequest');

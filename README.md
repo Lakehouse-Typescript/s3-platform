@@ -108,7 +108,7 @@ Startup and periodic recovery reclaim staging files and read pins left by stoppe
 
 ```ts
 import { createServer } from 'node:http';
-import { createS3RequestHandler, createStaticAuthenticator, FileObjectStore } from 's3-platform';
+import { createS3RequestHandler, createStaticAuthenticator, FileObjectStore } from 's3-typescript';
 
 const store = await FileObjectStore.open({ directory: './data' });
 const auth = createStaticAuthenticator([{

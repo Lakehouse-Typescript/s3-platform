@@ -1,5 +1,5 @@
 {
-  "name": "s3-platform",
+  "name": "s3-typescript",
   "version": "0.1.0",
   "description": "A self-hosted S3-compatible object storage server written in TypeScript.",
   "type": "module",

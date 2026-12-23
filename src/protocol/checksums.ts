@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { crc32 as nativeCrc32 } from 'node:zlib';
 import { crcModule } from './crc-wasm.js';
 import { S3Error } from './errors.js';
+import { loadModule } from './web-assembly.js';
 
 /** The checksums that S3 knows, and MD5. */
 export type ChecksumAlgorithm = 'crc32' | 'crc32c' | 'crc64nvme' | 'sha1' | 'sha256' | 'md5';
@@ -25,11 +26,7 @@ interface CrcKernels {
 const windowStart = 65_536;
 const windowSize = 262_144;
 const crc32cTable = 49_152;
-// The type library for Node.js has no WebAssembly declarations, and this is all that is needed of them.
-const { WebAssembly } = globalThis as unknown as {
-  readonly WebAssembly: { Module: new (bytes: Uint8Array) => object; Instance: new (module: object) => { readonly exports: unknown } };
-};
-const kernels = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(crcModule, 'base64'))).exports as CrcKernels;
+const kernels = loadModule<CrcKernels>(crcModule)!;
 const memory = new Uint8Array(kernels.memory.buffer, windowStart, windowSize);
 
 function windows(bytes: Uint8Array, visit: (length: number) => void): void {

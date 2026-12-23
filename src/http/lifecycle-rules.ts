@@ -1,7 +1,7 @@
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
 import { childElement, childElements, childInteger, childText, type XmlNode } from '../protocol/xml-input.js';
-import type { BucketInfo, ObjectVersion } from '../storage/types.js';
+import type { BucketInfo, MultipartUploadInfo, ObjectVersion } from '../storage/types.js';
 import { storageClasses } from './object-options.js';
 import { validateTags } from './validation.js';
 
@@ -204,6 +204,15 @@ export function currentExpiration(
   return result;
 }
 
+/** When an unfinished upload will be removed, and the rule that says so. */
+export function uploadExpiration(
+  { rules }: LifecycleConfiguration, { key, initiatedAt }: Pick<MultipartUploadInfo, 'key' | 'initiatedAt'>, dayMs?: number,
+): { readonly at: number; readonly rule: LifecycleRule } | undefined {
+  return rules.filter(({ enabled, abortUploadsAfterDays, filter }) => enabled && abortUploadsAfterDays !== undefined && key.startsWith(filter.prefix ?? ''))
+    .map((rule) => ({ at: dueAfter(initiatedAt, rule.abortUploadsAfterDays!, dayMs), rule }))
+    .sort((a, b) => a.at - b.at)[0];
+}
+
 export function bucketLifecycle(bucket: BucketInfo): LifecycleConfiguration | undefined {
   return bucket.configuration.lifecycle as LifecycleConfiguration | undefined;
 }
@@ -212,4 +221,10 @@ export function expirationHeader(bucket: BucketInfo, info: ObjectVersion): Recor
   const configuration = bucketLifecycle(bucket);
   const expiration = configuration && info.isLatest ? currentExpiration(configuration, info) : undefined;
   return expiration ? { 'x-amz-expiration': `expiry-date="${new Date(expiration.at).toUTCString()}", rule-id="${encodeURIComponent(expiration.rule.id)}"` } : {};
+}
+
+export function abortHeaders(bucket: BucketInfo, upload: MultipartUploadInfo): Record<string, string> {
+  const configuration = bucketLifecycle(bucket);
+  const expiration = configuration && uploadExpiration(configuration, upload);
+  return expiration ? { 'x-amz-abort-date': new Date(expiration.at).toUTCString(), 'x-amz-abort-rule-id': encodeURIComponent(expiration.rule.id) } : {};
 }

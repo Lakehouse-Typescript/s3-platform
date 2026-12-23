@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { createChecksum } from '../dist/protocol/checksums.js';
 import { digestStream } from '../dist/protocol/digest-stream.js';
+import { maximumPieceBytes, Md5, md5Lanes, updateTogether } from '../dist/protocol/md5.js';
 import { errorCode, eventually, startServer, users } from './support/server.mjs';
 import { chunked, sha256, sign } from './support/signer.mjs';
 
@@ -42,6 +43,27 @@ test('small and large streams get the same digests', async () => {
         const checksum = createChecksum(algorithm);
         checksum.update(bytes);
         assert.deepEqual(values.get(algorithm), checksum.digest(), `${algorithm} of ${size} bytes`);
+      }
+    }
+  }
+});
+
+test('MD5 of several streams at once is the MD5 of each', () => {
+  assert.equal(md5Lanes, 4);
+  // Every length around the end of a block, and pieces of very different sizes next to each other.
+  const lengths = [...Array.from({ length: 131 }, (_, index) => index), 1000, 70_001, maximumPieceBytes - 1, maximumPieceBytes, maximumPieceBytes + 1, 900_000];
+  for (const together of [1, 2, 3, 4]) {
+    const waiting = lengths.map((length, index) => ({ bytes: randomBytes(length), md5: new Md5(), sent: 0, step: [maximumPieceBytes, 63, 64, 65, 4099][index % 5] }));
+    const active = waiting.splice(0, together);
+    while (active.length) {
+      const pieces = active.map(({ bytes, md5, sent, step }) => ({ md5, bytes: bytes.subarray(sent, sent + step), last: sent + step >= bytes.length }));
+      updateTogether(pieces);
+      for (const [index, piece] of [...pieces.entries()].reverse()) {
+        const stream = active[index];
+        stream.sent += piece.bytes.length;
+        if (!piece.last) continue;
+        assert.equal(Buffer.from(stream.md5.state).toString('hex'), hex('md5', stream.bytes), `${stream.bytes.length} bytes in steps of ${stream.step}`);
+        active.splice(index, 1, ...waiting.splice(0, 1));
       }
     }
   }
@@ -121,6 +143,25 @@ test('large uploads are refused as a whole when any part of them is wrong', asyn
   }
   await eventually(async () => assert.deepEqual(await s3.store.verify(), { objects: good.length, bytes: good.length * bytes.length, damaged: [], orphans: [] }));
   assert.deepEqual(s3.errors, []);
+});
+
+test('large streams get the right digests on old processors', async () => {
+  const program = `
+    import { createHash } from 'node:crypto';
+    import { digestStream } from ${JSON.stringify(new URL('../dist/protocol/digest-stream.js', import.meta.url).href)};
+    import { md5Lanes } from ${JSON.stringify(new URL('../dist/protocol/md5.js', import.meta.url).href)};
+    const digests = await Promise.all([1, 2, 3].map(async (value) => {
+      const bytes = Buffer.alloc(600_000 + value, value);
+      const stream = digestStream({ size: bytes.length, algorithms: ['md5'], sections: false });
+      await stream.update(bytes);
+      const digest = (await stream.finish()).get('md5').toString('hex');
+      stream.close();
+      return digest === createHash('md5').update(bytes).digest('hex');
+    }));
+    console.log(md5Lanes, digests.join());`;
+  const old = process.arch === 'x64' ? ['--no-enable-sse4-1', '--no-enable-ssse3', '--no-enable-sse3'] : [];
+  const { stdout } = await promisify(execFile)(process.execPath, [...old, '--input-type=module', '--eval', program], { timeout: 10_000 });
+  assert.equal(stdout, `${old.length ? 0 : 4} true,true,true\n`);
 });
 
 test('hash threads do not keep a program running', async (t) => {

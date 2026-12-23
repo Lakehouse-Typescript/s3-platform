@@ -41,7 +41,10 @@ test('agrees with the definition of each CRC at every length and alignment', () 
     }
     // Longer than the window that is copied into WebAssembly memory.
     const large = randomBytes(300_000);
-    assert.equal(digest(algorithm, large).toString('hex'), digest(algorithm, large.subarray(0, 262_143), large.subarray(262_143)).toString('hex'));
+    for (const length of [262_143, 262_144, 262_145, 300_000]) {
+      const small = Array.from({ length: Math.ceil(length / 1000) }, (_, index) => large.subarray(index * 1000, Math.min(length, (index + 1) * 1000)));
+      assert.equal(digest(algorithm, large.subarray(0, length)).toString('hex'), digest(algorithm, ...small).toString('hex'), `${algorithm} ${length}`);
+    }
   }
 });
 

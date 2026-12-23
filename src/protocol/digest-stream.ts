@@ -3,6 +3,7 @@ import { Worker } from 'node:worker_threads';
 import type { ChecksumAlgorithm } from './checksums.js';
 import { Digests } from './digests.js';
 import type { DigestMessage, DigestReply } from './digest-thread.js';
+import { maximumPieceBytes as pieceBytes } from './md5.js';
 
 export interface DigestOptions {
   /** The number of bytes that will come, if it is known. */
@@ -26,7 +27,6 @@ export interface DigestStream {
   close(): void;
 }
 
-const pieceBytes = 256 * 1024;
 const piecesInFlight = 4;
 const sparePieces = 128;
 /** Below this size, the detour costs as much as the hashing. */

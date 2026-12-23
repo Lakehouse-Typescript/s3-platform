@@ -1,6 +1,6 @@
 import type { ObjectEvent } from '../http/options.js';
 import {
-  bucketLifecycle, currentExpiration, dueAfter, matchesFilter, tooSmall, type LifecycleConfiguration, type LifecycleRule,
+  bucketLifecycle, currentExpiration, dueAfter, matchesFilter, tooSmall, uploadExpiration, type LifecycleConfiguration, type LifecycleRule,
 } from '../http/lifecycle-rules.js';
 import { S3Error } from '../protocol/errors.js';
 import { changeOrigin, type EventTargets } from '../storage/notifications.js';
@@ -168,16 +168,15 @@ export class LifecycleWorker {
     });
   }
 
-  private async abortUploads(bucket: BucketInfo, { rules }: LifecycleConfiguration, now: number, report: LifecycleReport): Promise<void> {
-    const active = rules.filter((rule) => rule.enabled && rule.abortUploadsAfterDays !== undefined);
-    if (!active.length) return;
+  private async abortUploads(bucket: BucketInfo, configuration: LifecycleConfiguration, now: number, report: LifecycleReport): Promise<void> {
+    if (!configuration.rules.some((rule) => rule.enabled && rule.abortUploadsAfterDays !== undefined)) return;
     let marker: { keyMarker?: string; uploadIdMarker?: string } = {};
     for (;;) {
       const page = await this.options.store.listUploads({ bucket: bucket.name, limit: 1000, ...marker });
       const uploads = page.entries.flatMap(({ item }) => item ? [item] : []);
       for (const { key, uploadId, initiatedAt } of uploads) {
-        const due = active.some((rule) => key.startsWith(rule.filter.prefix ?? '') && dueAfter(initiatedAt, rule.abortUploadsAfterDays!, this.options.dayMs) <= now);
-        if (!due) continue;
+        const expiration = uploadExpiration(configuration, { key, initiatedAt }, this.options.dayMs);
+        if (!expiration || expiration.at > now) continue;
         try { await this.options.store.abortUpload({ bucket: bucket.name, key, uploadId }); report.abortedUploads += 1; }
         catch (error) { if (!(error instanceof S3Error && error.code === 'NoSuchUpload')) throw error; }
       }

@@ -317,6 +317,21 @@ test('Object Lock keeps versions from being deleted', async () => {
   await s3.run('DeleteObject', { Bucket: plain, Key: 'a', BypassGovernanceRetention: true });
 });
 
+test('says when an unfinished upload will be removed', async () => {
+  const Bucket = await s3.bucket();
+  const start = async (Key) => { const { UploadId, AbortDate, AbortRuleId } = await s3.run('CreateMultipartUpload', { Bucket, Key }); return [{ Bucket, Key, UploadId }, AbortDate, AbortRuleId]; };
+  assert.deepEqual((await start('logs/a')).slice(1), [undefined, undefined]);
+  const rule = (ID, Prefix, DaysAfterInitiation, Status = 'Enabled') => ({ ID, Status, Filter: { Prefix }, AbortIncompleteMultipartUpload: { DaysAfterInitiation } });
+  await s3.run('PutBucketLifecycleConfiguration', { Bucket, LifecycleConfiguration: { Rules: [rule('all', '', 7), rule('off', '', 1, 'Disabled'), rule('logs only', 'logs/', 2)] } });
+  const midnightAfter = (days) => new Date((Math.floor(Date.now() / 86_400_000) + days + 1) * 86_400_000);
+  for (const [key, days, id] of [['logs/b', 2, 'logs%20only'], ['data', 7, 'all']]) {
+    const [upload, ...answer] = await start(key);
+    assert.deepEqual(answer, [midnightAfter(days), id]);
+    const { AbortDate, AbortRuleId } = await s3.run('ListParts', upload);
+    assert.deepEqual([AbortDate, AbortRuleId], [midnightAfter(days), id]);
+  }
+});
+
 test('refuses what it would otherwise do in a harmful way', async () => {
   const [Bucket, Key] = [await s3.bucket({ ObjectLockEnabledForBucket: true }), 'log'];
   await s3.put(Bucket, Key, 'first line', { ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: new Date(Date.now() + 86_400_000) });

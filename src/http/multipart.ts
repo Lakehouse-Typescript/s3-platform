@@ -2,7 +2,7 @@ import { newObjectAccess, ownerXml } from './acls.js';
 import type { RequestContext } from './context.js';
 import { maximumCopyBytes, openCopySource, sourceVersionHeader } from './copy.js';
 import { createWriteKey, encryptionHeaders, openKey, requestedEncryption } from './encryption.js';
-import { expirationHeader } from './lifecycle-rules.js';
+import { abortHeaders, expirationHeader } from './lifecycle-rules.js';
 import { listingValue, listQuery, prefixesXml } from './listings.js';
 import {
   assertSized, authorizeWrite, checksumHeaders, checksumXml, effectiveLock, optional, requestedChecksum, requestedChecksumType, requestedLock,
@@ -59,7 +59,7 @@ export async function createMultipartUpload(context: RequestContext): Promise<vo
   });
   context.respondXml('InitiateMultipartUploadResult',
     xmlElement('Bucket', bucket.name) + xmlElement('Key', key) + xmlElement('UploadId', upload.uploadId), {
-      ...encryptionHeaders(context, upload.encryption), ...(requestedAlgorithm ? algorithmHeaders(upload) : {}),
+      ...encryptionHeaders(context, upload.encryption), ...(requestedAlgorithm ? algorithmHeaders(upload) : {}), ...abortHeaders(bucket, upload),
     });
 }
 
@@ -245,7 +245,8 @@ export async function listParts(context: RequestContext): Promise<void> {
     encoding.element + xmlElement('IsTruncated', truncated) + algorithmXml(upload) + parts.map((part) => xmlWrap('Part',
     xmlElement('PartNumber', part.partNumber) + xmlElement('LastModified', new Date(part.lastModified).toISOString()) +
       xmlElement('ETag', quoteEtag(part.etag)) + xmlElement('Size', part.size) +
-      (part.checksums?.[algorithm] === undefined ? '' : checksumXml({ checksums: { [algorithm]: part.checksums[algorithm] } })))).join(''));
+      (part.checksums?.[algorithm] === undefined ? '' : checksumXml({ checksums: { [algorithm]: part.checksums[algorithm] } })))).join(''),
+  abortHeaders(await context.bucket(), upload));
 }
 
 export async function listMultipartUploads(context: RequestContext): Promise<void> {

@@ -85,10 +85,13 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - Lifecycle rules move small objects to other classes too, unless the configuration asks for `all_storage_classes_128K`. AWS has not done that by default since September 2024.
 - Metadata outside ASCII comes back as the UTF-8 bytes that were sent, not in the encoding of RFC 2047.
 - Policies refer to users and roles by ARN. A user with the name of a deleted one gets what bucket policies and trust policies still allow it. AWS remembers who was meant.
+- `NotPrincipal` makes an exception for exactly whom it names. The ARN of an account stands for its root there, and a session needs its own ARN, as the guide of AWS advises.
+- KMS keys come from a file and have no policies. Whoever may write an object can choose any of them, unless a policy limits `s3:x-amz-server-side-encryption-aws-kms-key-id`, and whoever may read it needs no other permission.
+- There are no organizations and no VPCs, so condition keys such as `aws:PrincipalOrgID` and `aws:SourceVpce` never have a value.
 - An assumed role ends together with the access key that asked for it. At AWS it goes on until it expires.
 - The operator lists the identity providers that accounts may use. Thumbprints are stored but not used, because the server checks the certificate of the provider. Trust policies can test every claim of a token, not only the ones that AWS picks for each provider.
 - STS and IAM take a signature that leaves out the body over HTTPS only. boto3 sends those with `signature_version='s3v4'`, which is meant for S3.
 - Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
-- Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. A rule in the older form, without a filter, needs no priority and includes delete markers.
+- Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. The access key for them needs the permissions of ordinary writes besides `s3:ReplicateObject` and its kind. A rule in the older form, without a filter, needs no priority and includes delete markers.
 - The root of an account may assume roles. AWS allows that only to users and other roles.
 - GetSessionToken allows sessions of up to 36 hours to the root of an account too, not just one hour.

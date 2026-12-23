@@ -36,6 +36,8 @@ export interface Principal {
   /** Limits a session to what these policies allow as well. */
   readonly sessionPolicies?: readonly Policy[];
   readonly tags?: Readonly<Record<string, string>>;
+  /** When the temporary credentials were given out, in milliseconds since the epoch. Missing for permanent ones. */
+  readonly issuedAt?: number;
   /** The tags that a session hands on when it assumes another role. */
   readonly transitiveTags?: Readonly<Record<string, string>>;
 }

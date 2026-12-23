@@ -312,7 +312,7 @@ test('users manage what their policies allow', async () => {
     allow('iam:*AccessKey*', 'arn:aws:iam::*:user/${aws:username}'),
     allow(['iam:CreateUser', 'iam:GetUser', 'iam:UpdateUser'], arn('user/team/*')),
     allow('iam:AttachUserPolicy', '*', { Condition: { ArnEquals: { 'iam:PolicyARN': aws('AmazonS3ReadOnlyAccess') } } }),
-    allow('iam:CreateUser', '*', { Condition: { StringEquals: { 'aws:RequestTag/unit': 'a' }, 'ForAllValues:StringEquals': { 'aws:TagKeys': ['unit'] } } }),
+    allow(['iam:CreateUser', 'iam:TagUser'], '*', { Condition: { StringEquals: { 'aws:RequestTag/unit': 'a' }, 'ForAllValues:StringEquals': { 'aws:TagKeys': ['unit'] } } }),
     allow('iam:DeleteUser', '*', { Condition: { StringEquals: { 'aws:ResourceTag/unit': 'a' } } }),
   ) });
   const tagged = (value) => ({ 'Tags.member.1.Key': 'unit', 'Tags.member.1.Value': value });
@@ -335,6 +335,32 @@ test('users manage what their policies allow', async () => {
   await iam('CreateUser', { UserName: mine, ...tagged('a') }, manager);
   await refused('AccessDenied', 403, 'DeleteUser', { UserName: target }, manager);
   await iam('DeleteUser', { UserName: mine }, manager);
+});
+
+test('making something with tags needs the permission to tag it', async () => {
+  const tagged = { 'Tags.member.1.Key': 'unit', 'Tags.member.1.Value': 'a' };
+  const calls = [
+    ['CreateUser', 'TagUser', () => ({ UserName: unique('user') })], ['CreateRole', 'TagRole', () => ({ RoleName: unique('role'), AssumeRolePolicyDocument: trusting(arn('user/reader')) })],
+    ['CreatePolicy', 'TagPolicy', () => ({ PolicyName: unique('policy'), PolicyDocument: readEverything })],
+  ];
+  const [creator, tagger] = [await newUser({ policy: document(allow('iam:Create*', '*')) }), await newUser({ policy: document(allow(['iam:Create*', 'iam:Tag*'], '*')) })];
+  for (const [create, tag, parameters] of calls) {
+    await iam(create, parameters(), creator);
+    assert.match(await refused('AccessDenied', 403, create, { ...parameters(), ...tagged }, creator), new RegExp(`is not authorized to perform: iam:${tag} on resource`, 'u'));
+    await iam(create, { ...parameters(), ...tagged }, tagger);
+  }
+  // The same goes for a bucket.
+  const [plain, both] = [await newUser({ policy: document(allow('s3:CreateBucket', '*')) }),
+    await newUser({ policy: document(allow('s3:CreateBucket', '*'), allow('s3:TagResource', '*', { Condition: { StringEquals: { 'aws:RequestTag/unit': 'a' }, 'ForAllValues:StringEquals': { 'aws:TagKeys': 'unit' } } })) })];
+  const createBucket = (user, ...Tags) => s3.run('CreateBucket', { Bucket: unique('tagged-bucket'), ...(Tags.length ? { CreateBucketConfiguration: { Tags } } : {}) }, user);
+  await createBucket(plain);
+  const unit = { Key: 'unit', Value: 'a' };
+  for (const [user, ...tags] of [[plain, unit], [both, { ...unit, Value: 'b' }], [both, unit, { Key: 'x', Value: 'y' }]]) await assert.rejects(createBucket(user, ...tags), denied);
+  await createBucket(both, unit);
+  // This server allows no provider, which the caller learns only with the permission.
+  const provider = { Url: 'https://issuer.test', ...tagged };
+  assert.match(await refused('AccessDenied', 403, 'CreateOpenIDConnectProvider', provider, creator), /iam:TagOpenIDConnectProvider/u);
+  await refused('ValidationError', 400, 'CreateOpenIDConnectProvider', provider, tagger);
 });
 
 test('sessions of roles can manage users, other sessions cannot', async () => {

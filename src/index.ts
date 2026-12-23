@@ -2,7 +2,7 @@ export { attachS3Handler, createS3RequestHandler, createS3Server, type S3Request
 export type { ObjectEvent, RelatedObject, RequestRecord, S3AuthorizationRequest, S3ServerOptions } from './http/options.js';
 export type { S3Action } from './iam/actions.js';
 export {
-  createAccount, createStaticAuthenticator, type AccessCredential, type AccessGrant, type AccountConfiguration, type RoleConfiguration,
+  createAccount, createStaticAuthenticator, type AccessCredential, type AccessGrant, type AccountConfiguration, type AuthenticatorOptions, type RoleConfiguration,
   type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration,
 } from './iam/static.js';
 export { accountDirectory, anonymous, rootPrincipal, type Account, type AccountDirectory, type Principal } from './iam/principal.js';

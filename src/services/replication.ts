@@ -451,12 +451,11 @@ export class Replicator extends QueueService implements ReplicationTargets {
       ...headers, ...(algorithm ? { 'x-amz-checksum-algorithm': algorithm.toUpperCase(), 'x-amz-checksum-type': checksumType! } : {}),
     } });
     const uploadId = childText(parseXml(created.body, 'InitiateMultipartUploadResult'), 'UploadId', true);
-    const identity = headers[replicaHeaders.version] === undefined ? {} : identityHeaders(version);
     try {
       const etags = new Map<number, string>();
       const send = async (part: ObjectPart) => {
         const response = await this.persistently(() => destination.send('PUT', key, {
-          query: { uploadId, partNumber: String(part.partNumber) }, headers: { ...identity, ...checksumHeaders(part.checksums, algorithm) },
+          query: { uploadId, partNumber: String(part.partNumber) }, headers: checksumHeaders(part.checksums, algorithm),
           body: { size: part.size, data: opened.read({ start: part.offset, end: part.offset + part.size }, dataKey) },
         }));
         etags.set(part.partNumber, String(response.headers.etag));
@@ -471,14 +470,14 @@ export class Replicator extends QueueService implements ReplicationTargets {
       const list = parts.map(({ partNumber, checksums: values }) => xmlWrap('Part', xmlElement('PartNumber', partNumber) + xmlElement('ETag', etags.get(partNumber)!) +
         (algorithm ? xmlOptional('Checksum' + algorithm.toUpperCase(), values?.[algorithm as ChecksumAlgorithm]) : ''))).join('');
       const completed = await destination.send('POST', key, {
-        query: { uploadId }, headers: { ...identity, ...(checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {}) },
+        query: { uploadId }, headers: checksumType === 'FULL_OBJECT' ? checksumHeaders(checksums) : {},
         body: xmlDocument('CompleteMultipartUpload', list),
       });
       // S3 may report a failure after it has started to answer with a success.
       if (parseXml(completed.body, ['CompleteMultipartUploadResult', 'Error']).name === 'Error') throw ResponseError.from({ ...completed, status: 500 });
       return writtenVersion(completed);
     } catch (error) {
-      await destination.send('DELETE', key, { query: { uploadId }, headers: identity }).catch(() => {});
+      await destination.send('DELETE', key, { query: { uploadId } }).catch(() => {});
       throw error;
     }
   }

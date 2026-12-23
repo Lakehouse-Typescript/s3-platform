@@ -87,8 +87,9 @@ export function randomSecret(): string { return randomBytes(30).toString('base64
 
 /**
  * Issues temporary credentials, and recognizes them again. Nothing is stored. A token holds the claims of its session,
- * signed with a key that comes from the secret of the access key or identity provider it was issued to. Every process
- * with the same configuration accepts it therefore, and it ends together with that key or provider, or with its role.
+ * signed with a key that comes from two secrets. Only the server knows the first one, or else callers could write tokens of
+ * their own. The second one is that of the access key or identity provider it was issued to. So the token ends together
+ * with that key or provider, or with its role, and every process with the same secrets accepts it.
  */
 export class SessionIssuer {
   private readonly sessions = new Map<string, KnownSession>();
@@ -96,7 +97,9 @@ export class SessionIssuer {
   /** The state of the identities that the known sessions belong to. */
   private revision = 0;
 
-  constructor(private readonly source: IdentitySource) {}
+  constructor(private readonly source: IdentitySource, private readonly secret: string) {
+    if (typeof secret !== 'string' || secret.length < 32) throw new TypeError('The session secret needs at least 32 characters');
+  }
 
   /** Finds a role by its ARN. */
   role(arn: string): Role | undefined { return this.source.role(arn); }
@@ -159,22 +162,22 @@ export class SessionIssuer {
   private seal(issuer: string, payload: string): { readonly token: Buffer; readonly secret: string } {
     const vouching = this.source.credential(issuer)?.secretAccessKey ?? this.source.provider(issuer)?.secret;
     if (vouching === undefined) throw invalidToken();
-    const key = createHmac('sha256', vouching).update('s3-platform session').digest();
+    const key = createHmac('sha256', this.secret).update('s3-platform session\n' + vouching).digest();
     const derive = (purpose: string) => createHmac('sha256', key).update(purpose + '\n' + payload).digest();
     return { token: derive('token'), secret: derive('secret').subarray(0, 30).toString('base64') };
   }
 
   /** Who a session acts as. Follows the current configuration of its role or user. */
-  private credential({ issuer, session, roleId }: SessionClaims): Principal {
+  private credential({ issuer, issuedAt, session, roleId }: SessionClaims): Principal {
     const parent = session.type === 'role' ? undefined : this.source.credential(issuer)?.principal;
     if (session.type !== 'role' && !parent?.account) throw invalidToken();
-    if (session.type === 'user') return parent!;
+    if (session.type === 'user') return { ...parent!, issuedAt };
     const { name, policy, tags = {} } = session;
     const sessionPolicies = policy === undefined ? undefined : [parsePolicy(policy, { kind: 'identity' })];
     if (session.type === 'federated') {
       const account = parent!.account!;
       return {
-        type: 'session', account, name, creatorArn: parent!.arn, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`, tags: mergeTags(parent!.tags ?? {}, tags),
+        type: 'session', account, name, issuedAt, creatorArn: parent!.arn, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`, tags: mergeTags(parent!.tags ?? {}, tags),
         // Without a policy, a federated user starts with no permissions.
         policies: parent!.type === 'root' ? [everything] : parent!.policies, sessionPolicies: sessionPolicies ?? [],
       };
@@ -182,7 +185,7 @@ export class SessionIssuer {
     const role = this.role(session.role);
     if (!role || role.id !== roleId) throw invalidToken();
     return {
-      type: 'session', account: role.account, name, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
+      type: 'session', account: role.account, name, issuedAt, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
       userId: `${role.id}:${name}`, policies: role.policies, tags: mergeTags(role.tags ?? {}, tags),
       transitiveTags: Object.fromEntries(Object.entries(tags).filter(([key]) => session.transitive?.includes(key))), ...(sessionPolicies ? { sessionPolicies } : {}),
     };

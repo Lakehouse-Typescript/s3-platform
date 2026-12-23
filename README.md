@@ -83,7 +83,7 @@ aws iam create-access-key --user-name ana
 
 A change counts from the next request on, in every process. A key that is deleted or set to inactive stops working at once, and so do the sessions that it asked for. The root of an account may do all of this. Users need permissions such as `iam:CreateUser`.
 
-Accounts still come from the credentials file, and the API does not change the users and roles in there. Everything else is stored in the data directory, together with the secrets of the access keys. Keep copies of it as safe as the credentials file.
+Accounts still come from the credentials file, and the API does not change the users and roles in there. Everything else is stored in the data directory, together with the secrets of the access keys and the one that signs session tokens. Keep copies of it as safe as the credentials file.
 
 ### Temporary credentials
 
@@ -172,7 +172,8 @@ aws s3api put-bucket-replication --bucket lakehouse --replication-configuration 
 - **When.** A version is queued in the same transaction that creates it and usually arrives in less than a second. The writer does not wait for that. If a machine is lost for good, so is what was still in its queue.
 - **Failures.** While a destination is away, versions wait. If it refuses one, the others go on and that one is tried again, at least once an hour. `x-amz-replication-status` shows the state of a version. `/metrics` counts the waiting and refused ones, and how long the first has been waiting.
 - **A new machine.** `s3-platform resync --bucket lakehouse` sends everything again that the destination does not have, also replicas. To replace a lost server, start an empty one with the same buckets and run this on the other server.
-- **Permissions.** The access key needs `s3:GetBucketVersioning`, `s3:GetObjectVersion`, `s3:ReplicateObject`, `s3:ReplicateDelete` and `s3:ReplicateTags` at the destination. Other S3 servers want the permissions for ordinary writes instead. The role in the rule is stored, but means nothing here. If several accounts share a server, each target lists the `accounts` that may use it.
+- **Permissions.** At the destination, the access key needs what these writes always need: `s3:GetBucketVersioning`, `s3:GetObjectVersion`, `s3:PutObject`, `s3:PutObjectTagging`, `s3:PutObjectVersionTagging`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. Locks also need `s3:PutObjectRetention` and `s3:PutObjectLegalHold`, and `s3:BypassGovernanceRetention` if they can get weaker. To keep version IDs and times, an s3-platform server wants `s3:ReplicateObject`, `s3:ReplicateDelete` and `s3:ReplicateTags` on top. A denial of one of these holds for replicas too.
+- **Roles and accounts.** The role in the rule is stored, but means nothing here. If several accounts share a server, each target lists the `accounts` that may use it.
 
 For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
 
@@ -186,7 +187,7 @@ const keys = [{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRE
 const server = createS3Server({
   store,
   region: 'us-east-1',
-  // The store is only needed for the IAM API.
+  // The store keeps what the IAM API creates, and the secret that session tokens are signed with.
   ...createStaticAuthenticator(keys, { store }),
   onError: (error, requestId) => console.error(requestId, error),
 });

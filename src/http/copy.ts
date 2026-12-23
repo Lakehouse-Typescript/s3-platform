@@ -102,7 +102,7 @@ export async function copyObject(context: RequestContext): Promise<void> {
     }
     let tags = replacedTags;
     if (!tags && info.tags) {
-      await context.authorize({ action: info.isLatest ? 's3:GetObjectTagging' : 's3:GetObjectVersionTagging', bucket: sourceBucket, key: info.key, object: info });
+      await context.authorize({ action: info.isLatest ? 's3:GetObjectTagging' : 's3:GetObjectVersionTagging', bucket: sourceBucket, key: info.key, versionId: info.isLatest ? undefined : info.versionId, object: info });
       await context.authorize({ action: 's3:PutObjectTagging', bucket, key });
       tags = { ...info.tags };
     }

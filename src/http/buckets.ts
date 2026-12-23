@@ -56,7 +56,11 @@ export async function createBucket(context: RequestContext): Promise<void> {
   if (ownership !== undefined && !ownerships.has(ownership)) {
     throw new S3Error('InvalidArgument', 'Invalid x-amz-object-ownership header: ' + ownership, { details: { ArgumentName: 'x-amz-object-ownership', ArgumentValue: ownership } });
   }
-  await context.authorize({ action: 's3:CreateBucket', bucketName: name, conditions: { 's3:locationconstraint': location } });
+  const requestTags = tags && {
+    ...Object.fromEntries(Object.entries(tags).map(([key, value]) => ['aws:requesttag/' + key, value])), 'aws:tagkeys': Object.keys(tags),
+  };
+  await context.authorize({ action: 's3:CreateBucket', bucketName: name, conditions: { 's3:locationconstraint': location, ...requestTags } });
+  if (tags) await context.authorize({ action: 's3:TagResource', bucketName: name, conditions: requestTags });
   if (location !== undefined && location !== settings.region && !(location === 'EU' && settings.region === 'eu-west-1')) {
     throw new S3Error('IllegalLocationConstraintException', `The ${location} location constraint is incompatible for the region specific endpoint this request was sent to.`);
   }

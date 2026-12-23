@@ -35,7 +35,7 @@ async function admit(context: RequestContext, target: ReadTarget, info: ObjectVe
   if (info.deleteMarker) {
     const headers = { 'x-amz-delete-marker': 'true', 'x-amz-version-id': info.versionId };
     if (versionId !== undefined) {
-      await context.authorize({ action: actions[1], bucket, key });
+      await context.authorize({ action: actions[1], bucket, key, versionId });
       throw new S3Error('MethodNotAllowed', 'The specified method is not allowed against this resource.', {
         details: { Method: context.method, ResourceType: 'DeleteMarker' },
         headers: { ...headers, allow: 'DELETE', 'last-modified': new Date(info.lastModified).toUTCString() },
@@ -43,7 +43,7 @@ async function admit(context: RequestContext, target: ReadTarget, info: ObjectVe
     }
     return refuseMissing(context, target, new S3Error('NoSuchKey', 'The specified key does not exist.', { details: { Key: key }, headers }));
   }
-  await context.authorize({ action: actions[versionId === undefined ? 0 : 1], bucket, key, object: info });
+  await context.authorize({ action: actions[versionId === undefined ? 0 : 1], bucket, key, versionId, object: info });
   context.logged.versionId = info.versionId;
   context.logged.objectSize = info.size;
 }

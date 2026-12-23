@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { S3Credential } from '../protocol/sigv4.js';
 import { s3Actions, type S3Action } from './actions.js';
 import { IdentityDirectory, type IdentityStore } from './directory.js';
@@ -77,6 +77,16 @@ export interface StaticAuthenticator {
   resolveCredential(accessKeyId: string, sessionToken?: string): AccessCredential | undefined;
 }
 
+export interface AuthenticatorOptions {
+  /** Where the IAM API keeps what it creates. Without a store, there is no IAM API. */
+  readonly store?: IdentityStore;
+  /**
+   * What the tokens of temporary credentials are signed with, at least 32 characters. Whoever knows it can take on any role.
+   * It comes from the store if it is missing, and without a store the tokens end with the process.
+   */
+  readonly sessionSecret?: string;
+}
+
 /** The account of keys that name none. */
 export const defaultAccountId = '000000000000';
 
@@ -136,7 +146,7 @@ function validGrant(grant: AccessGrant | undefined): AccessGrant {
  * create users, groups, roles, keys and policies of their own with the IAM API, while the server runs.
  */
 export function createStaticAuthenticator(
-  configuration: readonly StaticAccessKey[] | StaticConfiguration, { store }: { readonly store?: IdentityStore } = {},
+  configuration: readonly StaticAccessKey[] | StaticConfiguration, { store, sessionSecret }: AuthenticatorOptions = {},
 ): StaticAuthenticator {
   const { accounts: configured = [], keys, roles: configuredRoles = [] }: StaticConfiguration = Array.isArray(configuration)
     ? { keys: configuration as readonly StaticAccessKey[] } : configuration as StaticConfiguration;
@@ -182,7 +192,7 @@ export function createStaticAuthenticator(
   const credential = (accessKeyId: string) => entries.get(accessKeyId) ?? identities?.credential(accessKeyId);
   const sessions = new SessionIssuer({
     credential, role: (arn) => roles.get(arn) ?? identities?.role(arn), provider: (arn) => identities?.provider(arn), get revision() { return identities?.revision ?? 0; },
-  });
+  }, sessionSecret ?? store?.sessionSecret() ?? randomBytes(32).toString('base64url'));
   const inUse = [...entries.values(), ...roles.values()].flatMap(({ principal, account }: { principal?: Principal; account?: Account }) => principal?.account ?? account ?? []);
   return {
     accounts: directory, accountsInUse: [...new Set(inUse)], defaultAccount, sessions, ...(identities ? { identities } : {}),

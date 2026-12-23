@@ -1,7 +1,7 @@
 import { BlockList, isIP } from 'node:net';
 import { S3Error, type S3ErrorCode } from '../protocol/errors.js';
 import { s3Actions } from './actions.js';
-import { compilePattern, expandPattern, matchesPattern, overlaps, type Pattern, type VariableResolver } from './pattern.js';
+import { compileArn, compilePattern, expandPattern, matchesArn, matchesPattern, overlaps, type Pattern, type VariableResolver } from './pattern.js';
 import type { Principal } from './principal.js';
 
 /** Where a policy is attached, which decides what it must and must not contain. */
@@ -60,7 +60,7 @@ const conditionKeys = new Set([
   'aws:principalisawsservice', 'aws:principalorgid', 'aws:principalorgpaths', 'aws:referer', 'aws:requestedregion', 'aws:resourceaccount',
   'aws:securetransport', 'aws:sourceaccount', 'aws:sourcearn', 'aws:sourceip', 'aws:sourceorgid', 'aws:sourcevpc', 'aws:sourcevpce',
   'aws:tokenissuetime', 'aws:useragent', 'aws:userid', 'aws:username', 'aws:vpcsourceip', 'aws:viaawsservice', 'aws:tagkeys',
-  's3:authtype', 's3:bucketkeyenabled', 's3:delimiter', 's3:if-match', 's3:if-none-match', 's3:locationconstraint', 's3:max-keys',
+  's3:authtype', 's3:delimiter', 's3:if-match', 's3:if-none-match', 's3:locationconstraint', 's3:max-keys',
   's3:object-lock-legal-hold', 's3:object-lock-mode', 's3:object-lock-remaining-retention-days', 's3:object-lock-retain-until-date',
   's3:objectcreationoperation', 's3:prefix', 's3:requestobjecttagkeys', 's3:resourceaccount', 's3:signatureage', 's3:signatureversion',
   's3:tlsversion', 's3:versionid', 's3:x-amz-acl', 's3:x-amz-content-sha256', 's3:x-amz-copy-source', 's3:x-amz-grant-full-control',
@@ -291,7 +291,7 @@ class PolicyParser {
     const values = listed as string[];
     const key = conditionKey(name);
     const known = conditionKeys.has(key) || taggedKeys.some((prefix) => key.startsWith(prefix) && key.length > prefix.length);
-    if (!known && (/^(?:aws|s3):/u.test(key) || this.options.kind === 'bucket')) this.fail('Policy has an invalid condition key');
+    if (!known && !this.options.stored && (/^(?:aws|s3):/u.test(key) || this.options.kind === 'bucket')) this.fail('Policy has an invalid condition key');
     const wildcards = positive === 'stringlike' || positive === 'arnlike' || positive === 'arnequals';
     const common = {
       key, operator: positive, negated: base in negatedOperators, ifExists: match?.[3] !== undefined,
@@ -302,7 +302,11 @@ class PolicyParser {
       if (!values.every((item) => /^(?:true|false)$/iu.test(item))) this.fail('Invalid policy syntax.');
       return { ...common, missing: values.some((item) => item.toLowerCase() === 'true'), matches: () => false };
     }
-    if (positive === 'stringlike' || positive === 'arnlike' || positive === 'arnequals') {
+    if (positive === 'arnlike' || positive === 'arnequals') {
+      const patterns = values.map((item) => compileArn(item, this.variables));
+      return { ...common, matches: (item, resolve) => patterns.some((pattern) => matchesArn(pattern, item, resolve)) };
+    }
+    if (positive === 'stringlike') {
       return { ...common, matches: (item, resolve) => common.values.some((pattern) => matchesPattern(pattern, item, resolve)) };
     }
     if (positive === 'ipaddress') {
@@ -332,6 +336,17 @@ function conditionHolds(condition: Condition, request: PolicyRequest, resolve: V
   // Without a quantifier, a negated comparison must hold for every value and any other for at least one.
   const every = condition.quantifier === 'all' || condition.quantifier === undefined && condition.negated;
   return every ? values.every(holds) : values.some(holds);
+}
+
+/** Whether a policy means the caller itself, and not only the account, role or user behind it. */
+function isCaller(matcher: PrincipalMatcher, principal: Principal): boolean {
+  switch (matcher.type) {
+    case 'everyone': return true;
+    case 'account': return principal.type === 'root' && principal.account?.id === matcher.value;
+    case 'canonical': return principal.type === 'root' && principal.account?.canonicalId === matcher.value;
+    case 'arn': return principal.arn === matcher.value;
+    default: return principal.type === matcher.type && principal.arn === matcher.value;
+  }
 }
 
 type Allowance = Exclude<PolicyDecision, 'deny' | 'none'>;
@@ -368,10 +383,11 @@ function statementMatch(statement: Statement, request: PolicyRequest, resolve: V
     statement.resources.patterns.some((pattern) => matchesPattern(pattern, request.resource, resolve)) === statement.resources.except) return;
   let match: Allowance = 'allow';
   if (statement.principals) {
-    const found = principalMatch(statement.principals.matchers, request.principal);
-    if (statement.principals.except) { if (found) return; }
-    else if (!found) return;
-    else match = found;
+    const { except, matchers } = statement.principals;
+    // An exception for an account is one for its root. Its users, roles and sessions need one of their own.
+    const found = except ? !matchers.some((matcher) => isCaller(matcher, request.principal)) && 'allow' : principalMatch(matchers, request.principal);
+    if (!found) return;
+    match = found;
   }
   return statement.conditions.every((condition) => conditionHolds(condition, request, resolve)) ? match : undefined;
 }
@@ -402,10 +418,14 @@ const restrictingKeys = new Set([
   's3:x-amz-server-side-encryption-aws-kms-key-id',
 ]);
 
+/** Operators that a value has to be equal to. With any other one, such as NumericGreaterThan, a fixed value still lets in many. */
+const restrictingOperators = new Set(['stringequals', 'stringequalsignorecase', 'stringlike', 'arnequals', 'arnlike']);
+
 function restricts(condition: Condition): boolean {
-  if (!restrictingKeys.has(condition.key) || condition.negated || condition.ifExists || condition.missing !== undefined ||
-    condition.quantifier === 'all') return false;
-  if (condition.key === 'aws:sourceip') {
+  if (!restrictingKeys.has(condition.key) || condition.negated || condition.ifExists || condition.quantifier === 'all') return false;
+  const { operator } = condition;
+  if (operator !== 'ipaddress' && !restrictingOperators.has(operator)) return false;
+  if (operator === 'ipaddress') {
     // AWS treats very wide ranges as public.
     return condition.values.every(({ source }) => {
       const [address = '', bits] = source.split('/');

@@ -70,6 +70,20 @@ export function matchesPattern(pattern: Pattern, value: string, resolve?: Variab
   return token === tokens.length;
 }
 
+const arnPart = String.raw`((?:\$\{[^{}]*\}|[^:])*?)`;
+const arnParts = new RegExp(`^${`${arnPart}:`.repeat(5)}(.*)$`, 'su');
+
+/** Prepares a pattern for ARNs. A wildcard in one of the six parts does not reach into the next one. */
+export function compileArn(source: string, variables: boolean): readonly Pattern[] {
+  return (arnParts.exec(source)?.slice(1) ?? [source]).map((part) => compilePattern(part, { variables }));
+}
+
+export function matchesArn(patterns: readonly Pattern[], value: string, resolve?: VariableResolver): boolean {
+  // A pattern with fewer parts, such as "*", stands for the whole ARN.
+  const parts = patterns.length === 1 ? [value] : arnParts.exec(value)?.slice(1);
+  return parts !== undefined && patterns.every((pattern, index) => matchesPattern(pattern, parts[index]!, resolve));
+}
+
 /** The pattern as plain text, or undefined when a variable has no value. Wildcards stay as they are written. */
 export function expandPattern(pattern: Pattern, resolve?: VariableResolver): string | undefined {
   if (!pattern.hasVariables && !pattern.source.includes('${')) return pattern.source;

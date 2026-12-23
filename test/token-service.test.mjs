@@ -185,18 +185,56 @@ test('tokens cannot be changed, mixed or used for longer', async (t) => {
   await assert.rejects(get('a/1', { ...catalog, sessionToken: one.sessionToken }), fails(400, 'InvalidToken'));
   assert.equal(await get('a/1', one), 'a/1');
 
-  // Any process with the same configuration knows a session, and one without its access key or role does not.
+  // Any process with the same store and configuration knows a session, and one without its access key or role does not.
   const accounts = [{ id: first }];
-  const elsewhere = (configuration) => createStaticAuthenticator({ accounts, keys: [catalog], roles: [roles[0]], ...configuration }).resolveCredential(one.accessKeyId, one.sessionToken);
+  const { store } = s3;
+  const elsewhere = (configuration, options = { store }) =>
+    createStaticAuthenticator({ accounts, keys: [catalog], roles: [roles[0]], ...configuration }, options).resolveCredential(one.accessKeyId, one.sessionToken);
   assert.equal(elsewhere({}).secretAccessKey, one.secretAccessKey);
   for (const changed of [{ keys: [vendor] }, { keys: [{ ...catalog, secretAccessKey: 'another-secret-key-1234567' }] }, { roles: [] }]) {
     assert.throws(() => elsewhere(changed), { code: 'InvalidToken' });
   }
-  const { resolveCredential } = createStaticAuthenticator({ accounts, keys: [catalog], roles: [roles[0]] });
+  const { resolveCredential } = createStaticAuthenticator({ accounts, keys: [catalog], roles: [roles[0]] }, { store });
   resolveCredential(one.accessKeyId, one.sessionToken);
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 3601_000 });
   assert.throws(() => resolveCredential(one.accessKeyId, one.sessionToken), { code: 'ExpiredToken' });
   assert.throws(() => elsewhere({}), { code: 'ExpiredToken' });
+});
+
+test('knowing an access key is not enough to write a token', async () => {
+  // The owner of a key knows its secret and everything else that is in the token, but not what the server signs with.
+  const configuration = { accounts: [{ id: first }], keys: [catalog, vendor], roles };
+  const make = (options) => createStaticAuthenticator(configuration, options);
+  const issue = ({ sessions }) => sessions.issue(vendor.accessKeyId, { type: 'role', role: arn(first, 'tables'), name: 'job' }, 3600);
+  for (const options of [undefined, { sessionSecret: 'x'.repeat(32) }]) await assert.rejects(get('a/1', issue(make(options))), fails(400, 'InvalidToken'));
+  assert.equal(await get('a/1', issue(make({ store: s3.store }))), 'a/1');
+
+  // Without a store, processes that share a secret know the sessions of each other.
+  const { accessKeyId, sessionToken, secretAccessKey } = issue(make({ sessionSecret: 'x'.repeat(32) }));
+  assert.equal(make({ sessionSecret: 'x'.repeat(32) }).resolveCredential(accessKeyId, sessionToken).secretAccessKey, secretAccessKey);
+  for (const options of [{}, { store: s3.store }, { sessionSecret: 'y'.repeat(32) }]) assert.throws(() => make(options).resolveCredential(accessKeyId, sessionToken), { code: 'InvalidToken' });
+  for (const sessionSecret of ['', 'short', 7]) assert.throws(() => make({ sessionSecret }), /at least 32 characters/u);
+});
+
+test('policies can ask how old a session is, and whether it had a second factor', async () => {
+  const Bucket = 'lakehouse';
+  const only = (Condition) => s3.run('PutBucketPolicy', { Bucket, Policy: JSON.stringify(document({ Effect: 'Deny', Principal: '*', Action: 's3:GetObject', Resource: 'arn:aws:s3:::lakehouse/*', Condition })) });
+  const sessions = [await assume('tables', catalog), await credentials({ Action: 'GetSessionToken' }, 'reader')];
+  const at = (offset) => new Date(Date.now() + offset).toISOString();
+  try {
+    // This is how sessions from before a certain time are ended.
+    for (const [Condition, ended, permanent] of [
+      [{ DateLessThan: { 'aws:TokenIssueTime': at(60_000) } }, true, false], [{ DateLessThan: { 'aws:TokenIssueTime': at(-60_000) } }, false, false],
+      [{ BoolIfExists: { 'aws:MultiFactorAuthPresent': false } }, true, true], [{ Bool: { 'aws:MultiFactorAuthPresent': false } }, true, false],
+      [{ Null: { 'aws:TokenIssueTime': true } }, false, true],
+    ]) {
+      await only(Condition);
+      for (const [user, refusal] of [...sessions.map((session) => [session, ended]), ['reader', permanent]]) {
+        if (refusal) await assert.rejects(get('a/1', user), denied, JSON.stringify(Condition));
+        else assert.equal(await get('a/1', user), 'a/1', JSON.stringify(Condition));
+      }
+    }
+  } finally { await s3.run('DeleteBucketPolicy', { Bucket }); }
 });
 
 test('explains mistakes in the configuration of roles', () => {

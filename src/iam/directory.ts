@@ -13,6 +13,8 @@ export interface IdentityStore {
   identitiesRevision(): number;
   /** Fails with OperationAborted when the identities are no longer at the given revision. */
   putIdentities(value: string, revision: number): Promise<void>;
+  /** A random secret that never changes. Session tokens are signed with it, so nobody but the server may know it. */
+  sessionSecret(): string;
 }
 
 const maximumAttempts = 50;

@@ -28,10 +28,10 @@ export async function deleteObjects(context: RequestContext): Promise<void> {
     try {
       if (!key) throw new S3Error('UserKeyMustBeSpecified', 'The user key must be specified.');
       validateKey(key);
-      await context.authorize({ action: versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key });
+      await context.authorize({ action: versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key, versionId });
       const conditions = parseDeleteConditions(childText(node, 'ETag'), childText(node, 'LastModifiedTime'), childText(node, 'Size'));
       if (conditions.ifMatch !== undefined) await context.authorize({ action: 's3:GetObject', bucket, key });
-      const bypassGovernance = await governanceBypass(context, bucket, key);
+      const bypassGovernance = await governanceBypass(context, bucket, key, versionId);
       return { ...named, input: { bucket: bucket.name, key, versionId, conditions, owner: writerId(context, bucket), bypassGovernance, ...origin } };
     } catch (error) {
       if (error instanceof S3Error && error.code !== 'NoSuchBucket') return { ...named, error };

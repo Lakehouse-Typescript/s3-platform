@@ -42,8 +42,8 @@ class IdentityRequest {
     this.principal = call.context.principal;
   }
 
-  authorize(resource: string): void {
-    const { action, context, principal } = this;
+  authorize(resource: string, action = this.action): void {
+    const { context, principal } = this;
     const conditions: Record<string, string | string[] | undefined> = {
       'aws:resourceaccount': this.identities.id, 'iam:policyarn': this.parameters.text('PolicyArn', policyArnPattern),
     };
@@ -791,6 +791,8 @@ function queryAction(name: string, { parameters, on, changes, run }: IdentityAct
       const perform = (identities: AccountIdentities) => {
         const request = new IdentityRequest('iam:' + name, call, directory, identities);
         request.authorize(on(request));
+        // Something new can only have tags if the caller may tag it.
+        if (name.startsWith('Create') && call.parameters.tags().length) request.authorize(on(request), 'iam:Tag' + name.slice('Create'.length));
         return run(request);
       };
       return changes ? directory.change(accountId, perform) : perform(directory.account(accountId));

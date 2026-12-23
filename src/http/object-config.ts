@@ -76,10 +76,11 @@ export async function getObjectTagging(context: RequestContext): Promise<void> {
 export async function putObjectTagging(context: RequestContext): Promise<void> {
   const tags = parseTagging(await context.xml('Tagging'), 10);
   const replicatedAt = replicaChange(context);
-  const [action, versionAction] = replicatedAt === undefined ? ['s3:PutObjectTagging', 's3:PutObjectVersionTagging'] as const : ['s3:ReplicateTags', 's3:ReplicateTags'] as const;
+  const [action, versionAction] = ['s3:PutObjectTagging', 's3:PutObjectVersionTagging'] as const;
   const found = await find(context, action, versionAction);
   const { bucket, key, versionId, info } = found;
-  await context.authorize({ action: versionId === undefined ? action : versionAction, bucket, key, object: info, conditions: writeConditionKeys(tags) });
+  await context.authorize({ action: versionId === undefined ? action : versionAction, bucket, key, versionId, object: info, conditions: writeConditionKeys(tags) });
+  if (replicatedAt !== undefined) await context.authorize({ action: 's3:ReplicateTags', bucket, key, object: info });
   await context.store.updateObject(address(found), { tags }, { ...context.origin(bucket, 'ObjectTagging:Put'), ...optional('replicatedAt', replicatedAt) });
   context.respond(200, versionHeader(bucket, info.versionId));
   context.emit({ name: 'ObjectTagging:Put', versionId: info.versionId, size: info.size, etag: info.etag });
@@ -108,9 +109,9 @@ export async function getObjectRetention(context: RequestContext): Promise<void>
 
 export async function putObjectRetention(context: RequestContext): Promise<void> {
   const replicatedAt = replicaChange(context);
-  const action = replicatedAt === undefined ? 's3:PutObjectRetention' : 's3:ReplicateObject';
+  const action = 's3:PutObjectRetention';
   const found = await find(context, action);
-  const { bucket, key, info } = found;
+  const { bucket, key, versionId, info } = found;
   assertLockEnabled(bucket);
   const root = await context.xml('Retention');
   refuseEventHold(childText(root, 'EventHold'), childElement(root, 'EventHoldDuration'));
@@ -119,9 +120,11 @@ export async function putObjectRetention(context: RequestContext): Promise<void>
     throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema');
   }
   const retention: Retention | null = mode === undefined ? null : { mode: retentionMode(mode, true), until: parseRetainUntil(until!) };
-  if (retention) await context.authorize({ action, bucket, key, object: info, conditions: writeConditionKeys(undefined, { retention }) });
-  // Whether somebody may lift a governance lock was decided where the change was made.
-  const bypassGovernance = replicatedAt !== undefined || await governanceBypass(context, bucket, key);
+  if (retention) await context.authorize({ action, bucket, key, versionId, object: info, conditions: writeConditionKeys(undefined, { retention }) });
+  if (replicatedAt !== undefined) await context.authorize({ action: 's3:ReplicateObject', bucket, key, object: info });
+  // Most changes that come from another server do not weaken the lock, so there the bypass is only used if it is allowed.
+  const bypassGovernance = replicatedAt === undefined ? await governanceBypass(context, bucket, key, versionId)
+    : await context.isAllowed({ action: 's3:BypassGovernanceRetention', bucket, key, versionId });
   await context.store.updateObject(address(found), { retention }, { bypassGovernance, ...optional('replicatedAt', replicatedAt) });
   context.respond(200);
 }
@@ -135,13 +138,14 @@ export async function getObjectLegalHold(context: RequestContext): Promise<void>
 
 export async function putObjectLegalHold(context: RequestContext): Promise<void> {
   const replicatedAt = replicaChange(context);
-  const action = replicatedAt === undefined ? 's3:PutObjectLegalHold' : 's3:ReplicateObject';
+  const action = 's3:PutObjectLegalHold';
   const found = await find(context, action);
-  const { bucket, key, info } = found;
+  const { bucket, key, versionId, info } = found;
   assertLockEnabled(bucket);
   const status = childText(await context.xml('LegalHold'), 'Status');
   if (status !== 'ON' && status !== 'OFF') throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema');
-  await context.authorize({ action, bucket, key, object: info, conditions: writeConditionKeys(undefined, { legalHold: status === 'ON' }) });
+  await context.authorize({ action, bucket, key, versionId, object: info, conditions: writeConditionKeys(undefined, { legalHold: status === 'ON' }) });
+  if (replicatedAt !== undefined) await context.authorize({ action: 's3:ReplicateObject', bucket, key, object: info });
   await context.store.updateObject(address(found), { legalHold: status === 'ON' }, optional('replicatedAt', replicatedAt));
   context.respond(200);
 }
@@ -156,7 +160,7 @@ export async function getObjectAttributes(context: RequestContext): Promise<void
   if (requested.some((name) => !attributeNames.has(name))) throw new S3Error('InvalidArgument', 'Invalid attribute name specified.');
   const found = await find(context, 's3:GetObject', 's3:GetObjectVersion');
   const { bucket, info, versionId } = found;
-  await context.authorize({ action: versionId === undefined ? 's3:GetObjectAttributes' : 's3:GetObjectVersionAttributes', bucket, key: info.key, object: info });
+  await context.authorize({ action: versionId === undefined ? 's3:GetObjectAttributes' : 's3:GetObjectVersionAttributes', bucket, key: info.key, versionId, object: info });
   await assertReadable(context, info.encryption, bucket.name, info.key);
   const wants = new Set(requested);
   let output = '';

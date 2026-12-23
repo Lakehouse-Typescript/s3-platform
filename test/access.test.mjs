@@ -115,6 +115,51 @@ test('policy conditions see the request', async () => {
   await s3.put(Bucket, 'x', '', { Tagging: 'team=data', StorageClass: 'STANDARD_IA' }, 'nobody');
 });
 
+test('policies can tell what makes an object, and which version is meant', async () => {
+  const Bucket = await s3.bucket();
+  await s3.run('PutBucketVersioning', { Bucket, VersioningConfiguration: { Status: 'Enabled' } });
+  const [older, newer] = [await s3.put(Bucket, 'key', '1'), await s3.put(Bucket, 'key', '2')];
+  const allow = { Principal: { AWS: arn('nobody') }, Action: 's3:*' };
+  // The usual way to ask for conditional writes, without refusing the calls that cannot have a condition.
+  await policy(Bucket, allow, { Effect: 'Deny', Principal: '*', Action: 's3:PutObject', Condition: { Null: { 's3:if-none-match': true }, Bool: { 's3:ObjectCreationOperation': true } } });
+  const as = (name, input) => s3.run(name, { Bucket, ...input }, 'nobody');
+  await assert.rejects(as('PutObject', { Key: 'new', Body: '' }), denied);
+  await assert.rejects(as('CopyObject', { Key: 'new', CopySource: `${Bucket}/key` }), denied);
+  await as('PutObject', { Key: 'new', Body: '', IfNoneMatch: '*' });
+  const { UploadId } = await as('CreateMultipartUpload', { Key: 'large' });
+  const { ETag } = await as('UploadPart', { Key: 'large', UploadId, PartNumber: 1, Body: 'x' });
+  await as('UploadPartCopy', { Key: 'large', UploadId, PartNumber: 2, CopySource: `${Bucket}/key` });
+  const complete = { Key: 'large', UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] } };
+  await assert.rejects(as('CompleteMultipartUpload', complete), denied);
+  await as('CompleteMultipartUpload', { ...complete, IfNoneMatch: '*' });
+
+  await policy(Bucket, allow, { Effect: 'Deny', Principal: '*', Action: ['s3:GetObjectVersion', 's3:DeleteObjectVersion'], Condition: { StringEquals: { 's3:VersionId': older.VersionId } } });
+  for (const [{ VersionId }, refused] of [[older, true], [newer, false]]) {
+    const check = (promise) => refused ? assert.rejects(promise, denied) : promise;
+    await check(as('GetObject', { Key: 'key', VersionId }));
+    await check(as('CopyObject', { Key: 'copy', CopySource: `${Bucket}/key?versionId=${VersionId}` }));
+    // The version in the address belongs to another call, and has nothing to do with the source.
+    const mixed = await s3.raw('PUT', `/${Bucket}/copy?versionId=${newer.VersionId}`, { user: 'nobody', headers: { 'x-amz-copy-source': `${Bucket}/key?versionId=${VersionId}` } });
+    assert.equal(mixed.status, refused ? 403 : 200, mixed.text);
+    const { Errors = [], Deleted = [] } = await as('DeleteObjects', { Delete: { Objects: [{ Key: 'key', VersionId }] } });
+    assert.deepEqual([Errors.map(({ Code }) => Code), Deleted.length], refused ? [['AccessDenied'], 0] : [[], 1]);
+    await check(as('DeleteObject', { Key: 'key', VersionId }));
+  }
+  await policy(Bucket, allow, { Effect: 'Deny', Principal: '*', Action: 's3:GetObject', Condition: { Bool: { 'aws:ViaAWSService': false } } });
+  await assert.rejects(as('GetObject', { Key: 'new' }), denied);
+});
+
+test('only the account of the owner can work with a bucket policy', async () => {
+  const Bucket = await s3.bucket();
+  const Policy = JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: '*', Action: 's3:*', Resource: `arn:aws:s3:::${Bucket}` }] });
+  await s3.run('PutBucketPolicy', { Bucket, Policy });
+  for (const [name, input] of [['GetBucketPolicy'], ['PutBucketPolicy', { Policy }], ['DeleteBucketPolicy']]) {
+    for (const user of ['other', 'guest']) await assert.rejects(s3.run(name, { Bucket, ...input }, user), fails(405, 'MethodNotAllowed'), `${name} as ${user}`);
+    await s3.run(name, { Bucket, ...input }, 'nobody');
+  }
+  await assert.rejects(s3.run('GetBucketPolicy', { Bucket }, 'other'), denied);
+});
+
 test('access control lists grant to accounts, groups and email addresses', async () => {
   const Bucket = await s3.bucket();
   await s3.put(Bucket, 'private');

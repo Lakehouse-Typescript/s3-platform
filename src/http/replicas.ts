@@ -1,6 +1,4 @@
 import type { RequestContext } from './context.js';
-import type { NewObjectAccess } from './acls.js';
-import { authorizeAccess } from './object-options.js';
 import type { ObjectAction } from '../iam/actions.js';
 import { S3Error } from '../protocol/errors.js';
 import { replicaHeaders } from '../protocol/replica-headers.js';
@@ -43,11 +41,11 @@ export function replicaChange(context: RequestContext): number | undefined {
   return changed === undefined ? undefined : time(replicaHeaders.changed, changed);
 }
 
-/** Checks the permission to store a version from another server. */
-export async function authorizeReplica(
-  context: RequestContext, bucket: BucketInfo, key: string, { tags, access }: { readonly tags?: Readonly<Record<string, string>> | undefined; readonly access?: NewObjectAccess } = {},
-): Promise<void> {
+/**
+ * Checks the permission to keep the version ID and the time of a version from another server. It comes on top of the
+ * permissions for the same request without them. If it stood in for those, a denial of PutObject would no longer hold.
+ */
+export async function authorizeReplica(context: RequestContext, bucket: BucketInfo, key: string, tags?: Readonly<Record<string, string>>): Promise<void> {
   const actions: ObjectAction[] = ['s3:ReplicateObject', ...(tags && Object.keys(tags).length ? ['s3:ReplicateTags' as const] : [])];
   for (const action of actions) await context.authorize({ action, bucket, key });
-  await authorizeAccess(context, bucket, key, access);
 }

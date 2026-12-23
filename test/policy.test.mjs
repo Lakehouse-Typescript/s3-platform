@@ -67,6 +67,17 @@ test('bucket policies name people, accounts and services', () => {
   const except = policy({ Effect: 'Deny', NotPrincipal: { AWS: ana.arn }, Action: 's3:*', Resource: ['arn:aws:s3:::b', 'arn:aws:s3:::b/*'] });
   assert.equal(evaluate(except), 'none');
   assert.equal(evaluate(except, { principal: anonymous }), 'deny');
+  // An exception for an account is only one for its root, and one for a role is none for its sessions.
+  const job = 'arn:aws:iam::111111111111:role/job';
+  const session = { ...ana, type: 'session', arn: 'arn:aws:sts::111111111111:assumed-role/job/one', roleArn: job };
+  const unless = (AWS, principal) => evaluate(policy({ Effect: 'Deny', NotPrincipal: { AWS }, Action: 's3:*', Resource: 'arn:aws:s3:::b/*' }), { principal });
+  for (const [names, caller, expected] of [
+    [[ana.arn, first.id], ana, 'none'], [[ana.arn, first.id], user(first, 'bob'), 'deny'], [[ana.arn, first.id], root, 'none'], [[ana.arn], root, 'deny'],
+    [[job, first.id], session, 'deny'], [[session.arn, job, first.id], session, 'none'], ['*', anonymous, 'none'],
+  ]) assert.equal(unless(names, caller), expected, `${names} for ${caller.arn}`);
+  assert.equal(evaluate(policy({ Effect: 'Deny', NotPrincipal: { CanonicalUser: first.canonicalId }, Action: 's3:*', Resource: 'arn:aws:s3:::b/*' })), 'deny');
+  const logs = { type: 'service', arn: 'logging.s3.amazonaws.com', userId: '', policies: [] };
+  assert.equal(evaluate(policy({ Effect: 'Deny', NotPrincipal: { Service: logs.arn }, Action: 's3:*', Resource: 'arn:aws:s3:::b/*' }), { principal: logs }), 'none');
 });
 
 test('conditions compare text, numbers, dates, addresses and booleans', () => {
@@ -85,7 +96,12 @@ test('conditions compare text, numbers, dates, addresses and booleans', () => {
     [{ Null: { 'aws:Referer': 'false' } }, {}, false], [{ IpAddress: { 'aws:SourceIp': '10.0.0.0/8' } }, { 'aws:sourceip': '10.9.8.7' }, true],
     [{ IpAddress: { 'aws:SourceIp': '10.0.0.0/8' } }, { 'aws:sourceip': '::ffff:10.9.8.7' }, true], [{ NotIpAddress: { 'aws:SourceIp': '10.0.0.1' } }, { 'aws:sourceip': '10.0.0.1' }, false],
     [{ IpAddress: { 'aws:SourceIp': '2001:db8::/32' } }, { 'aws:sourceip': '2001:db8::1' }, true], [{ IpAddress: { 'aws:SourceIp': '2001:db8::/32' } }, { 'aws:sourceip': '10.0.0.1' }, false],
-    [{ ArnLike: { 'aws:SourceArn': 'arn:aws:s3:::*' } }, { 'aws:sourcearn': 'arn:aws:s3:::x' }, true], [{ BinaryEquals: { 'aws:UserId': 'QQ==' } }, { 'aws:userid': 'QQ==' }, true],
+    [{ ArnLike: { 'aws:SourceArn': 'arn:aws:s3:::*' } }, { 'aws:sourcearn': 'arn:aws:s3:::x' }, true],
+    // A wildcard stays in its part of the ARN.
+    [{ ArnLike: { 'aws:SourceArn': 'arn:aws:s*:x' } }, { 'aws:sourcearn': 'arn:aws:s3:::x' }, true], [{ ArnLike: { 'aws:SourceArn': 'arn:*:::x' } }, { 'aws:sourcearn': 'arn:aws:s3:::x' }, true],
+    [{ ArnLike: { 'aws:SourceArn': 'arn:aws:*:*:1:x' } }, { 'aws:sourcearn': 'arn:aws:iam::2:y:1:x' }, false], [{ StringLike: { 'aws:SourceArn': 'arn:aws:*:*:1:x' } }, { 'aws:sourcearn': 'arn:aws:iam::2:y:1:x' }, true],
+    [{ ArnEquals: { 'aws:SourceArn': 'arn:aws:iam::*:user/${aws:username}' } }, { 'aws:sourcearn': 'arn:aws:iam::1:user/ana', 'aws:username': 'ana' }, true],
+    [{ ArnNotLike: { 'aws:SourceArn': '*' } }, { 'aws:sourcearn': 'arn:aws:iam::1:user/ana' }, false], [{ ArnLike: { 'aws:SourceArn': 'arn:aws:s3:::*' } }, { 'aws:sourcearn': 'x' }, false], [{ BinaryEquals: { 'aws:UserId': 'QQ==' } }, { 'aws:userid': 'QQ==' }, true],
     [{ 'ForAllValues:StringEquals': { 's3:RequestObjectTagKeys': ['a', 'b'] } }, { 's3:requestobjecttagkeys': ['a'] }, true],
     [{ 'ForAllValues:StringEquals': { 's3:RequestObjectTagKeys': ['a', 'b'] } }, { 's3:requestobjecttagkeys': ['a', 'c'] }, false],
     [{ 'ForAllValues:StringEquals': { 's3:RequestObjectTagKeys': ['a'] } }, {}, true], [{ 'ForAnyValue:StringEquals': { 's3:RequestObjectTagKeys': ['a'] } }, {}, false],
@@ -114,7 +130,7 @@ test('refuses malformed policies with a reason', () => {
     [statement({ Resource: [] }), /invalid resource/u], [statement({ Principal: 'ana' }), /syntax/u], [statement({ Principal: {} }), /syntax/u], [statement({ Principal: { AWS: [] } }), /syntax/u],
     [statement({ Principal: { AWS: 'ana' } }), /principal/u], [statement({ Principal: { AWS: 'arn:aws:iam::1:user/*' } }), /principal/u], [statement({ Principal: { Service: 'x' } }), /principal/u],
     [statement({ Principal: { Pet: 'x' } }), /principal/u], [statement({ Condition: [] }), /syntax/u], [statement({ Condition: { StringEquals: 'x' } }), /syntax/u],
-    [statement({ Condition: { StringEquals: { 'aws:Unknown': 'x' } } }), /condition key/u], [statement({ Condition: { StringEquals: { 'my:key': 'x' } } }), /condition key/u],
+    [statement({ Condition: { StringEquals: { 'aws:Unknown': 'x' } } }), /condition key/u], [statement({ Condition: { StringEquals: { 'my:key': 'x' } } }), /condition key/u], [statement({ Condition: { Bool: { 's3:BucketKeyEnabled': true } } }), /condition key/u],
     [statement({ Condition: { Sounds: { 'aws:Referer': 'x' } } }), /Condition type/u], [statement({ Condition: { StringEquals: { 'aws:Referer': [] } } }), /syntax/u],
     [statement({ Condition: { constructor: { 'aws:Referer': 'x' } } }), /Condition type/u], [statement({ Condition: { Null: { 'aws:Referer': 'perhaps' } } }), /syntax/u],
     [statement({ Condition: { IpAddress: { 'aws:SourceIp': '10.0.0.0/33' } } }), /IP address/u], [statement({ Condition: { IpAddress: { 'aws:SourceIp': 'x' } } }), /IP address/u],
@@ -126,6 +142,8 @@ test('refuses malformed policies with a reason', () => {
   assert.throws(() => parse(older), refused('MalformedPolicy', /principal/u));
   const request = (principal) => ({ principal, action: 's3:GetObject', resource: 'arn:aws:s3:::b/k', condition: () => undefined });
   assert.deepEqual([ana, anonymous].map((who) => evaluatePolicies([parsePolicy(older, { kind: 'bucket', stored: true })], request(who))), ['allow', 'none']);
+  const outdated = { Version: '2012-10-17', Statement: [{ ...good, Condition: { Null: { 'aws:Unknown': true } } }] };
+  assert.equal(evaluatePolicies([parsePolicy(outdated, { kind: 'bucket', stored: true })], request(ana)), 'allow');
   const trust = parsePolicy({ Statement: { Effect: 'Allow', Principal: { AWS: ana.arn }, Action: 'sts:AssumeRole' } }, { kind: 'trust' });
   assert.equal(evaluate(trust, { action: 'sts:AssumeRole' }), 'allow');
 });
@@ -141,6 +159,11 @@ test('recognizes public policies and access control lists', () => {
   assert.equal(open({ NotIpAddress: { 'aws:SourceIp': '10.0.0.0/8' } }), true);
   assert.equal(open({ StringEquals: { 'aws:PrincipalAccount': first.id } }), false);
   assert.equal(open({ StringLike: { 'aws:PrincipalArn': '*' } }), true);
+  assert.equal(open({ ArnLike: { 'aws:PrincipalArn': 'arn:aws:iam::111111111111:user/ana' } }), false);
+  assert.equal(open({ StringLike: { 'aws:SourceIp': '*' } }), true);
+  // A single value does not mean a single caller here.
+  for (const operator of ['NumericGreaterThan', 'NumericLessThanEquals', 'NumericNotEquals']) assert.equal(open({ [operator]: { 'aws:PrincipalAccount': '1' } }), true);
+  assert.equal(open({ Null: { 'aws:PrincipalArn': false } }), true);
   assert.equal(open({ StringEquals: { 'aws:Referer': 'https://example.test' } }), true);
   const names = ['private', 'public-read', 'public-read-write', 'authenticated-read', 'log-delivery-write', 'aws-exec-read', 'bucket-owner-read', 'bucket-owner-full-control'];
   assert.deepEqual(names.filter((name) => isPublicAcl(cannedAcl(name, 'a', 'b'))), ['public-read', 'public-read-write', 'authenticated-read']);

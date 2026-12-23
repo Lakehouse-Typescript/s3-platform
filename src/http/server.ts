@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, STATUS_CODES, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createServer as createTlsServer, type ServerOptions as TlsServerOptions } from 'node:https';
 import type { Duplex } from 'node:stream';
+import { admitToBucket } from './bucket-access.js';
 import { assertSignatureV2, RequestContext, type ServerSettings } from './context.js';
 import { addCorsHeaders, preflight } from './cors.js';
 import { identityService } from './identity-service.js';
@@ -58,25 +59,6 @@ async function authenticate(context: RequestContext, principalOf: (credential: A
     return;
   }
   context.principal = principalOf(context.signature.credential);
-}
-
-/** Checks conditions that concern the bucket as a whole, whatever the call does with it. */
-async function admitToBucket(context: RequestContext): Promise<void> {
-  const { bucketName, principal } = context;
-  const expected = context.option('x-amz-expected-bucket-owner');
-  const bucket = await context.bucket().catch((error: unknown) => {
-    if (error instanceof S3Error && error.code === 'NoSuchBucket') return;
-    throw error;
-  });
-  if (!bucket || bucketName === undefined) return;
-  if (expected !== undefined && expected !== bucket.owner) {
-    if (context.accountOf(bucket.owner)?.id !== expected) throw new S3Error('AccessDenied', 'Access Denied');
-  }
-  if (bucket.configuration.requestPayment !== 'Requester' || principal.account?.canonicalId === bucket.owner) return;
-  if (principal.type === 'anonymous' || context.option('x-amz-request-payer')?.toLowerCase() !== 'requester') {
-    throw new S3Error('AccessDenied', 'Access Denied');
-  }
-  context.response.setHeader('x-amz-request-charged', 'requester');
 }
 
 async function dispatch(context: RequestContext, principalOf: (credential: AccessCredential) => Principal): Promise<void> {

@@ -147,8 +147,8 @@ export async function putObject(context: RequestContext): Promise<void> {
     requestedTags(context), requestedLock(context, bucket), requestedStorageClass(context), writeConditions(context.headers)];
   const metadata = requestedMetadata(context);
   const replica = replicaIdentity(context);
-  if (replica) await authorizeReplica(context, bucket, key, { tags, access });
-  else await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
+  await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
+  if (replica) await authorizeReplica(context, bucket, key, tags);
   const algorithm: ChecksumAlgorithm = requestedChecksum(context) ?? 'crc64nvme';
   const writeKey = await createWriteKey(context, requestedEncryption(context, bucket), bucket.name, key);
   const body = context.body({ algorithms: [algorithm], etag: true });
@@ -173,11 +173,12 @@ export async function deleteObject(context: RequestContext): Promise<void> {
   validateKey(key);
   const versionId = requestedVersion(context);
   const replica = versionId === undefined ? replicaIdentity(context) : undefined;
-  await context.authorize({ action: replica ? 's3:ReplicateDelete' : versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key });
+  await context.authorize({ action: versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key, versionId });
+  if (replica) await context.authorize({ action: 's3:ReplicateDelete', bucket, key });
   const conditions = deleteConditions(context.headers);
   if (conditions.ifMatch !== undefined) await context.authorize({ action: 's3:GetObject', bucket, key });
   const result = await context.store.deleteObject({
-    bucket: bucket.name, key, versionId, owner: writerId(context, bucket), conditions, bypassGovernance: await governanceBypass(context, bucket, key),
+    bucket: bucket.name, key, versionId, owner: writerId(context, bucket), conditions, bypassGovernance: await governanceBypass(context, bucket, key, versionId),
     ...optional('replica', replica), ...context.origin(bucket, 'ObjectRemoved'),
   });
   context.logged.versionId = result.versionId!;
@@ -188,10 +189,10 @@ export async function deleteObject(context: RequestContext): Promise<void> {
 }
 
 /** Whether the request may override governance retention. Asking for it without the permission is refused. */
-export async function governanceBypass(context: RequestContext, bucket: BucketInfo, key: string): Promise<boolean> {
+export async function governanceBypass(context: RequestContext, bucket: BucketInfo, key: string, versionId: string | undefined): Promise<boolean> {
   // Without Object Lock there is nothing to override. Cleanup tools send the header to every bucket.
   if (!bucket.objectLock || context.option('x-amz-bypass-governance-retention')?.toLowerCase() !== 'true') return false;
-  await context.authorize({ action: 's3:BypassGovernanceRetention', bucket, key });
+  await context.authorize({ action: 's3:BypassGovernanceRetention', bucket, key, versionId });
   return true;
 }
 

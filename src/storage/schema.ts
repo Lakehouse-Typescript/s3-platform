@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
 /** Version 1 was the layout of the first release, which this one cannot read. */
@@ -56,6 +57,8 @@ const definition = `
 
 /** The kind and name of the document that holds the users, groups, roles and policies of the IAM API. */
 export const identitiesDocument = ['iam', 'identities'] as const;
+/** The one that holds the secret behind session tokens. */
+export const sessionSecretDocument = ['iam', 'session-secret'] as const;
 const identitiesIndex = `CREATE INDEX IF NOT EXISTS identities ON documents(kind, name, revision) WHERE kind='${identitiesDocument[0]}'`;
 
 export function assertWalVersion(version: string): void {
@@ -82,8 +85,9 @@ export function prepareDatabase(db: DatabaseSync): void {
       throw new Error('The storage directory was written by an older version of this server. Start that version on another port and copy its buckets, for example with "aws s3 sync"');
     }
     if (current === 0) db.exec(definition + `PRAGMA user_version=${schemaVersion};`);
-    // The first stores of version 2 were made without it.
+    // The first stores of version 2 were made without these.
     db.exec(identitiesIndex);
+    db.prepare('INSERT OR IGNORE INTO documents(kind,name,revision,value) VALUES (?,?,1,?)').run(...sessionSecretDocument, randomBytes(32).toString('base64url'));
     db.exec('COMMIT');
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch { /* The original error is more useful. */ }

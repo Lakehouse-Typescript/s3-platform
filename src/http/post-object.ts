@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { newObjectAccess } from './acls.js';
+import { admitToBucket } from './bucket-access.js';
 import { assertSignatureV2, type RequestContext } from './context.js';
 import { createWriteKey, encryptionHeaders, requestedEncryption } from './encryption.js';
 import { parseTagging } from './object-config.js';
@@ -190,6 +191,12 @@ export async function postObject(context: RequestContext, principalOf: (credenti
   context.key = key;
   validateKey(key);
   context.headers = formHeaders(fields, upload.fileType);
+  // Programs that send forms may put these beside the form, and browsers cannot.
+  for (const name of ['x-amz-request-payer', 'x-amz-expected-bucket-owner']) {
+    const value = fields.has(name) ? undefined : context.sentHeaders.get(name);
+    if (value !== undefined) context.headers.append(name, value);
+  }
+  await admitToBucket(context);
   const access = newObjectAccess(context, bucket);
   const tagging = fields.get('tagging');
   const tags = tagging === undefined ? undefined : parseTagging(parseDocument(Buffer.from(tagging), 'Tagging'), 10);

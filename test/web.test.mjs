@@ -129,6 +129,20 @@ test('uploads objects from signed forms', async () => {
   assert.equal((await s3.raw('POST', '/', { user: null, host: `${Bucket}.s3.test`, body: form([...signed(Bucket, { key: 'c' }), ['file', file]]), headers: { 'content-type': `multipart/form-data; boundary="${boundary}"` } })).status, 204);
 });
 
+test('forms follow what the bucket and the client say about its owner', async () => {
+  const Bucket = await s3.bucket();
+  const status = async (fields, { user = 'owner', headers = {} } = {}) => (await post(Bucket, [...signed(Bucket, { key: 'a', ...fields }, { user }), ['file', file]], {
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...headers } })).status;
+  const [expected, payer] = ['x-amz-expected-bucket-owner', 'x-amz-request-payer'];
+  const [owner, other] = [users.owner.account, users.other.account];
+  assert.deepEqual([await status({ [expected]: owner }), await status({ [expected]: other })], [204, 403]);
+  assert.deepEqual([await status({}, { headers: { [expected]: owner } }), await status({}, { headers: { [expected]: other } })], [204, 403]);
+  await s3.run('PutBucketPolicy', { Bucket, Policy: JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: { AWS: other }, Action: 's3:PutObject', Resource: `arn:aws:s3:::${Bucket}/*` }] }) });
+  await s3.run('PutBucketRequestPayment', { Bucket, RequestPaymentConfiguration: { Payer: 'Requester' } });
+  const [stranger, willing] = [{ user: 'other' }, { user: 'other', headers: { [payer]: 'requester' } }];
+  assert.deepEqual([await status({}), await status({}, stranger), await status({ [payer]: 'requester' }, stranger), await status({}, willing)], [204, 403, 204, 204]);
+});
+
 test('forms have to match their policy', async () => {
   const Bucket = await s3.bucket();
   const send = async (parts) => { const { status, text } = await post(Bucket, parts); return [status, errorCode(text)]; };

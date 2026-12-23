@@ -211,15 +211,22 @@ export async function putBucketAcl(context: RequestContext): Promise<void> {
 
 const maximumPolicyBytes = 20_480;
 
+/** Only the account of the owner can work with the policy of a bucket. Nobody else can be given the permission. */
+async function admitToPolicy(context: RequestContext, action: BucketAction): Promise<BucketInfo> {
+  const bucket = await admit(context, action, true);
+  if (context.principal.account?.canonicalId !== bucket.owner) throw new S3Error('MethodNotAllowed', 'The specified method is not allowed against this resource.');
+  return bucket;
+}
+
 export async function getBucketPolicy(context: RequestContext): Promise<void> {
-  const bucket = await admit(context, 's3:GetBucketPolicy', true);
+  const bucket = await admitToPolicy(context, 's3:GetBucketPolicy');
   const policy = bucket.configuration.policy as string | undefined;
   if (policy === undefined) throw new S3Error('NoSuchBucketPolicy', 'The bucket policy does not exist', { details: { BucketName: bucket.name } });
   context.respond(200, { 'content-type': 'application/json' }, policy);
 }
 
 export async function putBucketPolicy(context: RequestContext): Promise<void> {
-  const bucket = await admit(context, 's3:PutBucketPolicy', true);
+  const bucket = await admitToPolicy(context, 's3:PutBucketPolicy');
   const document = await context.document();
   if (document.length > maximumPolicyBytes) {
     throw new S3Error('PolicyTooLarge', 'The policy is larger than the maximum allowed size of 20 KB', { details: { Size: document.length } });
@@ -234,7 +241,7 @@ export async function putBucketPolicy(context: RequestContext): Promise<void> {
 }
 
 export async function deleteBucketPolicy(context: RequestContext): Promise<void> {
-  const bucket = await admit(context, 's3:DeleteBucketPolicy', true);
+  const bucket = await admitToPolicy(context, 's3:DeleteBucketPolicy');
   await context.store.updateBucket(bucket.name, { configuration: { policy: null } });
   context.respond(204);
 }

@@ -1,5 +1,7 @@
+import type { RequestContext } from './context.js';
 import type { Acl } from '../iam/acl.js';
 import { isPublicPolicy, parsePolicy, type Policy } from '../iam/policy.js';
+import { S3Error } from '../protocol/errors.js';
 import type { BucketInfo } from '../storage/types.js';
 
 export type ObjectOwnership = 'BucketOwnerEnforced' | 'BucketOwnerPreferred' | 'ObjectWriter';
@@ -39,4 +41,23 @@ export function parsedBucketPolicy(bucket: BucketInfo): ParsedBucketPolicy | und
     parsed.set(bucket, result);
   }
   return result ?? undefined;
+}
+
+/** Checks conditions that concern the bucket as a whole, whatever the call does with it. */
+export async function admitToBucket(context: RequestContext): Promise<void> {
+  const { bucketName, principal } = context;
+  const expected = context.option('x-amz-expected-bucket-owner');
+  const bucket = await context.bucket().catch((error: unknown) => {
+    if (error instanceof S3Error && error.code === 'NoSuchBucket') return;
+    throw error;
+  });
+  if (!bucket || bucketName === undefined) return;
+  if (expected !== undefined && expected !== bucket.owner) {
+    if (context.accountOf(bucket.owner)?.id !== expected) throw new S3Error('AccessDenied', 'Access Denied');
+  }
+  if (bucket.configuration.requestPayment !== 'Requester' || principal.account?.canonicalId === bucket.owner) return;
+  if (principal.type === 'anonymous' || context.option('x-amz-request-payer')?.toLowerCase() !== 'requester') {
+    throw new S3Error('AccessDenied', 'Access Denied');
+  }
+  context.response.setHeader('x-amz-request-charged', 'requester');
 }

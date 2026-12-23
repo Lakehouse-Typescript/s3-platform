@@ -51,6 +51,18 @@ async function sites(t, first = {}, second = {}) {
   return [one, two];
 }
 
+/** What the README tells to allow the access key of a target. */
+const replicatorActions = [
+  's3:GetObjectVersion', 's3:PutObject', 's3:PutObjectTagging', 's3:PutObjectVersionTagging', 's3:PutObjectRetention', 's3:PutObjectLegalHold', 's3:BypassGovernanceRetention',
+  's3:DeleteObject', 's3:AbortMultipartUpload', 's3:ReplicateObject', 's3:ReplicateDelete', 's3:ReplicateTags',
+];
+const replicatorPolicy = (bucket, resources = [`${arn(bucket)}/*`], actions = replicatorActions, ...more) => {
+  const Principal = { AWS: 'arn:aws:iam::111111111111:user/nobody' };
+  return JSON.stringify({ Version: '2012-10-17', Statement: [
+    { Effect: 'Allow', Principal, Action: actions, Resource: resources }, { Effect: 'Allow', Principal, Action: 's3:GetBucketVersioning', Resource: arn(bucket) }, ...more,
+  ] });
+};
+
 /**
  * Stands between two servers. It calls the function with each request, and once more with the answer. When
  * that returns something true, the request is not forwarded, or the answer not given.
@@ -319,10 +331,7 @@ test('a version that is refused does not hold up the others, and is tried again'
   const two = await startSite();
   t.after(async () => { await one.stopSite(); await two.stopSite(); });
   const [source, target] = [await one.versioned(), await two.versioned()];
-  const allow = (...resources) => two.run('PutBucketPolicy', { Bucket: target, Policy: JSON.stringify({ Version: '2012-10-17', Statement: [
-    { Effect: 'Allow', Principal: { AWS: 'arn:aws:iam::111111111111:user/nobody' }, Action: ['s3:ReplicateObject', 's3:ReplicateDelete', 's3:ReplicateTags'], Resource: resources },
-    { Effect: 'Allow', Principal: { AWS: 'arn:aws:iam::111111111111:user/nobody' }, Action: 's3:GetBucketVersioning', Resource: arn(target) },
-  ] }) });
+  const allow = (...resources) => two.run('PutBucketPolicy', { Bucket: target, Policy: replicatorPolicy(target, resources) });
   await allow(`${arn(target)}/open/*`);
   one.replicateTo({ [arn(target)]: two });
   await one.replicate(source, rule(target));
@@ -396,8 +405,10 @@ test('versions from before the rule follow, and a new machine gets everything', 
 
 test('locks and encryption go along', async (t) => {
   const keys = () => new LocalKeyProvider({ 'aws/s3': randomBytes(32).toString('base64'), local: randomBytes(32).toString('base64') });
-  const [one, two] = await sites(t, { keyProvider: keys() }, { keyProvider: keys() });
+  const [one, two] = [await startSite({ keyProvider: keys() }, { user: 'nobody' }), await startSite({ keyProvider: keys() })];
+  t.after(async () => { await one.stopSite(); await two.stopSite(); });
   const [source, target] = [await one.bucket({ ObjectLockEnabledForBucket: true }), await two.bucket({ ObjectLockEnabledForBucket: true })];
+  await two.run('PutBucketPolicy', { Bucket: target, Policy: replicatorPolicy(target) });
   one.replicateTo({ [arn(target)]: two });
   await one.replicate(source, rule(target));
   const until = new Date(Date.now() + 3_600_000);
@@ -412,7 +423,6 @@ test('locks and encryption go along', async (t) => {
   assert.equal(await one.status(source, 'kms'), undefined);
   await assert.rejects(two.run('HeadObject', { Bucket: target, Key: 'kms' }), fails(404));
 
-  // Weaker locks need no second permission at the destination.
   await one.run('PutObjectLegalHold', { Bucket: source, Key: 'locked', LegalHold: { Status: 'OFF' } });
   const sooner = new Date(Date.now() + 60_000);
   await one.run('PutObjectRetention', { Bucket: source, Key: 'locked', Retention: { Mode: 'GOVERNANCE', RetainUntilDate: sooner }, BypassGovernanceRetention: true });
@@ -422,6 +432,11 @@ test('locks and encryption go along', async (t) => {
   await one.run('PutObjectRetention', { Bucket: source, Key: 'locked', Retention: {}, BypassGovernanceRetention: true });
   await settled(one);
   assert.equal((await two.run('HeadObject', { Bucket: target, Key: 'locked' })).ObjectLockMode, undefined);
+  await one.run('PutObjectTagging', { Bucket: source, Key: 'locked', Tagging: { TagSet: [{ Key: 'a', Value: 'b' }] } });
+  await one.run('DeleteObject', { Bucket: source, Key: 'locked' });
+  await settled(one);
+  const versions = async (site, bucket) => (await site.contents(bucket)).filter((line) => line.startsWith('locked '));
+  assert.deepEqual([await versions(two, target), (await versions(two, target)).length], [await versions(one, source), 2]);
 
   await one.replicate(source, rule(target, {
     SourceSelectionCriteria: { SseKmsEncryptedObjects: { Status: 'Enabled' } }, Destination: { Bucket: arn(target), EncryptionConfiguration: { ReplicaKmsKeyID: 'local' } },
@@ -611,25 +626,55 @@ test('only a signed request with the permission can bring a replica', async (t) 
   const plain = await site.bucket();
   await refused(site.raw('PUT', `/${plain}/key`, { headers: identity(), body: 'x' }), 409, 'InvalidBucketState');
 
-  // The permission to bring replicas is not one to write objects, or to touch the uploads of others.
-  await site.run('PutBucketPolicy', { Bucket: bucket, Policy: JSON.stringify({ Version: '2012-10-17', Statement: [
-    { Effect: 'Allow', Principal: { AWS: 'arn:aws:iam::111111111111:user/nobody' }, Action: ['s3:ReplicateObject', 's3:ReplicateDelete'], Resource: `${arn(bucket)}/*` }] }) });
+  // It takes both the permission to bring replicas and the one for the same call without them.
   const nobody = { user: 'nobody' };
+  const allow = (...actions) => site.run('PutBucketPolicy', { Bucket: bucket, Policy: replicatorPolicy(bucket, undefined, actions) });
+  const marker2 = () => site.raw('DELETE', `/${bucket}/key`, { headers: identity(yesterday - 5000), ...nobody });
+  const start = () => site.raw('POST', `/${bucket}/key?uploads=`, { headers: identity(yesterday - 3000), ...nobody });
+  for (const actions of [['s3:ReplicateObject', 's3:ReplicateDelete'], ['s3:PutObject', 's3:DeleteObject'], ['s3:ReplicateObject', 's3:DeleteObject'], ['s3:PutObject', 's3:ReplicateDelete']]) {
+    await allow(...actions);
+    for (const request of [() => put(identity(yesterday - 1000), nobody), marker2, start]) await refused(request(), 403, 'AccessDenied');
+  }
+  await allow('s3:PutObject', 's3:DeleteObject', 's3:PutObjectTagging', 's3:ReplicateObject', 's3:ReplicateDelete');
   assert.equal((await put(identity(yesterday - 1000), nobody)).status, 200);
-  await refused(put({}, nobody), 403, 'AccessDenied');
+  assert.equal((await marker2()).status, 204);
   await refused(put({ ...identity(yesterday - 2000), 'x-amz-tagging': 'a=1' }, nobody), 403, 'AccessDenied');
   await site.run('PutBucketOwnershipControls', { Bucket: bucket, OwnershipControls: { Rules: [{ ObjectOwnership: 'ObjectWriter' }] } });
   const shared = { ...identity(yesterday - 2000), 'x-amz-acl': 'bucket-owner-read' };
   await refused(put(shared, nobody), 403, 'AccessDenied');
   assert.equal((await put(shared)).status, 200);
-  await refused(site.raw('DELETE', `/${bucket}/key`, nobody), 403, 'AccessDenied');
-  const { UploadId } = await site.run('CreateMultipartUpload', { Bucket: bucket, Key: 'key' });
-  await refused(site.raw('PUT', `/${bucket}/key?partNumber=1&uploadId=${UploadId}`, { headers: identity(), body: 'x', ...nobody }), 403, 'AccessDenied');
-  await refused(site.raw('DELETE', `/${bucket}/key?uploadId=${UploadId}`, { headers: identity(), ...nobody }), 403, 'AccessDenied');
-  const created = await site.raw('POST', `/${bucket}/key?uploads=`, { headers: identity(yesterday - 3000), ...nobody });
-  const own = /<UploadId>(.*?)<\/UploadId>/u.exec(created.text)[1];
-  assert.equal((await site.raw('PUT', `/${bucket}/key?partNumber=1&uploadId=${own}`, { headers: identity(yesterday - 3000), body: 'x', ...nobody })).status, 200);
-  assert.equal((await site.raw('DELETE', `/${bucket}/key?uploadId=${own}`, { headers: identity(yesterday - 3000), ...nobody })).status, 204);
+  const own = /<UploadId>(.*?)<\/UploadId>/u.exec((await start()).text)[1];
+  assert.equal((await site.raw('PUT', `/${bucket}/key?partNumber=1&uploadId=${own}`, { body: 'x', ...nobody })).status, 200);
+});
+
+test('replicas do not get around a denial or a lock', async (t) => {
+  const site = await startSite();
+  t.after(() => site.stopSite());
+  const bucket = await site.bucket({ ObjectLockEnabledForBucket: true });
+  const until = new Date(Date.now() + 3_600_000);
+  const locked = await site.put(bucket, 'key', 'x', { ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: until, ObjectLockLegalHoldStatus: 'ON' });
+  const deny = (...Action) => site.run('PutBucketPolicy', { Bucket: bucket, Policy: JSON.stringify({ Version: '2012-10-17', Statement: [
+    { Effect: 'Deny', Principal: { AWS: 'arn:aws:iam::111111111111:user/admin' }, Action, Resource: `${arn(bucket)}/*` }] }) });
+  const at = Date.now();
+  const identity = { 'x-s3-platform-replica-version': (at * 1000).toString(16).padStart(14, '0') + 'a'.repeat(18), 'x-s3-platform-replica-modified': String(at) };
+  const change = (query, body) => site.raw('PUT', `/${bucket}/key?${query}&versionId=${locked.VersionId}`, { user: 'admin', body, headers: { 'x-s3-platform-replica-changed': String(Date.now()) } });
+  const changes = {
+    retention: () => change('retention=', '<Retention/>'), hold: () => change('legal-hold=', '<LegalHold><Status>OFF</Status></LegalHold>'),
+    tags: () => change('tagging=', '<Tagging><TagSet/></Tagging>'), put: () => site.raw('PUT', `/${bucket}/new`, { user: 'admin', body: 'x', headers: identity }),
+    marker: () => site.raw('DELETE', `/${bucket}/new`, { user: 'admin', headers: identity }), upload: () => site.raw('POST', `/${bucket}/new?uploads=`, { user: 'admin', headers: identity }),
+  };
+  // This user may do everything else, and with that s3:ReplicateObject and the like.
+  for (const [action, ...names] of [
+    ['s3:BypassGovernanceRetention', 'retention'], ['s3:PutObjectRetention', 'retention'], ['s3:PutObjectLegalHold', 'hold'], ['s3:PutObjectVersionTagging', 'tags'], ['s3:PutObject', 'put', 'upload'],
+    ['s3:DeleteObject', 'marker'], ['s3:ReplicateObject', 'retention', 'hold', 'put', 'upload'], ['s3:ReplicateTags', 'tags'], ['s3:ReplicateDelete', 'marker'],
+  ]) {
+    await deny(action);
+    for (const name of names) assert.equal((await changes[name]()).status, 403, `${name} without ${action}`);
+  }
+  const { ObjectLockMode, ObjectLockLegalHoldStatus } = await site.run('HeadObject', { Bucket: bucket, Key: 'key' });
+  assert.deepEqual([ObjectLockMode, ObjectLockLegalHoldStatus], ['GOVERNANCE', 'ON']);
+  await site.run('DeleteBucketPolicy', { Bucket: bucket });
+  for (const [name, send] of Object.entries(changes)) assert.ok((await send()).status < 300, name);
 });
 
 test('lifecycle rules leave alone what still has to be replicated', async (t) => {

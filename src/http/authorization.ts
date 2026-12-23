@@ -14,6 +14,8 @@ export interface AccessRequest {
   /** Names the resource when there is no bucket yet. */
   readonly bucketName?: string;
   readonly key?: string | undefined;
+  /** The version that the request names. */
+  readonly versionId?: string | undefined;
   /** The object as it is now, for its access control list, owner and tags. */
   readonly object?: { readonly owner: string; readonly acl?: Acl; readonly tags?: Readonly<Record<string, string>> } | undefined;
   /** Condition keys that only this action has, such as s3:prefix. */
@@ -49,6 +51,12 @@ const requestHeaderKeys = new Set([
   's3:if-match', 's3:if-none-match',
 ]);
 
+/** The calls that need s3:PutObject, and whether an object is there once they are done. Uploading a part, for example, makes none yet. */
+const creations: ReadonlyMap<string, boolean> = new Map([
+  ['PutObject', true], ['CopyObject', true], ['PostObject', true], ['CompleteMultipartUpload', true],
+  ['CreateMultipartUpload', false], ['UploadPart', false], ['UploadPartCopy', false],
+]);
+
 const principalTypes: Readonly<Record<Principal['type'], string>> = {
   anonymous: 'Anonymous', root: 'Account', user: 'User', session: 'AssumedRole', service: 'Service', federated: 'WebIdentityUser',
 };
@@ -61,6 +69,9 @@ function identityCondition(principal: Principal, name: string): string | undefin
     case 'aws:principalisawsservice': return String(principal.type === 'service');
     case 'aws:userid': return principal.userId;
     case 'aws:username': return principal.type === 'user' ? principal.name : undefined;
+    // Only temporary credentials have these two, and none of them is given out for a second factor.
+    case 'aws:tokenissuetime': return principal.issuedAt === undefined ? undefined : new Date(principal.issuedAt).toISOString();
+    case 'aws:multifactorauthpresent': return principal.issuedAt === undefined ? undefined : 'false';
     default: return undefined;
   }
 }
@@ -76,7 +87,9 @@ function named<T>(values: Readonly<Record<string, T>> | undefined, name: string)
 const tagOf = (tags: Readonly<Record<string, string>> | undefined, key: string) => named(tags, key.slice(key.indexOf('/') + 1));
 
 /** Looks up condition keys on demand, because most requests meet no policy with conditions. */
-export function conditionValues(context: RequestContext, request: Pick<AccessRequest, 'bucket' | 'conditions' | 'object'>): PolicyRequest['condition'] {
+export function conditionValues(
+  context: RequestContext, request: Pick<AccessRequest, 'bucket' | 'conditions' | 'object' | 'versionId'> & { readonly action?: string },
+): PolicyRequest['condition'] {
   const one = (value: string | undefined) => value === undefined ? undefined : [value];
   const { principal, signature } = context;
   return (key) => {
@@ -99,7 +112,10 @@ export function conditionValues(context: RequestContext, request: Pick<AccessReq
       case 's3:signatureversion': return one(signature?.version);
       case 's3:signatureage': return signature?.type === 'REST-QUERY-STRING' ? [String(Date.now() - signature.signedAt)] : undefined;
       case 's3:tlsversion': return one(context.tls?.getProtocol()?.replace(/^TLSv/u, ''));
-      case 's3:versionid': return one(context.query('versionId'));
+      case 's3:versionid': return one(request.versionId);
+      case 's3:objectcreationoperation': return request.action === 's3:PutObject' ? one(creations.get(context.operation)?.toString()) : undefined;
+      // All requests come from the callers themselves.
+      case 'aws:viaawsservice': return ['false'];
       default: return one(identityCondition(principal, key));
     }
   };

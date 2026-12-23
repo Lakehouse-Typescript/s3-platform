@@ -166,7 +166,7 @@ s3-platform serve --data-dir ./data --host 0.0.0.0 --admin-port 9001 --cluster-f
 
 The nodes talk to each other over the ports in the file, encrypted and authenticated with the secret. At most one of them may start with data, which the cluster then takes over. That turns an existing server into a cluster.
 
-- **Clients.** Every node answers every request. One node leads, and the others pass requests on to it, which costs time. Put a load balancer in front that prefers the node whose `/leader` on the admin port answers 200, or use `/health`, which does so on every node that can reach a leader.
+- **Clients.** Every node answers every request. Put a load balancer in front that uses the nodes whose `/health` on the admin port answers 200, which are those that can reach a leader. Reads come from the node itself, after a short question to the one that leads. Writes are passed on to that one, which costs time. `/leader` answers 200 only there, if the load balancer can send writes to a node of their own.
 - **Failures.** If the leader is lost, another one takes over within a few seconds. Requests wait for that for up to 15 seconds. A node that is stopped with SIGTERM hands over first, in a fraction of a second. So update one node after the other, and wait for `/health` in between.
 - **No majority.** Requests get the error `ServiceUnavailable` with status 503, reads as well. A write that gets it may have happened or not, as with S3.
 - **Clocks.** Elections do not depend on them, but signatures, lifecycle rules and locks do. Keep them in sync.
@@ -312,7 +312,7 @@ Four virtual cores, shared with the load generator, one local ext4 disk, Node.js
 
 ## Limits
 
-- Every node of a [cluster](#cluster) holds all of the data. There is no erasure coding, and more nodes add safety, not space or speed. The largest disk of one machine is the limit.
+- Every node of a [cluster](#cluster) holds all of the data. There is no erasure coding. More nodes add safety and speed for reads, but no space, and writes get no faster. The smallest disk is the limit.
 - [Replication](#replication) between servers is asynchronous, so conditions such as `If-None-Match` do not hold across them.
 - New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
 - What else differs from AWS is in [docs/compatibility.md](docs/compatibility.md).

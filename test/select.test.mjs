@@ -262,21 +262,22 @@ test('small Parquet files cannot claim much memory or time', async () => {
   const one = Buffer.from([1, 0, 0, 0]);
   assert.equal(await run('SELECT c0 FROM S3Object', parquetFile(1, [{ type: 1, pages: page(1, one), values: 1 }])), '1\n');
 
+  // A query that takes long fails after its answer has begun, so there is not always a status.
   // More rows than there are values, and more values than pages could hold.
-  for (const values of [0, 1, 2 ** 50]) await assert.rejects(run('SELECT COUNT(*) FROM S3Object', parquetFile(2 ** 50, [{ type: 1, pages: page(1, one), values }])), fails(400, 'ParquetParsingError'));
+  for (const values of [0, 1, 2 ** 50]) await assert.rejects(run('SELECT COUNT(*) FROM S3Object', parquetFile(2 ** 50, [{ type: 1, pages: page(1, one), values }])), { name: 'ParquetParsingError' });
 
   // One list with very many elements.
   const items = (count, first) => page(count, Buffer.concat([runs(...first ? [[1, 0], [count - 1, 1]] : [[count, 1]]), runs([count, 1]), runs([count, 1])]), { encoding: 3 });
   const listOf = (count, times) => parquetFile(1, [{ type: 0, repetition: 2, pages: Buffer.concat(Array.from({ length: times }, (_, index) => items(count, !index))), values: count * times }]);
   assert.equal(await run('SELECT COUNT(*) FROM S3Object[*].c0[*]', listOf(1000, 3)), '3000\n');
-  await assert.rejects(run('SELECT COUNT(s.c0) FROM S3Object s', listOf(2 ** 20, 40)), fails(400, 'OverMaxRecordSize'));
+  await assert.rejects(run('SELECT COUNT(s.c0) FROM S3Object s', listOf(2 ** 20, 40)), { name: 'OverMaxRecordSize' });
 
   // Levels with a length below zero would make room for more data than was announced.
   const size = 100 * 1024 ** 2;
   const body = zstdCompressSync(Buffer.alloc(size));
   const second = (levels, full) => Buffer.concat([structure({ 1: integer(3), 2: integer(full), 3: integer(body.length), 8: structure({ 1: integer(1), 2: integer(0), 3: integer(1), 4: integer(0), 5: integer(levels), 6: integer(0) }) }).bytes, body]);
-  await assert.rejects(run('SELECT * FROM S3Object', parquetFile(1, [{ type: 6, codec: 6, pages: second(-size, 0), values: 1 }])), fails(400, 'ParquetParsingError'));
-  await assert.rejects(run('SELECT * FROM S3Object', parquetFile(1, Array.from({ length: 6 }, () => ({ type: 6, codec: 6, pages: second(0, size), values: 1 })))), fails(400, 'OverMaxRecordSize'));
+  await assert.rejects(run('SELECT * FROM S3Object', parquetFile(1, [{ type: 6, codec: 6, pages: second(-size, 0), values: 1 }])), { name: 'ParquetParsingError' });
+  await assert.rejects(run('SELECT * FROM S3Object', parquetFile(1, Array.from({ length: 6 }, () => ({ type: 6, codec: 6, pages: second(0, size), values: 1 })))), { name: 'OverMaxRecordSize' });
 });
 
 test('splits files into ranges without losing or repeating a record', async () => {

@@ -124,7 +124,8 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
       child.stdout.on('data', (data) => { text += data; });
       child.stderr.on('data', (data) => { text += data; });
       const [code] = await once(child, 'close');
-      return { code, text };
+      // Node.js 22 calls its SQLite module experimental.
+      return { code, text: text.replace(/^\(node:\d+\) ExperimentalWarning: SQLite .*\n\(Use .*\n/gmu, '') };
     },
     async stop() {
       for (const client of clients.values()) client.destroy();

@@ -5,7 +5,8 @@ import { replicaHeaders } from '../protocol/replica-headers.js';
 import { idSequence } from '../storage/records.js';
 import type { BucketInfo, ReplicaIdentity } from '../storage/types.js';
 
-const maximumLeadMs = 86_400_000;
+/** How far the clock of another server may be ahead. With more, neither would accept the signatures of the other. */
+const maximumLeadMs = 15 * 60_000;
 
 function replicaHeader(context: RequestContext, name: string): string | undefined {
   const value = context.header(name);

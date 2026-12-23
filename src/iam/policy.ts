@@ -1,7 +1,7 @@
 import { BlockList, isIP } from 'node:net';
 import { S3Error, type S3ErrorCode } from '../protocol/errors.js';
 import { s3Actions } from './actions.js';
-import { compileArn, compilePattern, expandPattern, matchesArn, matchesPattern, overlaps, type Pattern, type VariableResolver } from './pattern.js';
+import { compileArn, compilePattern, expandPattern, MatchingBudget, matchesArn, matchesPattern, overlaps, type Pattern, type VariableResolver } from './pattern.js';
 import type { Principal } from './principal.js';
 
 /** Where a policy is attached, which decides what it must and must not contain. */
@@ -14,6 +14,8 @@ export interface PolicyRequest {
   readonly resource: string;
   /** Values of a condition key, or undefined when the request does not have that key. Names come from conditionKey(). */
   readonly condition: (key: string) => readonly string[] | undefined;
+  /** Shared by all decisions about the same request. */
+  readonly budget?: MatchingBudget;
 }
 
 type PrincipalMatcher =
@@ -29,7 +31,7 @@ interface Condition {
   readonly missing?: boolean;
   readonly values: readonly Pattern[];
   readonly operator: string;
-  matches(value: string, resolve: VariableResolver): boolean;
+  matches(value: string, resolve: VariableResolver, budget: MatchingBudget): boolean;
 }
 
 interface Statement {
@@ -304,10 +306,10 @@ class PolicyParser {
     }
     if (positive === 'arnlike' || positive === 'arnequals') {
       const patterns = values.map((item) => compileArn(item, this.variables));
-      return { ...common, matches: (item, resolve) => patterns.some((pattern) => matchesArn(pattern, item, resolve)) };
+      return { ...common, matches: (item, resolve, budget) => patterns.some((pattern) => matchesArn(pattern, item, resolve, budget)) };
     }
     if (positive === 'stringlike') {
-      return { ...common, matches: (item, resolve) => common.values.some((pattern) => matchesPattern(pattern, item, resolve)) };
+      return { ...common, matches: (item, resolve, budget) => common.values.some((pattern) => matchesPattern(pattern, item, resolve, budget)) };
     }
     if (positive === 'ipaddress') {
       const matchers = values.map((item) => addressMatcher(item) ?? this.fail('Invalid IP address in policy condition'));
@@ -315,8 +317,10 @@ class PolicyParser {
     }
     const compare = Object.hasOwn(comparisons, positive) ? comparisons[positive] : undefined;
     if (!compare) return this.fail(`Invalid Condition type : ${operator}`);
-    return { ...common, matches: (item, resolve) => common.values.some((pattern) => {
-      const expected = expandPattern(pattern, resolve);
+    return { ...common, matches: (item, resolve, budget) => common.values.some((pattern) => {
+      // Comparing long texts is quick, but not free. Two texts that are equal but for capital letters can differ a little in length.
+      budget.spend(1 + item.length / 16);
+      const expected = expandPattern(pattern, resolve, item.length * 3 + 64, budget);
       return expected !== undefined && compare(item, expected);
     }) };
   }
@@ -325,14 +329,14 @@ class PolicyParser {
 /** Checks a policy document. Throws MalformedPolicy with the reason if it is invalid. */
 export function parsePolicy(source: string | object, options: ParseOptions): Policy { return new PolicyParser(options).parse(source); }
 
-function conditionHolds(condition: Condition, request: PolicyRequest, resolve: VariableResolver): boolean {
+function conditionHolds(condition: Condition, request: PolicyRequest, resolve: VariableResolver, budget: MatchingBudget): boolean {
   const values = request.condition(condition.key);
   if (condition.missing !== undefined) return condition.missing === (values === undefined || values.length === 0);
   if (values === undefined || values.length === 0) {
     if (condition.ifExists || condition.quantifier === 'all') return true;
     return condition.negated && condition.quantifier === undefined;
   }
-  const holds = (value: string) => condition.matches(value, resolve) !== condition.negated;
+  const holds = (value: string) => condition.matches(value, resolve, budget) !== condition.negated;
   // Without a quantifier, a negated comparison must hold for every value and any other for at least one.
   const every = condition.quantifier === 'all' || condition.quantifier === undefined && condition.negated;
   return every ? values.every(holds) : values.some(holds);
@@ -376,11 +380,11 @@ function principalMatch(matchers: readonly PrincipalMatcher[], principal: Princi
   return result;
 }
 
-function statementMatch(statement: Statement, request: PolicyRequest, resolve: VariableResolver): Allowance | undefined {
+function statementMatch(statement: Statement, request: PolicyRequest, resolve: VariableResolver, budget: MatchingBudget): Allowance | undefined {
   const action = request.action.toLowerCase();
-  if (statement.actions.patterns.some((pattern) => matchesPattern(pattern, action)) === statement.actions.except) return;
+  if (statement.actions.patterns.some((pattern) => matchesPattern(pattern, action, undefined, budget)) === statement.actions.except) return;
   if (statement.resources &&
-    statement.resources.patterns.some((pattern) => matchesPattern(pattern, request.resource, resolve)) === statement.resources.except) return;
+    statement.resources.patterns.some((pattern) => matchesPattern(pattern, request.resource, resolve, budget)) === statement.resources.except) return;
   let match: Allowance = 'allow';
   if (statement.principals) {
     const { except, matchers } = statement.principals;
@@ -389,7 +393,7 @@ function statementMatch(statement: Statement, request: PolicyRequest, resolve: V
     if (!found) return;
     match = found;
   }
-  return statement.conditions.every((condition) => conditionHolds(condition, request, resolve)) ? match : undefined;
+  return statement.conditions.every((condition) => conditionHolds(condition, request, resolve, budget)) ? match : undefined;
 }
 
 /** Decides on a request. A denial wins over any permission. */
@@ -398,11 +402,12 @@ export function evaluatePolicies(policies: Iterable<Policy>, request: PolicyRequ
     const values = request.condition(conditionKey(name));
     return values?.length === 1 ? values[0] : undefined;
   };
+  const budget = request.budget ?? new MatchingBudget();
   let decision: PolicyDecision = 'none';
   for (const policy of policies) {
     for (const statement of policy.statements) {
       if (statement.effect === 'Allow' && decision === 'allow') continue;
-      const match = statementMatch(statement, request, resolve);
+      const match = statementMatch(statement, request, resolve, budget);
       if (!match) continue;
       if (statement.effect === 'Deny') return 'deny';
       if (allowances.indexOf(match) > allowances.indexOf(decision)) decision = match;

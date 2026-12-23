@@ -8,6 +8,8 @@ export interface EventTarget {
   readonly url: string;
   /** Extra request headers, such as Authorization. */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Canonical IDs of the accounts whose buckets may send events here. By default all may. */
+  readonly accounts?: readonly string[];
 }
 
 /** Settings of the event dispatcher. */
@@ -20,6 +22,12 @@ export interface EventDispatcherOptions {
   readonly intervalMs?: number;
   readonly onError?: (error: unknown) => void;
   readonly fetch?: typeof fetch;
+}
+
+/** Whether a target exists, and accepts events from the buckets of an account. */
+export function acceptsEvents(targets: Readonly<Record<string, EventTarget>>, arn: string, owner?: string): boolean {
+  const target = Object.hasOwn(targets, arn) ? targets[arn] : undefined;
+  return target !== undefined && (owner === undefined || !target.accounts || target.accounts.includes(owner));
 }
 
 interface Waiting { readonly name: string; readonly event: StoredEvent }
@@ -44,7 +52,7 @@ export class EventDispatcher extends QueueService {
   }
 
   /** Whether a bucket may name this destination. Pass the dispatcher to the server as its eventTargets. */
-  has(arn: string): boolean { return Object.hasOwn(this.options.targets, arn); }
+  has(arn: string, owner?: string): boolean { return acceptsEvents(this.options.targets, arn, owner); }
 
   protected waiting(): string[] { return Object.keys(this.options.targets).filter((target) => this.next(target, 1).length); }
 

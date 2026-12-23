@@ -53,10 +53,13 @@ export const sequenceSlack = 999;
 
 let lastSequence = 0;
 
-/** Microseconds since the epoch, never repeating within the process. */
+/**
+ * Microseconds since the epoch, never repeating within the process, and higher than the number that came before in the
+ * same history. If that one is from the future, only its own history goes on from there.
+ */
 export function nextSequence(after = 0): number {
-  lastSequence = Math.max(Date.now() * 1000, lastSequence + 1, after + 1);
-  return lastSequence;
+  lastSequence = Math.max(Date.now() * 1000, lastSequence + 1);
+  return Math.max(lastSequence, after + 1);
 }
 
 export const keyBytes = (key: string): Buffer => Buffer.from(key, 'utf8');

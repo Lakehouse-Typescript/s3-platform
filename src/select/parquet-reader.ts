@@ -1,5 +1,6 @@
 import { brotliDecompressSync, gunzipSync, zstdDecompressSync } from 'node:zlib';
 import { Decimal } from './decimal.js';
+import { HeldMemory } from './memory.js';
 import { joinStreams, PageBytes, readDeltaLengths, readDeltas, readDeltaTexts, readRuns } from './parquet-encodings.js';
 import { unsnappy } from './snappy.js';
 import { ThriftReader, type ThriftFields, type ThriftValue } from './thrift.js';
@@ -15,6 +16,8 @@ const damaged = (message: string): never => fail('ParquetParsingError', `The obj
 const maximumGroupBytes = 512 * 1024 ** 2;
 /** A few bytes can say that a value comes a billion times. */
 const maximumPageValues = 1 << 24;
+/** What a value of a page takes, with its levels. */
+const valueBytes = 24;
 const maximumFooterBytes = 64 * 1024 ** 2;
 const maximumSchemaDepth = 64;
 
@@ -169,10 +172,18 @@ class ColumnCursor {
   private valueIndex = 0;
   private remaining: number;
   private readonly convert: Convert;
+  /** The memory of the current page. */
+  private pageBytes = 0;
 
-  constructor(readonly leaf: Leaf, private readonly bytes: Buffer, private readonly codec: number, total: number) {
+  constructor(readonly leaf: Leaf, private readonly bytes: Buffer, private readonly codec: number, total: number, private readonly memory: HeldMemory) {
     this.remaining = total;
     this.convert = leaf.node.convert();
+  }
+
+  /** Takes memory for as long as the current page is needed. */
+  private hold(bytes: number): void {
+    this.pageBytes += bytes;
+    this.memory.take(bytes);
   }
 
   private decode(page: PageBytes, encoding: number, count: number): unknown[] {
@@ -192,7 +203,7 @@ class ColumnCursor {
       if (node.physical === 1) values = values.map((value) => BigInt.asIntN(32, value as bigint));
     }
     else if (encoding === 6 && node.physical === 6) values = readDeltaLengths(page, count);
-    else if (encoding === 7 && node.physical >= 6) values = readDeltaTexts(page, count);
+    else if (encoding === 7 && node.physical >= 6) values = readDeltaTexts(page, count, (bytes) => { this.hold(bytes); });
     else if (encoding === 9) {
       const width = { 1: 4, 2: 8, 4: 4, 5: 8, 7: node.width }[node.physical] ?? damaged('a column has an encoding that does not belong to its type');
       values = plainValues(new PageBytes(joinStreams(page.take(width * count), width)), node, count);
@@ -214,7 +225,8 @@ class ColumnCursor {
     if (type === 2) {
       const details = fieldsOf(header.get(7)) ?? damaged('a dictionary has no head');
       const count = integerOf(details.get(1));
-      if (count < 0 || count > maximumPageValues) return damaged('a dictionary is too large');
+      if (count < 0 || count > maximumPageValues || this.dictionary) return damaged('a dictionary is too large, or there is more than one');
+      this.memory.take(Math.max(0, fullSize) + count * valueBytes);
       this.dictionary = plainValues(new PageBytes(decompress(body, this.codec, fullSize)), this.leaf.node, count).map(this.convert);
       return;
     }
@@ -222,6 +234,11 @@ class ColumnCursor {
     const details = fieldsOf(header.get(type === 0 ? 5 : 8)) ?? damaged('a page has no head');
     const count = integerOf(details.get(1));
     if (count < 0 || count > this.remaining || count > maximumPageValues) return damaged('a page has too many values');
+    // The page before is not needed any more.
+    this.values = [];
+    this.memory.give(this.pageBytes);
+    this.pageBytes = 0;
+    this.hold(Math.max(0, fullSize) + count * valueBytes);
     const { definition, repeats } = this.leaf.node;
     const widthOf = (level: number) => 32 - Math.clz32(level);
     let page: PageBytes;
@@ -366,11 +383,14 @@ export class ParquetReader {
       if (chunks[0]) { const start = startOf(chunks[0]); if (start < range.start || start >= range.end) continue; }
       const selected = leaves.map((leaf) => ({ leaf, chunk: chunks[leaf.index] ?? damaged('a column is missing') }));
       if (selected.reduce((sum, { chunk }) => sum + integerOf(chunk.get(6)), 0) > maximumGroupBytes) return fail('OverMaxParquetBlockSize', 'A row group is larger than 512 MB.');
+      const memory = new HeldMemory();
       const cursors: ColumnCursor[] = [];
       for (const { leaf, chunk } of selected) {
         const [start, length] = [startOf(chunk), integerOf(chunk.get(7), -1)];
         if (start < 4 || length < 0 || length > maximumGroupBytes || start + length > this.source.size) return damaged('a column is outside of the file');
-        cursors.push(new ColumnCursor(leaf, await this.source.read(start, start + length), integerOf(chunk.get(4)), integerOf(chunk.get(5))));
+        // The sizes above are what the file says about itself. This is what it takes to read it.
+        memory.take(length);
+        cursors.push(new ColumnCursor(leaf, await this.source.read(start, start + length), integerOf(chunk.get(4)), integerOf(chunk.get(5)), memory));
       }
       for (let done = 0; done < count;) {
         const size = Math.min(1000, count - done);

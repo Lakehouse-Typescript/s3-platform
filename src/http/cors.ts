@@ -1,5 +1,4 @@
 import type { RequestContext } from './context.js';
-import { compilePattern, matchesPattern } from '../iam/pattern.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
 import { childElements, childInteger, childText, type XmlNode } from '../protocol/xml-input.js';
@@ -13,6 +12,11 @@ export interface CorsRule {
   readonly expose: readonly string[];
   readonly maxAge?: number;
 }
+
+/** S3 has the same limit. */
+export const maximumCorsBytes = 64 * 1024;
+/** Every one of them is compared with all the headers that the rules allow. */
+const maximumRequestedHeaders = 100;
 
 const methods = new Set(['GET', 'PUT', 'HEAD', 'POST', 'DELETE']);
 
@@ -39,7 +43,12 @@ export function corsXml(rules: readonly CorsRule[]): string {
     rule.expose.map((value) => xmlElement('ExposeHeader', value)).join('') + xmlOptional('MaxAgeSeconds', rule.maxAge))).join('');
 }
 
-const matches = (pattern: string, value: string) => matchesPattern(compilePattern(pattern), value);
+/** Compares with a pattern that has at most one wildcard. */
+function matches(pattern: string, value: string): boolean {
+  const star = pattern.indexOf('*');
+  if (star < 0) return pattern === value;
+  return value.length >= pattern.length - 1 && value.startsWith(pattern.slice(0, star)) && value.endsWith(pattern.slice(star + 1));
+}
 
 function findRule(bucket: BucketInfo, origin: string, method: string, headers: readonly string[] = []): CorsRule | undefined {
   return (bucket.configuration.cors as readonly CorsRule[] | undefined)?.find((rule) => rule.methods.includes(method) &&
@@ -64,7 +73,8 @@ export async function preflight(context: RequestContext): Promise<void> {
   const method = context.header('access-control-request-method');
   if (!origin) throw new S3Error('BadRequest', 'Insufficient information. Origin request header needed.');
   if (!method) throw new S3Error('BadRequest', 'Invalid Access-Control-Request-Method: null');
-  const headers = (context.headers.all('access-control-request-headers') ?? []).join(',').split(',').map((name) => name.trim().toLowerCase()).filter(Boolean);
+  const headers = [...new Set((context.headers.all('access-control-request-headers') ?? []).join(',').split(',').map((name) => name.trim().toLowerCase()).filter(Boolean))];
+  if (headers.length > maximumRequestedHeaders) throw new S3Error('BadRequest', `Access-Control-Request-Headers can name at most ${maximumRequestedHeaders} headers.`);
   const bucket = context.bucketName === undefined ? undefined : await context.bucket();
   if (bucket && !bucket.configuration.cors) throw new S3Error('CORSResponse', 'CORSResponse: CORS is not enabled for this bucket.');
   const rule = bucket && findRule(bucket, origin, method, headers);

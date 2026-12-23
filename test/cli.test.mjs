@@ -316,6 +316,7 @@ test('CLI refuses configurations it cannot use', async (t) => {
     ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b","accounts":["1"]}}', /unknown account "1"/u],
     ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b","accounts":"1"}}', /must be a list/u],
     ['--replication-targets-file', '{"arn:aws:s3:::x":{"endpoint":"http://localhost","accessKeyId":"a","secretAccessKey":"b","account":["1"]}}', /Unknown field "account" in replication targets for arn:aws:s3:::x/u],
+    ['--event-targets-file', '{"arn:aws:sqs:us-east-1:1:x":{"url":"http://localhost","accounts":["1"]}}', /Event target \S+ names the unknown account "1"/u],
     ['--event-targets-file', '{"arn:aws:sqs:us-east-1:1:x":{"url":"http://localhost","header":{}}}', /Unknown field "header"/u],
     ['--credentials-file', JSON.stringify([{ ...admin, grant: [{ bucket: 'lake', actions: ['s3:GetObject'] }] }]), /Unknown field "grant" in access key/u],
     ['--encryption-keys-file', '[]', /JSON object/u], ['--encryption-keys-file', '{"aws/s3":"short"}', /32 byte/iu],
@@ -327,6 +328,8 @@ test('CLI refuses configurations it cannot use', async (t) => {
   await writeFile(keys, JSON.stringify({ accounts: [{ id: '1' }], keys: [{ ...admin, account: '1' }, writer] }), { mode: 0o600 });
   await writeFile(path, target, { mode: 0o600 });
   assert.match(await run(['--credentials-file', keys, '--replication-targets-file', path]), /must list the accounts/u);
+  await writeFile(path, '{"arn:aws:sqs:us-east-1:1:x":{"url":"http://localhost"}}', { mode: 0o600 });
+  assert.match(await run(['--credentials-file', keys, '--event-targets-file', path]), /Event target \S+ must list the accounts/u);
   assert.match(await run(['--bucket-defaults', 'open']), /secure or legacy/u);
   assert.match(await run(['--lifecycle-interval', '0']), /must be between/u);
   for (const workers of ['0', '1.5']) assert.match(await run(['--workers', workers]), /--workers must be/u);

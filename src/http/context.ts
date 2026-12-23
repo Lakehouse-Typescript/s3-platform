@@ -3,6 +3,7 @@ import type { TLSSocket } from 'node:tls';
 import { authorize, isAllowed, type AccessRequest } from './authorization.js';
 import type { ObjectEvent, RelatedObject, S3ServerOptions } from './options.js';
 import { anonymous, type Account, type Principal } from '../iam/principal.js';
+import { MatchingBudget } from '../iam/pattern.js';
 import { normalizeAddress } from '../iam/policy.js';
 import { RequestBody, type RequestBodyOptions } from '../protocol/body.js';
 import { S3Error } from '../protocol/errors.js';
@@ -37,6 +38,8 @@ export class RequestContext {
   operation = 'Unknown';
   bucketName: string | undefined;
   key: string | undefined;
+  /** Limits the work of all policies together. */
+  readonly matchingBudget = new MatchingBudget();
   /** Whether the host named the bucket. */
   virtualHost = false;
   /** Filled in once the bucket has been looked up. */

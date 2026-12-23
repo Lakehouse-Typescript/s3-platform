@@ -223,11 +223,11 @@ try {
 
 **Network.** The server listens on localhost until you set `--host`. Use `--tls-cert` and `--tls-key`, or a proxy that keeps the `Host` header and the path as they are. With a proxy, `--trust-proxy` takes the client address from `X-Forwarded-For`. `--virtual-host-suffix s3.example.com` enables bucket hosts such as `lakehouse.s3.example.com`.
 
-**Processes.** `--workers 4` answers requests in four processes. Hashing, file access, the database and S3 Select run on other threads in any case, so one process goes a long way.
+**Processes.** `--workers 4` answers requests in four processes. Hashing, file access, the database and S3 Select run on other threads in any case, so one process goes a long way. Two help with many small downloads and with large uploads.
 
 **Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. A metrics configuration of a bucket adds counters of its own there, for a prefix or for tags. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
 
-**Notifications.** `--event-targets-file` maps ARNs to webhooks: `{ "arn:aws:sqs:us-east-1:111111111111:queue": { "url": "https://example.com/hook" } }`. Buckets name the ARN in their notification configuration. An event is stored in the same transaction as the change it reports, so neither exists without the other. It is kept until the webhook accepts it, for a day at most, and may arrive twice after a crash.
+**Notifications.** `--event-targets-file` maps ARNs to webhooks: `{ "arn:aws:sqs:us-east-1:111111111111:queue": { "url": "https://example.com/hook" } }`. Buckets name the ARN in their notification configuration. If the server has several accounts, each webhook needs a list of the `accounts` whose buckets may use it. An event is stored in the same transaction as the change it reports, so neither exists without the other. It is kept until the webhook accepts it, for a day at most, and may arrive twice after a crash.
 
 **Inventories.** A bucket can list its objects in another bucket every day or week, as compressed CSV or as Parquet, for DuckDB or Spark to read. The policy of the other bucket has to allow it:
 

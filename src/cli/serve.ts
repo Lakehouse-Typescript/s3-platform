@@ -9,7 +9,7 @@ import { createStaticAuthenticator, type StaticConfiguration } from '../iam/stat
 import { limitDigestThreads } from '../protocol/digest-stream.js';
 import { limitQueryThreads } from '../select/query-threads.js';
 import { AccessLogWriter } from '../services/access-logs.js';
-import { EventDispatcher, type EventTarget } from '../services/events.js';
+import { acceptsEvents, EventDispatcher, type EventTarget } from '../services/events.js';
 import { InventoryWorker } from '../services/inventory.js';
 import { LifecycleWorker } from '../services/lifecycle.js';
 import { Metrics } from '../services/metrics.js';
@@ -69,11 +69,13 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
   };
   const workers = options.number('workers', 1, 256) ?? 1;
   if (!Number.isInteger(workers)) throw new Error('--workers must be a whole number');
-  const [targets, credentials] = [await loadEventTargets(options), await loadCredentials(options, process.env)];
+  const credentials = await loadCredentials(options, process.env);
+  const authenticator = createStaticAuthenticator(credentials);
+  const targets = await loadEventTargets(options, authenticator);
   return {
     listener: await loadListener(options), credentials, settings: await loadServerOptions(options),
-    targets, eventTargets: targets && { has: (arn) => Object.hasOwn(targets, arn) },
-    replicationTargets: await loadReplicationTargets(options, createStaticAuthenticator(credentials)),
+    targets, eventTargets: targets && { has: (arn, owner) => acceptsEvents(targets, arn, owner) },
+    replicationTargets: await loadReplicationTargets(options, authenticator),
     directory: options.text('data-dir') ?? './data', workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
     lifecycleIntervalMs: milliseconds('lifecycle-interval'), lifecycleDayMs: milliseconds('lifecycle-day'), accessLogIntervalMs: milliseconds('access-log-interval'),
   };

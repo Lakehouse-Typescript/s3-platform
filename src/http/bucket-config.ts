@@ -1,7 +1,7 @@
 import { aclsNotSupported, aclXml, assertAclAccepted, parseAcl, requestedAcl } from './acls.js';
 import { bucketAcl, effectiveOwnership, parsedBucketPolicy, publicAccess, usesTagsForAccess, type ObjectOwnership, type PublicAccessBlock } from './bucket-access.js';
 import type { RequestContext } from './context.js';
-import { corsXml, parseCors, type CorsRule } from './cors.js';
+import { corsXml, maximumCorsBytes, parseCors, type CorsRule } from './cors.js';
 import type { BucketEncryption } from './encryption.js';
 import { lifecycleXml, parseLifecycle, type LifecycleConfiguration } from './lifecycle-rules.js';
 import { loggingXml, parseLogging, type LoggingConfiguration } from './logging-config.js';
@@ -46,6 +46,8 @@ interface Setting<T> {
   /** What reading an unset value gives: an error, or an XML body. */
   readonly missing: () => S3Error | string;
   readonly putStatus?: number;
+  /** The largest document that is accepted, if it is smaller than usual. */
+  readonly maximumBytes?: number;
   /** Response headers that belong to the value. */
   readonly headers?: (value: T) => Record<string, string>;
   /** Fails if the setting cannot be changed as things are. */
@@ -54,7 +56,7 @@ interface Setting<T> {
 
 /** Most bucket settings work alike: an XML document that is checked, stored and given back. */
 function setting<T>(definition: Setting<T>): { get: Handler; put: Handler; remove: Handler } {
-  const { name, root, read, write, parse, render, missing, putStatus = 200, headers, assertChange } = definition;
+  const { name, root, read, write, parse, render, missing, putStatus = 200, maximumBytes, headers, assertChange } = definition;
   return {
     async get(context) {
       const bucket = await admit(context, read);
@@ -66,7 +68,7 @@ function setting<T>(definition: Setting<T>): { get: Handler; put: Handler; remov
     async put(context) {
       const bucket = await admit(context, write);
       assertChange?.(bucket);
-      const value = await parse(await context.xml(root), context, bucket);
+      const value = await parse(await context.xml(root, maximumBytes === undefined ? {} : { maximumBytes }), context, bucket);
       await context.store.updateBucket(bucket.name, { configuration: { [name]: value } });
       context.respond(putStatus, value === null ? {} : headers?.(value));
     },
@@ -84,7 +86,7 @@ function missingError(code: ConstructorParameters<typeof S3Error>[0], message: s
 }
 
 export const cors = setting<readonly CorsRule[]>({
-  name: 'cors', root: 'CORSConfiguration', read: 's3:GetBucketCORS', write: 's3:PutBucketCORS', parse: parseCors, render: corsXml,
+  name: 'cors', root: 'CORSConfiguration', read: 's3:GetBucketCORS', write: 's3:PutBucketCORS', parse: parseCors, render: corsXml, maximumBytes: maximumCorsBytes,
   missing: missingError('NoSuchCORSConfiguration', 'The CORS configuration does not exist'),
 });
 

@@ -388,9 +388,13 @@ export class MetadataWriter {
       UNION ALL SELECT version FROM versions WHERE bucket=? AND key=? AND seq=?`, bucket, key, number, bucket, key, number);
     const other = at(sequence);
     if (!other) return sequence;
+    const stays = other.version === null || String(other.version) > versionId;
+    // Whichever moves has to stay where a request for its ID looks.
+    const lowest = (stays ? sequence : versionSequence(String(other.version))) - sequenceSlack;
     let free = sequence - 1;
-    while (at(free)) free -= 1;
-    if (other.version === null || String(other.version) > versionId) return free;
+    while (free >= lowest && at(free)) free -= 1;
+    if (free < lowest) throw new S3Error('InvalidArgument', 'Too many versions of the object have the same time in their IDs');
+    if (stays) return free;
     for (const table of ['objects', 'versions']) this.run(`UPDATE ${table} SET seq=? WHERE bucket=? AND key=? AND seq=?`, free, bucket, key, sequence);
     return sequence;
   }

@@ -3,6 +3,7 @@ import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlWrap } from '../protocol/xml.js';
 import { matchesEvent, type NotificationConfiguration, type NotificationRule, type TargetType } from '../storage/notifications.js';
 import { childElement, childElements, childText, type XmlNode } from '../protocol/xml-input.js';
+import type { BucketInfo } from '../storage/types.js';
 
 export const eventNames: readonly string[] = [
   'ObjectCreated:Put', 'ObjectCreated:Post', 'ObjectCreated:Copy', 'ObjectCreated:CompleteMultipartUpload', 'ObjectRemoved:Delete',
@@ -15,7 +16,19 @@ const silentEvents = ['ReducedRedundancyLostObject', 'Replication:*', 'Replicati
 
 const elements: Readonly<Record<TargetType, string>> = { Topic: 'Topic', Queue: 'Queue', CloudFunction: 'CloudFunction' };
 
-export function parseNotification(root: XmlNode, context: RequestContext): NotificationConfiguration | null {
+/** S3 has the same limit. Each rule can add an event to every change. */
+const maximumRules = 100;
+
+const related = (left = '', right = '') => left.startsWith(right) || right.startsWith(left);
+const reversed = (text = '') => [...text].reverse().join('');
+
+/** Whether one change could match both rules. */
+function overlap(left: NotificationRule, right: NotificationRule): boolean {
+  return related(left.prefix, right.prefix) && related(reversed(left.suffix), reversed(right.suffix)) &&
+    left.events.some((one) => right.events.some((other) => matchesEvent(one, other.replace(/^s3:/u, '')) || matchesEvent(other, one.replace(/^s3:/u, ''))));
+}
+
+export function parseNotification(root: XmlNode, context: RequestContext, bucket: BucketInfo): NotificationConfiguration | null {
   const malformed = (): never => { throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema'); };
   if (childElement(root, 'EventBridgeConfiguration')) throw new S3Error('NotImplemented', 'EventBridge notifications are not supported');
   const rules = (Object.keys(elements) as TargetType[]).flatMap((type) => childElements(root, type + 'Configuration').map((node, index): NotificationRule => {
@@ -40,11 +53,15 @@ export function parseNotification(root: XmlNode, context: RequestContext): Notif
     };
   }));
   const targets = context.settings.eventTargets;
-  const unknown = rules.find(({ target }) => !targets?.has(target));
+  const unknown = rules.find(({ target }) => !targets?.has(target, bucket.owner));
   if (unknown) {
     throw new S3Error('InvalidArgument', 'Unable to validate the following destination configurations', { details: { ArgumentName: unknown.target, ArgumentValue: 'null' } });
   }
   if (new Set(rules.map(({ id }) => id)).size !== rules.length) throw new S3Error('InvalidArgument', 'Same ID used for multiple configurations. IDs must be unique');
+  if (rules.length > maximumRules) throw new S3Error('InvalidArgument', `A bucket can have at most ${maximumRules} notification configurations`);
+  if (rules.some((rule, index) => rules.slice(index + 1).some((other) => overlap(rule, other)))) {
+    throw new S3Error('InvalidArgument', 'Configuration is ambiguously defined. Cannot have overlapping suffixes in two rules if the prefixes are overlapping for the same event type.');
+  }
   return rules.length ? { rules } : null;
 }
 

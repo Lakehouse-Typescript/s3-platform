@@ -138,6 +138,15 @@ test('stores websites, notifications and log settings', async () => {
     { ...rule, Filter: { Key: { FilterRules: [{ Name: 'middle', Value: 'x' }] } } }, { ...rule, Filter: { Key: { FilterRules: [{ Name: 'prefix', Value: 'x' }, { Name: 'Prefix', Value: 'y' }] } } },
   ]) await assert.rejects(notify(wrong), invalid, JSON.stringify(wrong));
   await assert.rejects(notify({ ...rule, Events: [] }), malformed);
+  // Two rules must not apply to the same change.
+  const filtered = (Id, Events, prefix, suffix) => ({ Id, QueueArn: target, Events, Filter: { Key: { FilterRules: [{ Name: 'prefix', Value: prefix }, { Name: 'suffix', Value: suffix }] } } });
+  for (const [one, two] of [
+    [filtered('1', ['s3:ObjectCreated:*'], 'a', '.jpg'), filtered('2', ['s3:ObjectCreated:Put'], 'ab', 'x.jpg')], [filtered('1', ['s3:ObjectCreated:Put'], 'a', ''), filtered('2', ['s3:ObjectCreated:*'], '', '')],
+  ]) await assert.rejects(notify([one, two]), (error) => /ambiguously defined/u.test(error.message));
+  await notify([filtered('1', ['s3:ObjectCreated:*'], 'a', '.jpg'), filtered('2', ['s3:ObjectCreated:*'], 'a', '.png'), filtered('3', ['s3:ObjectCreated:*'], 'b', '.jpg'), filtered('4', ['s3:ObjectRemoved:*'], 'a', '.jpg')]);
+  const many = (count) => notify(Array.from({ length: count }, (_, index) => filtered(String(index), ['s3:ObjectCreated:*'], `${index}/`, '')));
+  await many(100);
+  await assert.rejects(many(101), /at most 100/u);
   await assert.rejects(s3.run('PutBucketNotificationConfiguration', { Bucket, NotificationConfiguration: { EventBridgeConfiguration: {} } }), fails(501, 'NotImplemented'));
   await notify();
   assert.deepEqual(body(await s3.run('GetBucketNotificationConfiguration', { Bucket })), {});

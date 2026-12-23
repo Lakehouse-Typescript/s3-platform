@@ -4,6 +4,7 @@ import { aclAllows, type Acl, type AclPermission } from '../iam/acl.js';
 import type { S3Action } from '../iam/actions.js';
 import { evaluatePolicies, type PolicyDecision, type PolicyRequest } from '../iam/policy.js';
 import type { Principal } from '../iam/principal.js';
+import { parseCopySource } from '../protocol/copy-source.js';
 import { S3Error } from '../protocol/errors.js';
 import type { BucketInfo } from '../storage/types.js';
 
@@ -44,7 +45,7 @@ const aclPermissions: Partial<Record<S3Action, { readonly on: 'bucket' | 'object
 };
 
 const requestHeaderKeys = new Set([
-  's3:x-amz-acl', 's3:x-amz-content-sha256', 's3:x-amz-copy-source', 's3:x-amz-grant-full-control', 's3:x-amz-grant-read',
+  's3:x-amz-acl', 's3:x-amz-content-sha256', 's3:x-amz-grant-full-control', 's3:x-amz-grant-read',
   's3:x-amz-grant-read-acp', 's3:x-amz-grant-write', 's3:x-amz-grant-write-acp', 's3:x-amz-metadata-directive',
   's3:x-amz-object-ownership', 's3:x-amz-server-side-encryption', 's3:x-amz-server-side-encryption-aws-kms-key-id',
   's3:x-amz-server-side-encryption-customer-algorithm', 's3:x-amz-storage-class', 's3:x-amz-website-redirect-location',
@@ -76,6 +77,13 @@ function identityCondition(principal: Principal, name: string): string | undefin
   }
 }
 
+/** A copy source can be written in several ways that mean the same. Policies name it with or without a slash at the front. */
+function copySourceNames(value: string | undefined): readonly string[] | undefined {
+  if (value === undefined) return;
+  const { bucket, key } = parseCopySource(value);
+  return [`${bucket}/${key}`, `/${bucket}/${key}`];
+}
+
 /** The value of the tag that a condition key such as aws:principaltag/unit names. */
 const tagOf = (tags: Readonly<Record<string, string>> | undefined, key: string) => tagValue(tags, key.slice(key.indexOf('/') + 1));
 
@@ -91,6 +99,7 @@ export function conditionValues(
     if (key.startsWith('s3:existingobjecttag/')) return one(tagOf(request.object?.tags, key));
     if (key.startsWith('aws:principaltag/')) return one(tagOf(principal.tags, key));
     if (key.startsWith('aws:resourcetag/') || key.startsWith('s3:buckettag/')) return one(request.bucket && bucketTag(request.bucket, key));
+    if (key === 's3:x-amz-copy-source') return copySourceNames(context.option('x-amz-copy-source'));
     if (requestHeaderKeys.has(key)) return one(context.option(key.slice(3)));
     switch (key) {
       case 'aws:currenttime': return [new Date().toISOString()];
@@ -146,7 +155,7 @@ function decide(context: RequestContext, request: AccessRequest): boolean | 'acl
   // The common case: the owner uses their own bucket, which has no policy.
   const bucketPolicy = bucket && parsedBucketPolicy(bucket);
   const condition = conditionValues(context, request);
-  const policyRequest: PolicyRequest = { principal, action, resource: resourceArn(request), condition };
+  const policyRequest: PolicyRequest = { principal, action, resource: resourceArn(request), condition, budget: context.matchingBudget };
   const identity = identityDecision(principal, policyRequest);
   if (identity === 'deny') return false;
   const access = bucket ? publicAccess(bucket) : undefined;

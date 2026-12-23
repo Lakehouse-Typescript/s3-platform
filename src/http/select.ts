@@ -47,7 +47,7 @@ export async function selectObjectContent(context: RequestContext): Promise<void
     }, progressMs);
     try {
       await runInThread({
-        request, progress, signal: abandoned.signal,
+        account: context.principal.account?.canonicalId ?? context.principal.arn, request, progress, signal: abandoned.signal,
         source: { size: info.size, read: (start, end) => opened.read({ start, end }, dataKey) },
         output: async (bytes) => {
           if (response.destroyed || send(recordsEvent(bytes))) return;

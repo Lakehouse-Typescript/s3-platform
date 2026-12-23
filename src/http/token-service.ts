@@ -85,7 +85,7 @@ function assertMayAssume(context: RequestContext, action: string, arn: string, t
   const role = context.settings.sessions?.role(arn);
   const condition = conditionValues(context, { conditions: { ...conditions, ...tagConditions(tags, { ...role?.tags, ...principal.transitiveTags }) } });
   for (const needed of actionsFor(action, tags)) {
-    const request: PolicyRequest = { principal, action: needed, resource: arn, condition };
+    const request: PolicyRequest = { principal, action: needed, resource: arn, condition, budget: context.matchingBudget };
     const trust = role ? evaluatePolicies([role.trust], request) : 'none';
     const identity = identityDecision(principal, request);
     const trusted = trust !== 'none' && trust !== 'deny' && (identity === 'allow' ||

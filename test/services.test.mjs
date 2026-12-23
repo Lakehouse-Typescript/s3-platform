@@ -295,6 +295,16 @@ test('delivers access logs that name everything but secrets', async (t) => {
   assert.equal((await keys(sealed)).length, 1);
 });
 
+test('nobody can write lines of their own into the access log', () => {
+  const line = (more) => accessLogLine({ operation: 'DeleteObjects', method: 'POST', target: '/', startedAt: 0, durationMs: 1, turnaroundMs: 1, status: 200, requestId: 'ID', hostId: 'HOST', ...more });
+  const usual = line({ versionId: 'v' }).split(' ').length;
+  for (const versionId of ['v\n0000 forged', 'v forged', 'v\u2028x', 'v"x', 'v\ud800']) {
+    const text = line({ versionId });
+    assert.match(text, /^[\x20-\x7e]+\n?$/u);
+    assert.equal(text.split(' ').length, usual, text);
+  }
+});
+
 test('names every kind of operation in the access log', () => {
   const line = (operation, method) => accessLogLine({ operation, method, target: '/', startedAt: 0, durationMs: 1, turnaroundMs: 1, status: 200, requestId: 'ID', hostId: 'HOST' }).split(' ')[7];
   assert.deepEqual([line('GetBucketVersioning', 'GET'), line('PutBucketPolicy', 'PUT'), line('GetObjectTagging', 'GET'), line('ListBucketMetricsConfigurations', 'GET'), line('UploadPart', 'PUT')],

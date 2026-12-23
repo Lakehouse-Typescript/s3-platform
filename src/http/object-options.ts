@@ -1,6 +1,7 @@
 import type { NewObjectAccess } from './acls.js';
 import type { RequestContext } from './context.js';
 import { parseTagHeader } from './validation.js';
+import type { Acl } from '../iam/acl.js';
 import type { ObjectAction } from '../iam/actions.js';
 import { checksumAlgorithm, checksumAlgorithms, type ChecksumAlgorithm, type Checksums, type ChecksumType } from '../protocol/checksums.js';
 import { declaredChecksums } from '../protocol/body.js';
@@ -149,9 +150,14 @@ export function writeConditionKeys(tags: Readonly<Record<string, string>> | unde
 export async function authorizeAccess(
   context: RequestContext, bucket: BucketInfo, key: string, access: NewObjectAccess | undefined, conditions = writeConditionKeys(undefined),
 ): Promise<void> {
-  if (!access?.explicit || !context.principal.account) return;
+  if (!access?.explicit) return;
+  const { account } = context.principal;
   // The writer counts as the owner here, even if the object then goes to the owner of the bucket. So only their own policies decide.
-  await context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: context.principal.account.canonicalId } });
+  if (account) return context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: account.canonicalId } });
+  // Without an account there is no owner. Somebody whom the access control list of the bucket lets write may do this too, unless a policy denies it.
+  const acl = bucket.configuration.acl as Acl | undefined;
+  const grants = (acl?.grants ?? []).flatMap((grant) => grant.permission === 'WRITE' || grant.permission === 'FULL_CONTROL' ? [{ ...grant, permission: 'WRITE_ACP' as const }] : []);
+  await context.authorize({ action: 's3:PutObjectAcl', bucket, key, conditions, object: { owner: bucket.owner, acl: { owner: bucket.owner, grants } } });
 }
 
 /** Checks the permission to write an object, and those for each extra that comes with it. */

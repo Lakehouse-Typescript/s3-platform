@@ -14,7 +14,10 @@ export interface NotificationRule {
 export interface NotificationConfiguration { readonly rules: readonly NotificationRule[] }
 
 /** Tells which event destinations exist. */
-export interface EventTargets { has(arn: string): boolean }
+export interface EventTargets {
+  /** Whether a destination exists and, if the canonical ID of an account is given, whether that account may use it. */
+  has(arn: string, owner?: string): boolean;
+}
 
 /** An event as it waits for delivery. */
 export interface StoredEvent extends Omit<ChangeOrigin, 'events' | 'targets'> {
@@ -50,6 +53,6 @@ export function changeOrigin(
   bucket: BucketInfo, known: EventTargets | undefined, events: readonly string[], request: Omit<ChangeOrigin, 'events' | 'targets'> = {},
 ): { origin?: ChangeOrigin } {
   // Events for a destination that is gone would never leave the store.
-  const targets = known ? [...new Set(rulesOf(bucket).map(({ target }) => target))].filter((target) => known.has(target)) : [];
+  const targets = known ? [...new Set(rulesOf(bucket).map(({ target }) => target))].filter((target) => known.has(target, bucket.owner)) : [];
   return targets.length ? { origin: { ...request, events, targets } } : {};
 }

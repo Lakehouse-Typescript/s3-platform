@@ -20,6 +20,7 @@ export async function deleteObjects(context: RequestContext): Promise<void> {
   if (!nodes.length || nodes.length > 1000) {
     throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema');
   }
+  context.matchingBudget.extend(nodes.length * 10_000);
   const origin = context.origin(bucket, 'ObjectRemoved');
   const items = await Promise.all(nodes.map(async (node): Promise<Item> => {
     const key = childText(node, 'Key', true);

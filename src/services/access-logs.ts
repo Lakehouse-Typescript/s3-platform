@@ -32,6 +32,8 @@ function operationName({ operation, method }: RequestRecord): string {
 }
 
 const quoted = (value: string | undefined) => value === undefined ? '"-"' : `"${value.replace(/["\\\u0000-\u001F]/gu, (character) => '\\x' + character.charCodeAt(0).toString(16).padStart(2, '0'))}"`;
+/** Fields without quotation marks end at a space and lines at a line break, so nothing that came from a client may have either. */
+const plain = (value: string) => value.replace(/[^\x21-\x7E]|"/gu, (character) => encodeURIComponent(character.isWellFormed() ? character : '\uFFFD'));
 const encodedKey = (key: string) => key.split('/').map((part) => encodeURIComponent(encodeURIComponent(part))).join('/');
 const two = (value: number) => String(value).padStart(2, '0');
 
@@ -42,12 +44,12 @@ export function accessLogLine(record: RequestRecord, operation = operationName(r
   const { principal } = record;
   const requester = !principal ? '-' : principal.type === 'root' ? principal.account!.canonicalId : principal.arn;
   return [
-    record.bucketOwner ?? '-', record.bucket ?? '-', time, record.remoteAddress || '-', requester, record.requestId, operation,
+    record.bucketOwner ?? '-', plain(record.bucket ?? '-'), time, plain(record.remoteAddress || '-'), plain(requester), record.requestId, operation,
     record.key === undefined ? '-' : encodedKey(record.key), quoted(`${record.method} ${record.target} HTTP/1.1`), record.status, record.errorCode ?? '-',
     record.bytesSent || '-', record.objectSize ?? '-', Math.round(record.durationMs), Math.round(record.turnaroundMs) || '-', quoted(record.referer),
-    quoted(record.userAgent), record.versionId === undefined || record.versionId === 'null' ? '-' : record.versionId, record.hostId,
+    quoted(record.userAgent), record.versionId === undefined || record.versionId === 'null' ? '-' : plain(record.versionId), record.hostId,
     record.signatureVersion === undefined ? '-' : record.signatureVersion === 'AWS' ? 'SigV2' : 'SigV4', record.cipher ?? '-',
-    record.authenticationType === undefined ? '-' : record.authenticationType === 'REST-HEADER' ? 'AuthHeader' : 'QueryString', record.host ?? '-',
+    record.authenticationType === undefined ? '-' : record.authenticationType === 'REST-HEADER' ? 'AuthHeader' : 'QueryString', plain(record.host ?? '-'),
     record.tlsVersion ?? '-', '-', record.aclRequired ? 'Yes' : '-',
   ].join(' ') + '\n';
 }

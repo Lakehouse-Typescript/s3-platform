@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { aclAllows, allUsers, authenticatedUsers, cannedAcl, isPublicAcl } from '../dist/iam/acl.js';
-import { compileArn, compilePattern, expandPattern, matchesArn, matchesPattern, overlaps } from '../dist/iam/pattern.js';
+import { compileArn, compilePattern, expandPattern, MatchingBudget, matchesArn, matchesPattern, overlaps } from '../dist/iam/pattern.js';
 import { evaluatePolicies, isPublicPolicy, normalizeAddress, parsePolicy } from '../dist/iam/policy.js';
 import { accountDirectory, anonymous, rootPrincipal } from '../dist/iam/principal.js';
 import { createAccount, createStaticAuthenticator, grantStatements } from '../dist/iam/static.js';
@@ -38,10 +38,22 @@ test('variables cost no more time than other text', () => {
   }
   assert.ok(performance.now() - started < 500);
   // A colon in a variable does not end a part of an ARN, and one in a value always does.
-  const matches = (pattern, value) => matchesArn(compileArn(pattern, true), value, (name) => ({ 'aws:username': 'ana' })[name]);
+  const matches = (pattern, value) => matchesArn(compileArn(pattern, true), value, (name) => ({ 'aws:username': 'ana' })[name], new MatchingBudget());
   assert.ok(matches("arn:aws:iam::${aws:x, '1:2'}:user/${aws:username}", 'arn:aws:iam::1:2:user/ana') === false);
   assert.ok(matches("arn:aws:iam::${aws:x, '1'}:user/${aws:username}", 'arn:aws:iam::1:user/ana'));
   assert.ok(matches('arn:aws:s3:::*', 'arn:aws:s3:::${a:b}') && !matches('arn:aws:*:::x', 'arn:aws:${a:b}:::x'));
+});
+
+test('a policy that takes too much work refuses the request', () => {
+  const slow = (Condition) => evaluate(allowing(Condition), { keys: { 'aws:useragent': 'a'.repeat(60_000) } });
+  const started = performance.now();
+  assert.throws(() => slow({ StringLike: { 'aws:UserAgent': '*' + 'a'.repeat(18_000) + 'b' } }), refused('AccessDenied', /too complex/u));
+  assert.throws(() => slow({ StringLike: { 'aws:UserAgent': Array.from({ length: 1000 }, (_, index) => `*${index}b`) } }), refused('AccessDenied', /too complex/u));
+  // More text than there is to compare with cannot match, so it is not even put together.
+  assert.equal(slow({ StringLike: { 'aws:PrincipalArn': '${aws:UserAgent}'.repeat(1000) } }), 'none');
+  assert.equal(slow({ StringEquals: { 'aws:UserAgent': '${aws:UserAgent}'.repeat(1000) } }), 'none');
+  assert.equal(slow({ StringEquals: { 'aws:UserAgent': '${aws:UserAgent}' } }), 'allow');
+  assert.ok(performance.now() - started < 500);
 });
 
 test('policy variables are literal text', () => {
@@ -54,7 +66,8 @@ test('policy variables are literal text', () => {
   for (const [text, name, fallback] of [["${ aws:x ,'a, b' }", 'aws:x', 'a, b'], ['${aws:x, none}', 'aws:x, none'], ["${,''}", '', ''], ["${a, 'b'c'}", "a, 'b'c'"]]) {
     assert.deepEqual(compilePattern(text, { variables: true }).tokens, [{ name, ...(fallback === undefined ? {} : { fallback }) }]);
   }
-  assert.equal(expandPattern(compilePattern('${aws:username}-?*', { variables: true }), () => 'ana'), 'ana-?*');
+  assert.equal(expandPattern(compilePattern('${aws:username}-?*', { variables: true }), () => 'ana', 9, new MatchingBudget()), 'ana-?*');
+  assert.equal(expandPattern(compilePattern('${aws:username}-?*', { variables: true }), () => 'ana', 4, new MatchingBudget()), undefined);
   assert.equal(expandPattern(compilePattern('plain')), 'plain');
   // Policies from before 2012 have no variables.
   assert.equal(matchesPattern(compilePattern('${aws:username}'), '${aws:username}'), true);

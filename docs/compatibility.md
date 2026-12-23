@@ -84,7 +84,7 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 
 `SelectObjectContent` knows the SQL that AWS documents: `WHERE`, `LIMIT`, the aggregate functions, `CASE`, `CAST`, `LIKE`, `IN`, `BETWEEN`, and the functions for dates, strings and conditions. Every example of that documentation is a test. The readers are checked with files that PyArrow and Python write, in all encodings of Parquet, with lists, maps and structures in each other.
 
-Queries run in threads of their own, one at a time in each, on up to four threads or half of the cores. Up to 100 more wait for their turn, and then clients get `503 Busy`. A query ends when its client leaves.
+Queries run in threads of their own, one at a time in each, on up to four threads, as far as half of the cores and half of the memory go. A query can take about 1.3 GB, and fails with `OverMaxRecordSize` if it needs more. Accounts take turns. Up to 100 queries of an account wait, and 200 in all, and then clients get `503 Busy`. So does a query that has run for more than a minute while somebody of another account has waited for 30 seconds, if there is no other thread. A query ends when its client leaves.
 
 It differs from AWS in this:
 
@@ -113,6 +113,8 @@ It differs from AWS in this:
 - Metrics configurations count into the Prometheus metrics in place of CloudWatch. A deletion does not look at the tags of the object, so it does not count for a filter with tags.
 - TagResource, UntagResource and ListTagsForResource of S3 Control work for buckets. AWS clients put the account number in front of the host name for them, so `111111111111.s3.example.com` has to lead to the server too.
 - Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
+- A policy that takes very much work to evaluate, such as one with thousands of wildcards against a long header, refuses the request.
+- A preflight request can ask for up to 100 different headers.
 - Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. The access key for them needs the permissions of ordinary writes besides `s3:ReplicateObject` and its kind. A rule in the older form, without a filter, needs no priority and includes delete markers.
 - The root of an account may assume roles. AWS allows that only to users and other roles.
 - GetSessionToken allows sessions of up to 36 hours to the root of an account too, not just one hour.

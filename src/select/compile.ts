@@ -7,6 +7,8 @@ import { S3Error, type S3ErrorCode } from '../protocol/errors.js';
 
 const fail = (code: S3ErrorCode, message: string): never => { throw new S3Error(code, message); };
 
+const maximumTextLength = 16 * 1024 ** 2;
+
 type Evaluate<Row> = (row: Row) => Value;
 
 /** A compiled expression. */
@@ -242,7 +244,11 @@ class Compiler<Row> {
         const [left, right] = values([expression.left, expression.right]);
         return { evaluate: (row) => {
           const [a, b] = [left!(row), right!(row)];
-          return isNothing(a) || isNothing(b) ? null : text(a, '||') + text(b, '||');
+          if (isNothing(a) || isNothing(b)) return null;
+          const [first, second] = [text(a, '||'), text(b, '||')];
+          // A short expression can add a long text to itself many times.
+          if (first.length + second.length > maximumTextLength) return fail('OverMaxRecordSize', 'A text in the query is longer than 16 MB.');
+          return first + second;
         } };
       }
       case 'compare': return { evaluate: comparison(inner(expression.left), inner(expression.right), expression.operator) };

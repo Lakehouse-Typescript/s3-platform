@@ -102,8 +102,8 @@ export function readDeltaLengths(page: PageBytes, limit: number): Buffer[] {
   return readDeltas(page, limit).map((length) => page.take(Number(length)));
 }
 
-/** Texts that begin like the one before them. */
-export function readDeltaTexts(page: PageBytes, limit: number): Buffer[] {
+/** Texts that begin like the one before them. Together they can be far longer than the page, so each one is announced. */
+export function readDeltaTexts(page: PageBytes, limit: number, announce: (bytes: number) => void): Buffer[] {
   const prefixes = readDeltas(page, limit);
   const suffixes = readDeltaLengths(page, limit);
   if (prefixes.length !== suffixes.length) throw new RangeError('A page has texts without an end');
@@ -111,6 +111,7 @@ export function readDeltaTexts(page: PageBytes, limit: number): Buffer[] {
   return suffixes.map((suffix, index) => {
     const shared = Number(prefixes[index]);
     if (shared < 0 || shared > previous.length) throw new RangeError('A text begins like one that is shorter');
+    announce(shared + suffix.length);
     previous = shared ? Buffer.concat([previous.subarray(0, shared), suffix]) : Buffer.from(suffix);
     return previous;
   });

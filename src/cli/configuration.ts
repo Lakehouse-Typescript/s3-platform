@@ -160,26 +160,33 @@ async function loadTargets<T extends object>(
   return value as Readonly<Record<string, T>>;
 }
 
-export function loadEventTargets(options: CommandOptions): Promise<Readonly<Record<string, EventTarget>> | undefined> {
-  return loadTargets<EventTarget>(options.text('event-targets-file'), 'event targets', ['url'], ['headers']);
-}
-
-export async function loadReplicationTargets(
-  options: CommandOptions, { accounts, accountsInUse }: StaticAuthenticator,
-): Promise<Readonly<Record<string, ReplicationTarget>> | undefined> {
-  const targets = await loadTargets<ReplicationTarget>(
-    options.text('replication-targets-file'), 'replication targets', ['endpoint', 'accessKeyId', 'secretAccessKey'], ['region', 'bucket', 'accounts', 'sessionToken']);
+/** Finds the accounts that may use each target. With several accounts on a server, a target has to name them. */
+function withAccounts<T extends { readonly accounts?: readonly string[] }>(
+  targets: Readonly<Record<string, T>> | undefined, name: string, { accounts, accountsInUse }: StaticAuthenticator,
+): Readonly<Record<string, T>> | undefined {
   return targets && Object.fromEntries(Object.entries(targets).map(([arn, target]) => {
-    // Otherwise each account could write to the buckets of the others there, with the key in the file.
-    if (!target.accounts && accountsInUse.length > 1) throw new Error(`Replication target ${arn} must list the accounts that may use it, since this server has several`);
-    if (target.accounts !== undefined && !Array.isArray(target.accounts)) throw new Error(`The accounts of replication target ${arn} must be a list`);
+    // Otherwise each account could use what the file gives to the others.
+    if (!target.accounts && accountsInUse.length > 1) throw new Error(`${name} target ${arn} must list the accounts that may use it, since this server has several`);
+    if (target.accounts !== undefined && !Array.isArray(target.accounts)) throw new Error(`The accounts of ${name.toLowerCase()} target ${arn} must be a list`);
     const names = target.accounts?.map((id) => {
       const account = accounts.byId(id) ?? accounts.byCanonicalId(id);
-      if (!account) throw new Error(`Replication target ${arn} names the unknown account ${JSON.stringify(id)}`);
+      if (!account) throw new Error(`${name} target ${arn} names the unknown account ${JSON.stringify(id)}`);
       return account.canonicalId;
     });
     return [arn, { ...target, ...(names ? { accounts: names } : {}) }];
   }));
+}
+
+export async function loadEventTargets(options: CommandOptions, authenticator: StaticAuthenticator): Promise<Readonly<Record<string, EventTarget>> | undefined> {
+  return withAccounts(await loadTargets<EventTarget>(options.text('event-targets-file'), 'event targets', ['url'], ['headers', 'accounts']), 'Event', authenticator);
+}
+
+export async function loadReplicationTargets(
+  options: CommandOptions, authenticator: StaticAuthenticator,
+): Promise<Readonly<Record<string, ReplicationTarget>> | undefined> {
+  const targets = await loadTargets<ReplicationTarget>(
+    options.text('replication-targets-file'), 'replication targets', ['endpoint', 'accessKeyId', 'secretAccessKey'], ['region', 'bucket', 'accounts', 'sessionToken']);
+  return withAccounts(targets, 'Replication', authenticator);
 }
 
 /** Everything the request handler needs apart from the store and the identities. */

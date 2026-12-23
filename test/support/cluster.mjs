@@ -14,6 +14,7 @@ export const credentials = { accessKeyId: 'CLUSTERKEY', secretAccessKey: 'cluste
 /** Passes on connections from one node to another, until it is told not to. */
 class Wire {
   cut = false;
+  bytesPerSecond = undefined;
   sockets = new Set();
 
   async open(port) {
@@ -23,7 +24,12 @@ class Wire {
       for (const [from, to] of [[socket, other], [other, socket]]) {
         this.sockets.add(from);
         // Packets just get lost when a network fails: nobody hears that the connection has ended.
-        from.on('data', (data) => { if (!this.cut && !to.write(data)) { from.pause(); to.once('drain', () => from.resume()); } });
+        from.on('data', (data) => {
+          if (this.cut) return;
+          const full = !to.write(data);
+          if (this.bytesPerSecond) { from.pause(); setTimeout(() => from.resume(), data.length / this.bytesPerSecond * 1000); }
+          else if (full) { from.pause(); to.once('drain', () => from.resume()); }
+        });
         from.on('error', () => {}).on('close', () => { this.sockets.delete(from); if (!this.cut) to.destroy(); });
       }
     }).listen(0, '127.0.0.1');
@@ -83,6 +89,8 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
         if (!value) for (const socket of wire.sockets) socket.destroy();
       }
     },
+    /** Limits each connection between a node and the others. */
+    slow(name, bytesPerSecond) { for (const [pair, wire] of wires) if (pair.split(' ').includes(name)) wire.bytesPerSecond = bytesPerSecond; },
     /** The metrics of a node, by name with labels. */
     async metrics(name) {
       const response = await fetch(`http://127.0.0.1:${nodes.get(name).admin}/metrics`, { signal: AbortSignal.timeout(2000) });
@@ -136,7 +144,8 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
   };
   if (start) {
     for (const name of names) cluster.start(name);
-    await cluster.settled();
+    // Otherwise they would run for ever, and the test as well.
+    try { await cluster.settled(); } catch (error) { await cluster.stop(); throw error; }
   }
   return cluster;
 }

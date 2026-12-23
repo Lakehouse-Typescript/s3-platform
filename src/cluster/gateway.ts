@@ -7,6 +7,8 @@ import type { ClientConnection } from '../http/options.js';
 import { finishRequest, refuseRequest, type S3RequestHandler } from '../http/server.js';
 import { S3Error } from '../protocol/errors.js';
 
+/** After which a machine that has stopped in the middle of an answer counts as gone. */
+const silenceMs = 60_000;
 /** How long a request waits for somebody to lead. An election takes three to five seconds. */
 const patienceMs = 15_000;
 /** How long changes that are under way may hold up a node that wants to stop. New ones wait meanwhile. */
@@ -15,6 +17,15 @@ const leavingMs = 3000;
 const elsewhereHeader = 'x-s3-platform-elsewhere';
 /** Headers for the connection between the client and this server only. */
 const connectionHeaders = new Set(['connection', 'keep-alive', 'proxy-connection', 'upgrade', clientHeader]);
+
+/** What the headers of a request that is passed on cannot say. */
+interface Origin {
+  readonly client: ClientConnection;
+  /** The client has not said how long the body is. Node.js then announces chunks for some methods, which S3 treats in another way. */
+  readonly unannounced?: boolean;
+  /** Node.js refuses to send this one without chunks. */
+  readonly trailer?: string;
+}
 
 const clients = new WeakMap<IncomingMessage, ClientConnection>();
 /** The connection of a client whose request came through another node. */
@@ -101,9 +112,12 @@ export class Gateway {
     request.on('error', () => {});
     response.on('error', () => {});
     try {
-      clients.set(request, JSON.parse(String(request.headers[clientHeader])) as ClientConnection);
-      delete request.headers[clientHeader];
-      request.rawHeaders = withoutHeaders(request.rawHeaders, new Set([clientHeader]));
+      const { client, unannounced = false, trailer } = JSON.parse(String(request.headers[clientHeader])) as Origin;
+      clients.set(request, client);
+      const added = [clientHeader, ...(unannounced ? ['transfer-encoding'] : [])];
+      for (const name of added) delete request.headers[name];
+      request.rawHeaders = withoutHeaders(request.rawHeaders, new Set(added));
+      if (trailer !== undefined) { request.headers.trailer = trailer; request.rawHeaders.push('Trailer', trailer); }
       if (await this.answerHere(request, response, expectsContinue)) return;
       response.writeHead(421, { [elsewhereHeader]: '1', connection: 'close' }).end();
     } catch (error) {
@@ -133,13 +147,23 @@ export class Gateway {
   private passOn(leader: string, request: IncomingMessage, response: ServerResponse, expectsContinue: boolean): Promise<'answered' | 'again'> {
     const { method = 'GET', headers } = request;
     const hasBody = headers['transfer-encoding'] !== undefined || Number(headers['content-length'] ?? 0) > 0;
-    const client = clientOf(request) ?? connectionOf(request);
+    const { trailer, 'transfer-encoding': chunks, 'content-length': length } = headers;
+    const plain = trailer !== undefined && chunks === undefined;
+    const origin: Origin = { client: clientOf(request) ?? connectionOf(request), ...(chunks === undefined && length === undefined ? { unannounced: true } : {}), ...(plain ? { trailer } : {}) };
     return new Promise((resolve) => {
       let [sent, consumed, settled] = [false, false, false];
-      const settle = (result: 'answered' | 'again') => { if (!settled) { settled = true; response.off('close', abandon); resolve(result); } };
+      const settle = (result: 'answered' | 'again') => { if (!settled) { settled = true; response.off('close', abandon); ignore(); resolve(result); } };
       const upstream = this.node.request(leader, {
-        method, path: request.url ?? '/', headers: [...withoutHeaders(request.rawHeaders, connectionHeaders), clientHeader, JSON.stringify(client)],
+        method, path: request.url ?? '/', headers: [...withoutHeaders(request.rawHeaders, plain ? new Set([...connectionHeaders, 'trailer']) : connectionHeaders), clientHeader, JSON.stringify(origin)],
       });
+      // A machine that is gone never answers. The connection to it does not break for a long time.
+      let timer: NodeJS.Timeout | undefined;
+      const lost = () => { upstream.destroy(new Error('The other server does not lead any more')); };
+      const unwatch = this.node.watch(({ leader: current }) => {
+        clearTimeout(timer);
+        if (current === undefined) timer = setTimeout(lost, patienceMs); else if (current !== leader) lost();
+      });
+      const ignore = () => { clearTimeout(timer); unwatch(); };
       const abandon = () => { upstream.destroy(); settle('answered'); };
       response.once('close', abandon);
       const pipe = () => { consumed = true; request.pipe(upstream); };
@@ -159,6 +183,9 @@ export class Gateway {
         settle('answered');
       });
       upstream.once('response', (incoming) => {
+        ignore();
+        // Nor does it end an answer that it has begun. Long work sends something from time to time, but a slow client can hold everything up.
+        upstream.setTimeout(silenceMs, () => { if (!response.writableNeedDrain) upstream.destroy(new Error('The other server has stopped sending')); });
         if (incoming.headers[elsewhereHeader] !== undefined) {
           incoming.resume();
           request.unpipe(upstream);

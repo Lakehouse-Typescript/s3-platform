@@ -172,13 +172,16 @@ export class Transport {
   private readonly links = new Map<string, Link>();
   private readonly agent: Agent;
   private readonly key: Buffer;
+  private readonly security: ConnectionOptions;
   private readonly sockets = new Set<Socket>();
 
   constructor(private readonly configuration: ClusterConfiguration, private readonly handlers: Handlers) {
     this.key = Buffer.from(hkdfSync('sha256', configuration.secret, '', 's3-platform cluster', 32));
-    this.agent = new Agent({ keepAlive: true, maxFreeSockets: 32, scheduling: 'lifo', maxCachedSessions: 0 });
+    this.security = { ciphers, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', checkServerIdentity: () => undefined, pskCallback: () => ({ psk: this.key, identity }) };
+    // Options of a request that are functions would keep it from using a connection of an earlier one.
+    this.agent = new Agent({ keepAlive: true, maxFreeSockets: 32, scheduling: 'lifo', maxCachedSessions: 0, ...this.security });
     this.server = createServer({
-      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true, keepAliveInitialDelay: quietMs,
+      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, requireHostHeader: false, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true, keepAliveInitialDelay: quietMs,
     });
     // An upload may stand still for as long as its client likes.
     Object.assign(this.server, { requestTimeout: 0, headersTimeout: 60_000, keepAliveTimeout: 65_000 });
@@ -238,9 +241,8 @@ export class Transport {
   request(node: string, options: RequestOptions & { readonly headers?: OutgoingHttpHeaders | readonly string[] }) {
     const { host, port } = splitAddress(this.configuration.nodes[node]!);
     const own = { 'x-node': this.configuration.name };
-    const security: ConnectionOptions = { ciphers, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', checkServerIdentity: () => undefined, pskCallback: () => ({ psk: this.key, identity }) };
     const request = httpsRequest({
-      agent: this.agent, ...options, host, port, ...security,
+      agent: this.agent, ...options, host, port, ...(options.agent === false ? this.security : {}),
       headers: Array.isArray(options.headers) ? options.headers as string[] : { ...own, ...options.headers as OutgoingHttpHeaders },
     });
     // A machine that is gone does not even refuse connections.

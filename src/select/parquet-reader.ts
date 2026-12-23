@@ -136,11 +136,11 @@ function decompress(bytes: Buffer, codec: number, size: number): Buffer {
   if (size < 0 || size > maximumGroupBytes) return damaged('a page is too large');
   const options = { maxOutputLength: Math.max(size, 1) };
   let result: Buffer | undefined;
+  if (codec !== 0 && size === 0) return Buffer.alloc(0);
   switch (codec) {
     case 0: result = bytes; break;
     case 1: result = unsnappy(bytes, size); break;
     case 2: case 4: case 6:
-      if (size === 0) return Buffer.alloc(0);
       try { result = codec === 2 ? gunzipSync(bytes, options) : codec === 4 ? brotliDecompressSync(bytes, options) : zstdDecompressSync(bytes, options); }
       catch { return damaged('a page cannot be decompressed'); }
       break;

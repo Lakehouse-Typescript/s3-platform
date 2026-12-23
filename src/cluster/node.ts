@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { open, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { FileCopy, RemoteSource } from './file-copies.js';
+import { FileCopy, heldHeader, RemoteSource } from './file-copies.js';
 import { termInstance, type ClusterArgs, type ClusterCommand, type ClusterNotice, type ClusterOperation, type ClusterResult, type ClusterStatus, type NodeState } from './protocol.js';
 import type { Role } from './raft.js';
 import { Transport, type ClusterConfiguration } from './transport.js';
@@ -108,6 +109,8 @@ export class ClusterNode implements FileCopies {
   private forwarded: Pick<S3RequestHandler, 'checkContinue'> & ((request: IncomingMessage, response: ServerResponse) => void) | undefined;
   /** Files that are arriving right now. */
   private readonly arriving = new Map<string, { readonly term: number; readonly abort: AbortController; readonly done: Promise<unknown> }>();
+  /** Files that other nodes are reading. */
+  private readonly held = new Map<string, FileHandle>();
   private readonly closing = new AbortController();
   private readonly holds = new Set<NodeJS.Timeout>();
   private installing = false;
@@ -330,11 +333,27 @@ export class ClusterNode implements FileCopies {
       await this.options.writer.call('release', { file }, Number(url.searchParams.get('term')));
       response.end();
       this.options.onGarbage();
-    } else await this.sendFile(file, request, response);
+    } else if (url.searchParams.has('hold')) await this.holdFile(file, response);
+    else await this.sendFile(file, request, response, url.searchParams.get('held'));
   }
 
-  private async sendFile(file: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  /** Keeps a file open while another node reads it, since the object can be deleted meanwhile. */
+  private async holdFile(file: string, response: ServerResponse): Promise<void> {
     const handle = await open(this.options.files().path(file), 'r');
+    const id = randomUUID();
+    this.held.set(id, handle);
+    try {
+      if (response.destroyed) return;
+      const closed = once(response, 'close');
+      response.writeHead(200, { [heldHeader]: id }).flushHeaders();
+      await closed;
+    } finally { this.held.delete(id); await handle.close(); }
+  }
+
+  private async sendFile(file: string, request: IncomingMessage, response: ServerResponse, held: string | null): Promise<void> {
+    const known = held === null ? undefined : this.held.get(held);
+    if (held !== null && !known) { response.writeHead(404).end(); return; }
+    const handle = known ?? await open(this.options.files().path(file), 'r');
     try {
       const { size } = await handle.stat();
       const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? '');
@@ -343,7 +362,7 @@ export class ClusterNode implements FileCopies {
       response.writeHead(range ? 206 : 200, { 'content-length': end - start });
       if (request.method === 'HEAD' || start === end) response.end();
       else await pipeline(handle.createReadStream({ start, end: end - 1, autoClose: false, highWaterMark: 512 * 1024 }), response);
-    } finally { await handle.close(); }
+    } finally { if (!known) await handle.close(); }
   }
 
   /** Stores a file that the leader sends while its client uploads it. */
@@ -426,7 +445,7 @@ export class ClusterNode implements FileCopies {
   }
 
   private async holder(file: string): Promise<{ node: string; size: number } | undefined> {
-    for (const node of [...this.peers].sort((a, b) => Number(b === this.leader) - Number(a === this.leader))) {
+    for (const node of this.holders()) {
       try {
         const response = await this.transport.ask(node, `/files/${file}`, { method: 'HEAD', timeoutMs: 3000 });
         response.resume();
@@ -437,9 +456,23 @@ export class ClusterNode implements FileCopies {
   }
 
   async source(file: string): Promise<BlobSource | undefined> {
-    const holder = await this.holder(file);
-    return holder && new RemoteSource(this.transport, holder.node, file);
+    // If the node does not wait for it, the object has just been replaced, or the file has just arrived.
+    if (!this.options.missing.has(file)) return;
+    let failure: unknown;
+    for (const node of this.holders()) {
+      try {
+        const source = await RemoteSource.open(this.transport, node, file);
+        if (source) return source;
+      } catch (error) { failure = error; }
+    }
+    if (failure !== undefined && this.options.missing.has(file)) throw new S3Error('ServiceUnavailable', 'No server of the cluster can send the data right now. Please try again.', { cause: failure });
+    // All others have deleted it. This node will learn why in a moment.
+    await sleep(50);
+    return;
   }
+
+  /** The others, the one that leads first. */
+  private holders(): string[] { return [...this.peers].sort((a, b) => Number(b === this.leader) - Number(a === this.leader)); }
 
   async forget(file: string): Promise<void> {
     const arriving = this.arriving.get(file);

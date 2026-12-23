@@ -297,7 +297,7 @@ class RecordSender {
   }
 
   private warn(lost: boolean): void {
-    if (lost && !this.lost) report(new Error('Some lines of access logs are lost, because no node takes them'));
+    if (lost && !this.lost) report(new Error('Some lines of access logs are lost, because no node takes them in time'));
     this.lost = lost;
   }
 
@@ -305,7 +305,9 @@ class RecordSender {
     if (record.bucket === undefined) return;
     void findBucket(this.store, record.bucket).then((bucket) => {
       if (!bucket?.configuration.logging) return;
-      const text = JSON.stringify(record);
+      // The policies of a user can be long, and no line has them.
+      const { principal, ...rest } = record;
+      const text = JSON.stringify({ ...rest, ...(principal ? { principal: { type: principal.type, arn: principal.arn, ...(principal.account ? { account: { canonicalId: principal.account.canonicalId } } : {}) } } : {}) });
       if (this.bytes + text.length > maximumRecordBytes) { this.warn(true); return; }
       this.waiting.push(text);
       this.bytes += text.length;

@@ -262,6 +262,11 @@ test('small Parquet files cannot claim much memory or time', async () => {
   const one = Buffer.from([1, 0, 0, 0]);
   assert.equal(await run('SELECT c0 FROM S3Object', parquetFile(1, [{ type: 1, pages: page(1, one), values: 1 }])), '1\n');
 
+  // A page with nothing but nulls has no data that could be compressed.
+  const nulls = runs([3, 0]).subarray(4);
+  const empty = Buffer.concat([structure({ 1: integer(3), 2: integer(nulls.length), 3: integer(nulls.length), 8: structure({ 1: integer(3), 2: integer(3), 3: integer(3), 4: integer(0), 5: integer(nulls.length), 6: integer(0) }) }).bytes, nulls]);
+  for (const codec of [0, 1, 2, 6]) assert.equal(await run('SELECT COUNT(*), COUNT(s.c0) FROM S3Object s', parquetFile(3, [{ type: 1, repetition: 1, codec, pages: empty, values: 3 }])), '3,0\n');
+
   // A query that takes long fails after its answer has begun, so there is not always a status.
   // More rows than there are values, and more values than pages could hold.
   for (const values of [0, 1, 2 ** 50]) await assert.rejects(run('SELECT COUNT(*) FROM S3Object', parquetFile(2 ** 50, [{ type: 1, pages: page(1, one), values }])), { name: 'ParquetParsingError' });

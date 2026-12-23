@@ -1,4 +1,5 @@
 // Runs a real server on a random port, with a few accounts and users to test access with.
+import { randomInt } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -111,12 +112,16 @@ export async function eventually(check, timeout = 10_000) {
   }
 }
 
-/** A port that nobody listens on. */
+const given = new Set();
+
+/** A port that nobody listens on, and that is not among those the system gives to connections. */
 export async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address();
-  server.close();
-  await once(server, 'close');
-  return port;
+  for (;;) {
+    const port = randomInt(15_000, 32_000);
+    if (given.has(port)) continue;
+    given.add(port);
+    const server = createServer();
+    const free = await new Promise((resolve) => { server.once('error', () => resolve(false)).listen(port, '127.0.0.1', () => { server.close(() => resolve(true)); }); });
+    if (free) return port;
+  }
 }

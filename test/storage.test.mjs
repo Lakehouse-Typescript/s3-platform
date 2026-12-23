@@ -379,6 +379,28 @@ test('verification checks the parts of an object whose checksum is made of their
   assert.deepEqual((await other.verify()).damaged, []);
 });
 
+test('verification does not take a new object for a damaged old one', async (t) => {
+  const other = await FileObjectStore.open({ directory: join(root, 'verify-live'), onError });
+  t.after(() => other.close());
+  await other.createBucket({ name: 'verify', owner: 'owner' });
+  const upload = async () => {
+    const { uploadId } = await other.createUpload({ ...plain, bucket: 'verify', key: 'key', initiator: 'owner', checksumAlgorithm: 'sha256', checksumType: 'COMPOSITE' });
+    const address = { bucket: 'verify', key: 'key', uploadId };
+    await other.completeUpload({ ...address, parts: [await other.putPart(address, 1, objectBody(randomBytes(1000), ['sha256']))] });
+  };
+  await upload();
+  const open = other.openObject.bind(other);
+  let changes = 0;
+  other.openObject = async (address) => {
+    if (changes === 0) { changes++; await upload(); }
+    const opened = await open(address);
+    if (changes === 1) { changes++; await upload(); }
+    return opened;
+  };
+  assert.deepEqual((await other.verify()).damaged, []);
+  assert.equal(changes, 2);
+});
+
 test('a multipart object that cannot be opened leaves no open files', async (t) => {
   const other = await FileObjectStore.open({ directory: join(root, 'broken-parts'), onError });
   t.after(() => other.close());

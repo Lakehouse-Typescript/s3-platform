@@ -99,7 +99,6 @@ export class LifecycleWorker {
     });
     for (;;) {
       const page = await this.options.store.listVersions({ bucket: bucket.name, limit: 1000, ...marker });
-      await this.confirm(bucket);
       const versions = page.entries.flatMap(({ item }) => item ? [item] : []);
       for (let index = 0; index < versions.length; index += 1) {
         const version = versions[index]!;
@@ -158,6 +157,7 @@ export class LifecycleWorker {
     }
     const storageClass = temperature[target];
     if (storageClass === undefined || storageClass === version.storageClass) return;
+    await this.confirm(bucket);
     const origin = changeOrigin(bucket, this.options.eventTargets, ['LifecycleTransition']);
     try { await this.options.store.updateObject({ bucket: bucket.name, key: version.key, versionId: version.versionId }, { storageClass }, origin); }
     catch (error) {
@@ -188,11 +188,11 @@ export class LifecycleWorker {
     let marker: { keyMarker?: string; uploadIdMarker?: string } = {};
     for (;;) {
       const page = await this.options.store.listUploads({ bucket: bucket.name, limit: 1000, ...marker });
-      await this.confirm(bucket);
       const uploads = page.entries.flatMap(({ item }) => item ? [item] : []);
       for (const { key, uploadId, initiatedAt } of uploads) {
         const expiration = uploadExpiration(configuration, { key, initiatedAt }, this.options.dayMs);
         if (!expiration || expiration.at > now) continue;
+        await this.confirm(bucket);
         try { await this.options.store.abortUpload({ bucket: bucket.name, key, uploadId }); report.abortedUploads += 1; }
         catch (error) { if (!(error instanceof S3Error && error.code === 'NoSuchUpload')) throw error; }
       }

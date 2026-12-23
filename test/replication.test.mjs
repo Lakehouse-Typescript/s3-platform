@@ -375,6 +375,22 @@ test('versions that seem to be a problem of the destination do not hold up the o
   await settled(one);
 });
 
+test('many versions of one object do not hold up the others', async (t) => {
+  const [one, two] = await sites(t);
+  const [source, target] = [await one.versioned(), await two.versioned()];
+  let release;
+  const released = new Promise((resolve) => { release = resolve; });
+  const gate = await gateway(t, two, async ({ request, answer }) => { if (!answer && request.url.includes('hot')) await released; return false; });
+  one.replicateTo({ [arn(target)]: gate });
+  await one.replicate(source, rule(target));
+  await Promise.all(Array.from({ length: 1100 }, () => one.put(source, 'hot', 'x')));
+  await one.put(source, 'other', 'x');
+  await eventually(async () => assert.equal(await one.status(source, 'other'), 'COMPLETED'));
+  release();
+  await eventually(async () => assert.equal(one.replicator.progress()[0].waiting, 0), 30_000);
+  await same(one, source, two, target);
+});
+
 test('an upload that is under way when the service stops does not stay at the destination', async (t) => {
   const [one, two] = await sites(t);
   const [source, target] = [await one.versioned(), await two.versioned()];

@@ -1,4 +1,4 @@
-import type { ClientRequest } from 'node:http';
+import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { BlobSource } from '../storage/blob-files.js';
 import { S3Error } from '../protocol/errors.js';
 import type { Transport } from './transport.js';
@@ -10,6 +10,10 @@ const enough = 4 * 1024 ** 2;
 const stalledMs = 10_000;
 /** Flushing a large file can take a while. */
 const flushMs = 60_000;
+/** For the pieces in which a file is read. */
+const readMs = 15_000;
+/** The number of a file that a node keeps open for another one. */
+export const heldHeader = 'x-held';
 
 const unavailable = (cause?: Error) => new S3Error('ServiceUnavailable', 'Too few servers of the cluster can store the data right now. Please try again.', cause ? { cause } : {});
 
@@ -93,12 +97,29 @@ export class FileCopy {
   }
 }
 
-/** Reads a file that this node does not have yet from another one. */
+/** Reads a file that this node does not have yet from another one, which keeps it open for as long. */
 export class RemoteSource implements BlobSource {
-  constructor(private readonly transport: Transport, private readonly node: string, private readonly file: string) {}
+  private constructor(private readonly transport: Transport, private readonly node: string, private readonly path: string, private readonly holding: IncomingMessage) {}
+
+  /** Gives nothing if the other node does not have the file. */
+  static async open(transport: Transport, node: string, file: string): Promise<RemoteSource | undefined> {
+    const holding = await transport.ask(node, `/files/${file}?hold=1`, { timeoutMs: 3000 });
+    if (holding.statusCode === 200) {
+      holding.on('error', () => {}).resume();
+      return new RemoteSource(transport, node, `/files/${file}?held=${String(holding.headers[heldHeader])}`, holding);
+    }
+    holding.resume();
+    if (holding.statusCode === 404) return;
+    throw new Error(`${node} answers with ${holding.statusCode}`);
+  }
 
   async read(position: number, length: number): Promise<Uint8Array> {
-    const response = await this.transport.ask(this.node, `/files/${this.file}`, { headers: { range: `bytes=${position}-${position + length - 1}` } });
+    const response = await this.transport.ask(this.node, this.path, { headers: { range: `bytes=${position}-${position + length - 1}` } });
+    const timer = setTimeout(() => { response.destroy(new Error('The other node has stopped sending')); }, readMs);
+    try { return await this.collect(response, length); } finally { clearTimeout(timer); }
+  }
+
+  private async collect(response: IncomingMessage, length: number): Promise<Uint8Array> {
     const bytes = Buffer.allocUnsafe(length);
     let filled = 0;
     for await (const chunk of response as AsyncIterable<Buffer>) {
@@ -109,5 +130,5 @@ export class RemoteSource implements BlobSource {
     return bytes;
   }
 
-  close(): Promise<void> { return Promise.resolve(); }
+  close(): Promise<void> { this.holding.destroy(); return Promise.resolve(); }
 }

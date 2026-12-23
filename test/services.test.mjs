@@ -161,6 +161,28 @@ test('lifecycle rules that are taken back have no effect any more, also during a
   }
 });
 
+test('changes of lifecycle rules count at once, not after a page', async () => {
+  const owner = s3.accounts.byId(users.owner.account).canonicalId;
+  for (const [method, rule] of [['updateObject', { Transitions: [{ Days: 1, StorageClass: 'GLACIER' }] }], ['abortUpload', { AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 } }]]) {
+    const Bucket = await s3.bucket();
+    for (let index = 0; index < 5; index++) {
+      await s3.put(Bucket, `${index}`, 'x');
+      await s3.store.createUpload({ bucket: Bucket, key: `${index}`, owner, initiator: owner });
+    }
+    await lifecycle(Bucket, rule);
+    let done = 0;
+    const store = new Proxy(s3.store, { get: (target, name) => name === method ? async (input, ...rest) => {
+      const result = await target[name](input, ...rest);
+      if (input.bucket === Bucket && ++done === 2) await s3.run('DeleteBucketLifecycle', { Bucket });
+      return result;
+    } : typeof target[name] === 'function' ? target[name].bind(target) : target[name] });
+    const worker = new LifecycleWorker({ store, onError: (error) => { throw error; } });
+    await worker.run(Date.now() + 3 * day);
+    await worker.stop();
+    assert.equal(done, 2, method);
+  }
+});
+
 test('lifecycle rules can wait very long, but not longer than times can be written', async () => {
   const Bucket = await s3.bucket();
   await lifecycle(Bucket, { Expiration: { Days: 2 ** 31 - 1 }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 ** 31 - 1 } });

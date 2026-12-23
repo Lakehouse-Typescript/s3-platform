@@ -3,6 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import * as sdk from '@aws-sdk/client-s3';
 import { startCluster } from './support/cluster.mjs';
 import { eventually, fails, tick } from './support/server.mjs';
 
@@ -71,6 +72,8 @@ test('a cluster goes on without any one of its nodes, and that catches up', asyn
   t.after(() => cluster.stop());
   const { run } = cluster;
   await run('node1', 'CreateBucket', { Bucket: 'lasting' });
+  // Nobody can tell what became of a request that was on its way to a node when that was killed. Clients send it again.
+  const insist = (name, command) => cluster.client(name, { maxAttempts: 3 }).send(command);
   const expected = new Map();
   for (let round = 0; round < 4; round++) {
     const leader = await cluster.leader();
@@ -79,10 +82,10 @@ test('a cluster goes on without any one of its nodes, and that catches up', asyn
     await cluster.kill(gone);
     for (let index = 0; index < 6; index++) {
       const [Key, Body] = [`round${round}-${index}`, randomBytes(index % 2 ? 100 : 700_000)];
-      await run(rest[index % 2], 'PutObject', { Bucket: 'lasting', Key, Body });
+      await insist(rest[index % 2], new sdk.PutObjectCommand({ Bucket: 'lasting', Key, Body }));
       expected.set(Key, md5(Body));
     }
-    if (round > 0) { await run(rest[0], 'DeleteObject', { Bucket: 'lasting', Key: `round${round - 1}-0` }); expected.delete(`round${round - 1}-0`); }
+    if (round > 0) { await insist(rest[0], new sdk.DeleteObjectCommand({ Bucket: 'lasting', Key: `round${round - 1}-0` })); expected.delete(`round${round - 1}-0`); }
     // The second one comes back with an empty disk.
     if (round === 1 || round === 2) await cluster.wipe(gone);
     cluster.start(gone);

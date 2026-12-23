@@ -263,6 +263,96 @@ test('nodes do not wait for files from a leader that has gone silent', async (t)
   assert.ok(performance.now() - started < 5000);
 });
 
+test('nobody waits for a leader whose machine is gone', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const { names } = cluster;
+  await cluster.run('node1', 'CreateBucket', { Bucket: 'gone' });
+  const leader = await cluster.leader();
+  const others = names.filter((name) => name !== leader);
+  const client = cluster.client(others[0], { requestHandler: { httpAgent: { maxSockets: 100 } } });
+  let [stopping, longest, written] = [false, 0, 0];
+  const workers = Array.from({ length: 30 }, async (_, id) => {
+    for (let count = 0; !stopping; count++) {
+      const started = performance.now();
+      const command = count % 3 ? new sdk.PutObjectCommand({ Bucket: 'gone', Key: `${id}`, Body: 'x' }) : new sdk.DeleteObjectCommand({ Bucket: 'gone', Key: `${id}` });
+      await client.send(command, { abortSignal: AbortSignal.timeout(30_000) }).then(() => { written++; }, ({ name }) => assert.equal(name, 'ServiceUnavailable'));
+      longest = Math.max(longest, performance.now() - started);
+    }
+  });
+  await tick(1000);
+  cluster.cut(leader);
+  await cluster.leader(others);
+  const before = written;
+  await eventually(() => assert.ok(written > before + 30));
+  stopping = true;
+  await Promise.all(workers);
+  assert.ok(longest < 16_000, `${longest}`);
+});
+
+test('a node reads on from another one when the object is deleted, before it has the file itself', async (t) => {
+  const cluster = await startCluster({ args: ['--request-log'] });
+  t.after(() => cluster.stop());
+  const { run, names, nodes } = cluster;
+  await run('node1', 'CreateBucket', { Bucket: 'late' });
+  const leader = await cluster.leader();
+  const late = names.find((name) => name !== leader);
+  await cluster.kill(late);
+  const objects = Array.from({ length: 10 }, (_, index) => ({ Key: `${index}`, Body: randomBytes(4_000_000) }));
+  for (const { Key, Body } of objects) await run(leader, 'PutObject', { Bucket: 'late', Key, Body });
+  cluster.slow(late, 1e6);
+  cluster.start(late);
+  await eventually(async () => assert.ok((await cluster.metrics(late)).s3_cluster_missing_files > 5));
+  const answered = (operation) => nodes.get(late).output.split(`"operation":"${operation}"`).length - 1;
+  // At first it leaves the questions to the node that leads.
+  await eventually(async () => {
+    await run(late, 'HeadObject', { Bucket: 'late', Key: '0' });
+    assert.ok(answered('HeadObject'));
+  });
+  const reads = await Promise.all(objects.map(async ({ Key }) => {
+    const pieces = (await run(late, 'GetObject', { Bucket: 'late', Key })).Body[Symbol.asyncIterator]();
+    return { pieces, chunks: [(await pieces.next()).value] };
+  }));
+  assert.ok((await cluster.metrics(late)).s3_cluster_missing_files > 3);
+  await run(leader, 'DeleteObjects', { Bucket: 'late', Delete: { Objects: objects.map(({ Key }) => ({ Key })) } });
+  const files = async (name) => {
+    const root = join(nodes.get(name).directory, 'blobs');
+    return (await Promise.all((await readdir(root)).map((folder) => readdir(join(root, folder)).catch(() => [])))).flat().length;
+  };
+  await eventually(async () => { for (const name of names) assert.equal(await files(name), 0, name); }, 20_000);
+  cluster.slow(late, undefined);
+  for (const [index, { pieces, chunks }] of reads.entries()) {
+    for (let piece = await pieces.next(); !piece.done; piece = await pieces.next()) chunks.push(piece.value);
+    assert.ok(Buffer.concat(chunks).equals(objects[index].Body));
+  }
+  await eventually(() => assert.equal(answered('GetObject'), objects.length));
+  await cluster.settled();
+});
+
+test('requests mean the same at every node, also unusual ones', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const { run, names, nodes } = cluster;
+  await run('node1', 'CreateBucket', { Bucket: 'odd' });
+  /** Sends the headers exactly as they are. */
+  const send = async (name, method, path, { version = '1.1', host = true, more = {}, body = '' } = {}) => {
+    const { headers: { host: signedHost, ...headers } } = sign({ method, path, headers: { host: 'somewhere' }, body, credentials });
+    const socket = connect(nodes.get(name).port, '127.0.0.1');
+    socket.on('error', () => {}).write(`${method} ${path} HTTP/${version}\r\n${Object.entries({ ...(host ? { host: signedHost } : {}), ...headers, connection: 'close', ...more }).map(([key, value]) => `${key}: ${value}\r\n`).join('')}\r\n${body}`);
+    let answer = '';
+    for await (const chunk of socket) answer += chunk;
+    return [Number(answer.split(' ')[1]), errorCode(answer)];
+  };
+  for (const name of names) {
+    await run(name, 'PutObject', { Bucket: 'odd', Key: 'key', Body: 'precious' });
+    // Without a length it is an error, and no order to empty the object.
+    assert.deepEqual(await send(name, 'PUT', '/odd/key'), [411, 'MissingContentLength'], name);
+    assert.equal(await text(await run(name, 'GetObject', { Bucket: 'odd', Key: 'key' })), 'precious');
+    assert.deepEqual(await send(name, 'PUT', '/odd/key', { more: { 'content-length': 1, trailer: 'x' }, body: 'y' }), [200, undefined], name);
+    assert.deepEqual(await send(name, 'PUT', '/odd/other', { version: '1.0', host: false, more: { 'content-length': 0 } }), [403, 'SignatureDoesNotMatch'], name);
+  }
+});
+
 test('bytes that are no request do not end up in the answer that is on its way', async (t) => {
   const cluster = await startCluster();
   t.after(() => cluster.stop());

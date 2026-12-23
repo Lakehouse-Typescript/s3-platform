@@ -186,8 +186,8 @@ export class MetadataReader {
 
   documentCount(kind: string): number { return Number(this.row('SELECT count(*) AS count FROM documents WHERE kind=?', kind)!.count); }
 
-  documents(kind: string, limit = -1): { name: string; value: string; revision: number }[] {
-    return this.rows('SELECT name,value,revision FROM documents WHERE kind=? ORDER BY name LIMIT ?', kind, limit)
+  documents(kind: string, limit = -1, after = ''): { name: string; value: string; revision: number }[] {
+    return this.rows('SELECT name,value,revision FROM documents WHERE kind=? AND name>? ORDER BY name LIMIT ?', kind, after, limit)
       .map((row) => ({ name: String(row.name), value: String(row.value), revision: Number(row.revision) }));
   }
 

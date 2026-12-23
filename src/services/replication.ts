@@ -291,10 +291,15 @@ export class Replicator extends QueueService implements ReplicationTargets {
   }
 
   protected async drain(target: string): Promise<void> {
-    const { store } = this.options;
-    const destination = this.destination(target)!;
     /** What is under way, by object. The versions of an object go one after the other. */
     const busy = new Map<string, Promise<void>>();
+    // Also after a failure, nobody else may begin before these have ended.
+    try { await this.work(target, busy); } finally { await Promise.all(busy.values()); }
+  }
+
+  private async work(target: string, busy: Map<string, Promise<void>>): Promise<void> {
+    const { store } = this.options;
+    const destination = this.destination(target)!;
     /** How often versions have failed while the destination answered. */
     const troubles = new Map<string, number>();
     /** Objects that take a break after a failure, and until when. */
@@ -327,12 +332,17 @@ export class Replicator extends QueueService implements ReplicationTargets {
       for (const name of this.due(target, windowSize)) await store.resumeReplication(target, name);
       for (const [object, until] of resting) if (until <= performance.now()) resting.delete(object);
       const lanes = new Map<string, { readonly name: string; readonly job: ReplicationJob }[]>();
-      for (const { name, value } of store.documents(jobKind(target), windowSize)) {
-        const job = { id: name, ...JSON.parse(value) as Partial<ReplicationJob> } as ReplicationJob;
-        const object = `${job.bucket}/${job.key}`;
-        if (busy.has(object) || resting.has(object)) continue;
-        const lane = lanes.get(object);
-        if (lane) lane.push({ name, job }); else lanes.set(object, [{ name, job }]);
+      // Any number of versions of one object can wait for their turn, before the first one of another object.
+      for (let after: string | undefined = ''; after !== undefined && !lanes.size;) {
+        const waiting = store.documents(jobKind(target), windowSize, after);
+        after = waiting.length < windowSize ? undefined : waiting.at(-1)!.name;
+        for (const { name, value } of waiting) {
+          const job = { id: name, ...JSON.parse(value) as Partial<ReplicationJob> } as ReplicationJob;
+          const object = `${job.bucket}/${job.key}`;
+          if (busy.has(object) || resting.has(object)) continue;
+          const lane = lanes.get(object);
+          if (lane) lane.push({ name, job }); else lanes.set(object, [{ name, job }]);
+        }
       }
       // Those that have failed before come last, or they would take all the turns.
       const trouble = (jobs: readonly { readonly name: string }[]) => troubles.get(jobs[0]!.name) ?? 0;
@@ -342,7 +352,7 @@ export class Replicator extends QueueService implements ReplicationTargets {
         const work = async () => { for (const { name, job } of jobs) if (!failure && !this.signal.aborted) await run(object, name, job); };
         busy.set(object, work().catch((error: unknown) => { failure ??= { error }; }).finally(() => { busy.delete(object); destination.slots.give(); }));
       }
-      if (this.signal.aborted) { await Promise.all(busy.values()); return; }
+      if (this.signal.aborted) return;
       if (failure) {
         failures = progress > reached ? 1 : failures + 1;
         reached = progress;

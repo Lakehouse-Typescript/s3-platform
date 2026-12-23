@@ -523,7 +523,7 @@ export class FileObjectStore implements ObjectStore {
   /** Made with the store, and the same for every process that uses it. */
   sessionSecret(): string { return this.reader.document(...sessionSecretDocument)!.value; }
   async putIdentities(value: string, revision: number): Promise<void> { await this.putDocument(...identitiesDocument, value, revision); }
-  documents(kind: string, limit?: number): { name: string; value: string; revision: number }[] { return this.reader.documents(kind, limit); }
+  documents(kind: string, limit?: number, after?: string): { name: string; value: string; revision: number }[] { return this.reader.documents(kind, limit, after); }
   putDocument(kind: string, name: string, value: string, revision?: number): Promise<number> {
     return this.write('putDocument', { kind, name, value, ...(revision === undefined ? {} : { revision }) });
   }
@@ -595,13 +595,28 @@ export class FileObjectStore implements ObjectStore {
     return { objects, bytes, damaged, orphans };
   }
 
-  private async damage(bucket: string, info: ObjectVersion, resolveKey?: (info: ObjectVersion) => Uint8Array | undefined): Promise<string | undefined> {
+  /** What is wrong with the data of a version. */
+  private async damage(bucket: string, { key, versionId }: ObjectVersion, resolveKey?: (info: ObjectVersion) => Uint8Array | undefined): Promise<string | undefined> {
+    const locate = () => {
+      try { return this.reader.object({ bucket, key, versionId }); }
+      catch (error) { if (error instanceof S3Error && error.status === 404) return; throw error; }
+    };
+    for (;;) {
+      const located = locate();
+      if (!located) return;
+      const problem = await this.inspect(bucket, located, resolveKey);
+      // If it was replaced meanwhile, parts of two objects have been compared.
+      if (problem === undefined || locate()?.blob === located.blob) return problem;
+    }
+  }
+
+  private async inspect(bucket: string, { info, blob }: LocatedObject, resolveKey?: (info: ObjectVersion) => Uint8Array | undefined): Promise<string | undefined> {
     let opened: OpenObject | undefined;
     try {
       const dataKey = info.encryption && resolveKey?.(info);
-      if (info.encryption && !dataKey) return await this.encryptedDamage(bucket, info);
+      if (info.encryption && !dataKey) return await this.encryptedDamage(blob, info);
       opened = await this.openObject({ bucket, key: info.key, versionId: info.versionId });
-      if (info.checksumType === 'COMPOSITE') return await this.partDamage(bucket, info, opened, dataKey);
+      if (info.checksumType === 'COMPOSITE') return await this.partDamage(blob, info, opened, dataKey);
       const [algorithm, expected] = Object.entries(info.checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
       const body = objectBody(opened.read(undefined, dataKey), algorithm ? [algorithm] : []);
       let size = 0;
@@ -611,15 +626,12 @@ export class FileObjectStore implements ObjectStore {
       if (algorithm && checksums[algorithm] !== expected) return `the ${algorithm} checksum does not match`;
       if (!info.encryption && /^[0-9a-f]{32}$/u.test(info.etag) && md5 !== info.etag) return 'the MD5 digest does not match';
       return;
-    } catch (error) {
-      if (error instanceof S3Error && (error.code === 'NoSuchVersion' || error.code === 'NoSuchKey' || error.code === 'NoSuchBucket')) return;
-      return error instanceof Error ? error.message : 'the object cannot be read';
-    } finally { await opened?.close(); }
+    } catch (error) { return error instanceof Error ? error.message : 'the object cannot be read'; }
+    finally { await opened?.close(); }
   }
 
   /** Checks an object whose checksum is not that of its data, but that of the checksums of its parts. */
-  private async partDamage(bucket: string, info: ObjectVersion, opened: OpenObject, dataKey?: Uint8Array): Promise<string | undefined> {
-    const { blob } = this.reader.object({ bucket, key: info.key, versionId: info.versionId });
+  private async partDamage(blob: string | null, info: ObjectVersion, opened: OpenObject, dataKey?: Uint8Array): Promise<string | undefined> {
     for (const { number, start, size, etag, checksums = {} } of this.reader.segments(blob?.slice(2) ?? '')) {
       const algorithms = Object.keys(checksums) as ChecksumAlgorithm[];
       const body = objectBody(opened.read({ start, end: start + size }, dataKey), algorithms);
@@ -634,8 +646,7 @@ export class FileObjectStore implements ObjectStore {
   }
 
   /** Without the key, at least check that every stored byte range is present. */
-  private async encryptedDamage(bucket: string, info: ObjectVersion): Promise<string | undefined> {
-    const { blob } = this.reader.object({ bucket, key: info.key, versionId: info.versionId });
+  private async encryptedDamage(blob: string | null, info: ObjectVersion): Promise<string | undefined> {
     const pieces = blob?.startsWith('u:') ? this.reader.segments(blob.slice(2)) : [{ blob: blob!, size: info.size }];
     for (const piece of pieces) {
       const source = await this.source(piece.blob);

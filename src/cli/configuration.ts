@@ -4,6 +4,7 @@ import { LocalKeyProvider } from '../crypto/key-provider.js';
 import type { S3ServerOptions } from '../http/options.js';
 import { TokenVerifier } from '../iam/web-identity.js';
 import type { EventTarget } from '../services/events.js';
+import { splitAddress, type ClusterConfiguration } from '../cluster/transport.js';
 import type { ReplicationTarget } from '../services/replication.js';
 import { assertFields, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 
@@ -17,6 +18,11 @@ export const usage = `Usage
 Storage
   --data-dir <path>               Storage directory (default ./data)
   --bucket <name>                 The bucket to resync
+  --cluster-file <path>           JSON file that names all nodes of a cluster, which have the
+                                  same data. The same on every node
+  --cluster-node <name>           The name of this node in it
+  --cluster-host <address>        Address on which the other nodes reach this one, if it is not
+                                  the one in the file
 
 Network
   --host <address>                Listen address (default 127.0.0.1)
@@ -65,7 +71,7 @@ const optionTypes = {
   'virtual-host-suffix': { type: 'string', multiple: true }, 'website-host-suffix': { type: 'string', multiple: true }, 'trust-proxy': { type: 'boolean' },
   region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'token-issuer': { type: 'string', multiple: true }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
   'signature-v2': { type: 'string' }, 'allow-insecure-customer-keys': { type: 'boolean' },
-  bucket: { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
+  bucket: { type: 'string' }, 'cluster-file': { type: 'string' }, 'cluster-node': { type: 'string' }, 'cluster-host': { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
   'admin-port': { type: 'string' }, workers: { type: 'string' }, 'request-log': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 } as const satisfies NonNullable<ParseArgsConfig['options']>;
 
@@ -128,6 +134,31 @@ export async function loadCredentials(options: CommandOptions, environment: Node
   const { S3_ACCESS_KEY_ID: accessKeyId, S3_SECRET_ACCESS_KEY: secretAccessKey } = environment;
   if (!accessKeyId || !secretAccessKey) throw new Error('Configure a credentials file or set the access key environment variables');
   return { keys: [{ accessKeyId, secretAccessKey }] };
+}
+
+/** Reads which nodes a cluster has. */
+export async function loadCluster(options: CommandOptions): Promise<Omit<ClusterConfiguration, 'name'> & { readonly name?: string } | undefined> {
+  const [path, name, host] = [options.text('cluster-file'), options.text('cluster-node'), options.text('cluster-host')];
+  if (path === undefined) {
+    if (name !== undefined || host !== undefined) throw new Error('Name the nodes of the cluster with --cluster-file');
+    return;
+  }
+  const shape = 'an object with a secret, and with nodes as addresses by name';
+  const value = await privateJson(path, 'cluster', shape) as Partial<ClusterConfiguration> | null;
+  const { secret, nodes } = value ?? {};
+  if (typeof secret !== 'string' || typeof nodes !== 'object' || nodes === null || !Object.values(nodes).every((address) => typeof address === 'string')) {
+    throw new Error(`The cluster file must contain ${shape}`);
+  }
+  assertFields(value!, 'the cluster file', ['secret', 'nodes']);
+  if (secret.length < 32) throw new Error('The secret of the cluster must have at least 32 characters. Create one with: openssl rand -hex 32');
+  const names = Object.keys(nodes);
+  if (![3, 5, 7].includes(names.length)) throw new Error('A cluster has 3, 5 or 7 nodes');
+  const odd = names.find((node) => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/u.test(node));
+  if (odd !== undefined) throw new Error(`${JSON.stringify(odd)} is not a name for a node of a cluster`);
+  for (const address of Object.values(nodes)) splitAddress(address);
+  if (new Set(Object.values(nodes)).size !== names.length) throw new Error('Two nodes of the cluster have the same address');
+  if (name !== undefined && !names.includes(name)) throw new Error(`The cluster file does not name the node ${JSON.stringify(name)}`);
+  return { secret, nodes, ...(name === undefined ? {} : { name }), ...(host === undefined ? {} : { host }) };
 }
 
 export interface Listener {

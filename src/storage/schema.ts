@@ -55,6 +55,14 @@ const definition = `
   ) WITHOUT ROWID;
 `;
 
+/** What a node of a cluster needs besides. */
+export const clusterSchema = `
+  -- How far this node is: everything up to an entry of the log is in the other tables.
+  CREATE TABLE IF NOT EXISTS cluster (id INTEGER PRIMARY KEY, cluster TEXT NOT NULL, applied INTEGER NOT NULL, term INTEGER NOT NULL, members TEXT NOT NULL);
+  -- Files that objects refer to, but that this node still has to fetch from another one.
+  CREATE TABLE IF NOT EXISTS missing (file TEXT PRIMARY KEY) WITHOUT ROWID;
+`;
+
 /** The kind and name of the document that holds the users, groups, roles and policies of the IAM API. */
 export const identitiesDocument = ['iam', 'identities'] as const;
 /** The one that holds the secret behind session tokens. */

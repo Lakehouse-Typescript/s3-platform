@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { TLSSocket } from 'node:tls';
 import { authorize, isAllowed, type AccessRequest } from './authorization.js';
-import type { ObjectEvent, RelatedObject, S3ServerOptions } from './options.js';
+import type { ClientConnection, ObjectEvent, RelatedObject, S3ServerOptions } from './options.js';
 import { anonymous, type Account, type Principal } from '../iam/principal.js';
 import { MatchingBudget } from '../iam/pattern.js';
 import { normalizeAddress } from '../iam/policy.js';
@@ -29,6 +29,13 @@ export function assertSignatureV2({ signatureV2 = 'links' }: ServerSettings, pla
   throw new S3Error('InvalidRequest', 'The authorization mechanism you have provided is not supported. Please use AWS4-HMAC-SHA256.');
 }
 
+/** What the socket of a request says about the client. */
+export function connectionOf({ socket }: IncomingMessage): ClientConnection {
+  const { encrypted } = socket as TLSSocket;
+  const [tlsVersion, cipher] = encrypted ? [(socket as TLSSocket).getProtocol() ?? undefined, (socket as TLSSocket).getCipher().name] : [];
+  return { address: socket.remoteAddress ?? '', secure: encrypted === true, ...(tlsVersion ? { tlsVersion } : {}), ...(cipher ? { cipher } : {}) };
+}
+
 /** One request and everything the operations need to answer it. */
 export class RequestContext {
   principal: Principal = anonymous;
@@ -51,6 +58,7 @@ export class RequestContext {
   /** When the first byte of the response was sent. */
   answeredAt: number | undefined;
   private readonly forwarded: boolean;
+  private connection: ClientConnection | undefined;
   private bodyStarted = false;
 
   constructor(
@@ -72,16 +80,13 @@ export class RequestContext {
 
   get remoteAddress(): string {
     const forwarded = this.forwarded ? this.sentHeaders.all('x-forwarded-for')?.join(',').split(',').at(-1)?.trim() : undefined;
-    return normalizeAddress(forwarded || (this.request.socket.remoteAddress ?? ''));
+    return normalizeAddress(forwarded || this.client.address);
   }
 
-  get tls(): TLSSocket | undefined {
-    const socket = this.request.socket as TLSSocket;
-    return socket.encrypted ? socket : undefined;
-  }
+  get client(): ClientConnection { return this.connection ??= this.settings.clientOf?.(this.request) ?? connectionOf(this.request); }
 
   get secure(): boolean {
-    return this.tls !== undefined || this.forwarded && this.sentHeaders.all('x-forwarded-proto')?.at(-1)?.split(',').at(-1)?.trim().toLowerCase() === 'https';
+    return this.client.secure || this.forwarded && this.sentHeaders.all('x-forwarded-proto')?.at(-1)?.split(',').at(-1)?.trim().toLowerCase() === 'https';
   }
 
   header(name: string): string | undefined { return this.headers.get(name); }

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { CommandOptions, usage } from './cli/configuration.js';
+import { CommandOptions, loadCluster, usage } from './cli/configuration.js';
 import { report, serve } from './cli/serve.js';
+import { resyncCluster } from './cluster/node.js';
 import { managedKeyId } from './crypto/key-provider.js';
 import { FileObjectStore } from './storage/file-store.js';
 
@@ -10,7 +11,7 @@ import { FileObjectStore } from './storage/file-store.js';
 process.env.UV_THREADPOOL_SIZE ??= '16';
 
 async function verify(options: CommandOptions): Promise<void> {
-  const store = await FileObjectStore.open({ directory: options.text('data-dir') ?? './data', onError: report });
+  const store = await FileObjectStore.open({ directory: options.text('data-dir') ?? './data', inspect: true, onError: report });
   try {
     const { objects, bytes, damaged, orphans } = await store.verify();
     for (const { bucket, key, versionId, reason } of damaged) console.log(`damaged ${JSON.stringify({ bucket, key, versionId, reason })}`);
@@ -23,12 +24,15 @@ async function verify(options: CommandOptions): Promise<void> {
 async function resync(options: CommandOptions): Promise<void> {
   const bucket = options.text('bucket');
   if (bucket === undefined) throw new Error('Name the bucket with --bucket');
-  const store = await FileObjectStore.open({ directory: options.text('data-dir') ?? './data', onError: report });
-  try {
-    const targets = await store.replicateAgain(bucket);
-    if (!targets.length) throw new Error(`Bucket ${bucket} has no enabled replication rules`);
-    console.log(`The server sends all versions in ${bucket} to ${targets.join(' and ')}`);
-  } finally { await store.close(); }
+  const cluster = await loadCluster(options);
+  let targets: readonly string[];
+  if (cluster) targets = await resyncCluster(cluster, bucket);
+  else {
+    const store = await FileObjectStore.open({ directory: options.text('data-dir') ?? './data', onError: report });
+    try { targets = await store.replicateAgain(bucket); } finally { await store.close(); }
+  }
+  if (!targets.length) throw new Error(`Bucket ${bucket} has no enabled replication rules`);
+  console.log(`The server sends all versions in ${bucket} to ${targets.join(' and ')}`);
 }
 
 const commands: Readonly<Record<string, (options: CommandOptions) => Promise<void>>> = { serve, verify, resync };

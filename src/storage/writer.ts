@@ -83,15 +83,19 @@ function assertRetentionChange(current: Retention | undefined, next: Retention |
   throw lockedError();
 }
 
+/** Files that the operations of a transaction made visible or gave up. */
+export interface FileChanges { readonly published: string[]; readonly discarded: string[] }
+
 /** All changes to the metadata database. One instance per process, on its own thread. */
 export class MetadataWriter {
-  private readonly db: DatabaseSync;
+  protected readonly db: DatabaseSync;
+  protected files: FileChanges = { published: [], discarded: [] };
   private readonly statements = new Map<string, StatementSync>();
   private usage = new Map<number, { objects: number; bytes: number }>();
   private synchronous = 'FULL';
-  private readonly turn: WriteTurn;
+  protected readonly turn: WriteTurn;
 
-  constructor(directory: string) {
+  constructor(protected readonly directory: string) {
     const file = join(directory, metadataFile);
     // The database holds the secrets of access keys. SQLite gives the files beside it the same permissions.
     closeSync(openSync(file, 'a', 0o600));
@@ -106,41 +110,55 @@ export class MetadataWriter {
     return statement;
   }
 
-  private row(text: string, ...values: SQLInputValue[]): Row | undefined { return this.sql(text).get(...values) as Row | undefined; }
-  private rows(text: string, ...values: SQLInputValue[]): Row[] { return this.sql(text).all(...values) as Row[]; }
-  private run(text: string, ...values: SQLInputValue[]): number { return Number(this.sql(text).run(...values).changes); }
+  protected row(text: string, ...values: SQLInputValue[]): Row | undefined { return this.sql(text).get(...values) as Row | undefined; }
+  protected rows(text: string, ...values: SQLInputValue[]): Row[] { return this.sql(text).all(...values) as Row[]; }
+  protected run(text: string, ...values: SQLInputValue[]): number { return Number(this.sql(text).run(...values).changes); }
 
   /**
    * Runs a group of independent operations in one transaction, so concurrent
    * requests share a single disk flush. A failed operation is rolled back on its own.
    */
   execute(messages: readonly WriterMessage[]): WriterReply[] {
-    const level = messages.every((message) => relaxedOperations.has(message.operation)) ? 'NORMAL' : 'FULL';
-    const replies: WriterReply[] = [];
     try {
-      if (level !== this.synchronous) {
-        this.db.exec(`PRAGMA synchronous=${level}`);
-        this.synchronous = level;
-      }
-      this.turn.begin();
-      for (const message of messages) replies.push({ id: message.id, ...this.isolated(() => this.dispatch(message)) });
-      for (const [bucket, { objects, bytes }] of this.usage) {
-        this.run('UPDATE usage SET objects=objects+?,bytes=bytes+? WHERE bucket=?', objects, bytes, bucket);
-      }
+      this.begin(messages.every((message) => relaxedOperations.has(message.operation)) ? 'NORMAL' : 'FULL');
+      const replies = this.perform(messages);
       this.db.exec('COMMIT');
       return replies;
-    } catch (error) {
-      // Nothing in this group was committed, so every caller has to hear about it.
-      try { this.db.exec('ROLLBACK'); } catch { /* The transaction may not have started. */ }
-      const failure = serializeError(error);
-      return messages.map(({ id }) => ({ id, error: failure }));
-    } finally {
-      this.usage.clear();
-    }
+    } catch (error) { return this.fail(messages, error); }
   }
+
+  /** Starts a transaction. With the level NORMAL, a power failure may undo it. */
+  protected begin(level: 'NORMAL' | 'FULL'): void {
+    if (level !== this.synchronous) {
+      this.db.exec(`PRAGMA synchronous=${level}`);
+      this.synchronous = level;
+    }
+    this.turn.begin();
+  }
+
+  /** Runs operations in the transaction that has started. */
+  protected perform(messages: readonly WriterMessage[]): WriterReply[] {
+    this.usage.clear();
+    this.files = { published: [], discarded: [] };
+    const replies = messages.map((message) => ({ id: message.id, ...this.isolated(() => this.dispatch(message)) }));
+    for (const [bucket, { objects, bytes }] of this.usage) {
+      this.run('UPDATE usage SET objects=objects+?,bytes=bytes+? WHERE bucket=?', objects, bytes, bucket);
+    }
+    return replies;
+  }
+
+  /** Undoes the transaction. Nothing in it was committed, so every caller has to hear about it. */
+  protected fail(messages: readonly WriterMessage[], error: unknown): WriterReply[] {
+    this.rollback();
+    const failure = serializeError(error);
+    return messages.map(({ id }) => ({ id, error: failure }));
+  }
+
+  protected rollback(): void { try { this.db.exec('ROLLBACK'); } catch { /* The transaction may not have started. */ } }
 
   private isolated<T>(action: () => T): { result: T } | { error: SerializedError } {
     const before = new Map([...this.usage].map(([bucket, value]) => [bucket, { ...value }]));
+    const { published: { length: published }, discarded: { length: discarded } } = this.files;
     this.sql('SAVEPOINT operation').run();
     try {
       const result = action();
@@ -150,11 +168,13 @@ export class MetadataWriter {
       this.sql('ROLLBACK TO operation').run();
       this.sql('RELEASE operation').run();
       this.usage = before;
+      this.files.published.length = published;
+      this.files.discarded.length = discarded;
       return { error: serializeError(error) };
     }
   }
 
-  private dispatch(message: WriterMessage): unknown {
+  protected dispatch(message: WriterMessage): unknown {
     switch (message.operation) {
       case 'createBucket': return this.createBucket(message.args);
       case 'updateBucket': return this.updateBucket(message.args.bucket, message.args.change);
@@ -183,11 +203,13 @@ export class MetadataWriter {
         return;
       case 'endLease': this.run('DELETE FROM leases WHERE id=?', message.args.id); return;
       case 'recover': return this.recover(message.args.instance);
-      case 'garbage':
+      case 'dropUploads':
         for (const row of this.rows(`SELECT id FROM uploads WHERE state=2
           AND NOT EXISTS (SELECT 1 FROM leases WHERE leases.upload=uploads.id) LIMIT 16`)) this.discardUpload(String(row.id));
-        return this.rows('SELECT file FROM garbage LIMIT ?', message.args.limit).map((row) => String(row.file));
+        return;
+      case 'garbage': return this.rows('SELECT file FROM garbage LIMIT ?', message.args.limit).map((row) => String(row.file));
       case 'forget': for (const file of message.args.files) this.run('DELETE FROM garbage WHERE file=?', file); return;
+      case 'arrived': for (const file of message.args.files) this.run('DELETE FROM missing WHERE file=?', file); return;
       case 'checkpoint': case 'close': return;
     }
   }
@@ -274,6 +296,7 @@ export class MetadataWriter {
       return 'i:' + this.sql('INSERT INTO inline_blobs(data) VALUES(?)').run(data).lastInsertRowid;
     }
     if (this.run('DELETE FROM pending WHERE file=?', blob.file) !== 1) throw new Error('The staged file is no longer available');
+    this.files.published.push(blob.file);
     return 'f:' + blob.file;
   }
 
@@ -281,7 +304,10 @@ export class MetadataWriter {
   private discard(reference: string): void {
     const target = reference.slice(2);
     if (reference.startsWith('i:')) this.run('DELETE FROM inline_blobs WHERE id=?', Number(target));
-    else if (reference.startsWith('f:')) this.run('INSERT INTO garbage(file) VALUES(?)', target);
+    else if (reference.startsWith('f:')) {
+      this.run('INSERT INTO garbage(file) VALUES(?)', target);
+      this.files.discarded.push(target);
+    }
     else this.discardUpload(target);
   }
 

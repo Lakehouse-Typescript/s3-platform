@@ -14,7 +14,7 @@ export type Row = Record<string, string | number | bigint | Uint8Array | null>;
  */
 export type BlobReference = string;
 
-export type StagedBlob = { readonly inline: Uint8Array } | { readonly file: string };
+export type StagedBlob = { readonly inline: Uint8Array } | { readonly file: string; readonly term?: number };
 
 /** The JSON column of an object row. */
 export interface StoredInfo extends Omit<ObjectAttributes, 'owner' | 'storageClass'> {

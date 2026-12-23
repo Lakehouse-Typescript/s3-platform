@@ -93,7 +93,7 @@ async function dispatch(context: RequestContext, principalOf: (credential: Acces
 }
 
 /** Reads what is left of a refused upload. Closing the connection right away could make the client miss the answer. */
-function finishRequest(request: IncomingMessage, response: ServerResponse): void {
+export function finishRequest(request: IncomingMessage, response: ServerResponse): void {
   if (request.complete || request.destroyed) { response.end(); return; }
   let received = 0;
   const finish = () => {
@@ -115,6 +115,21 @@ function finishRequest(request: IncomingMessage, response: ServerResponse): void
   // A reader that stopped halfway still listens, and data only flows without it.
   request.removeAllListeners('readable');
   request.resume();
+}
+
+/** Gives a response the headers that every one has. */
+function identify(response: ServerResponse): string {
+  const requestId = randomId(8).toString('hex').toUpperCase();
+  response.setHeader('x-amz-request-id', requestId);
+  response.setHeader('x-amz-id-2', randomId(24).toString('base64'));
+  response.setHeader('server', 's3-platform');
+  return requestId;
+}
+
+/** Answers a request that nobody can handle. */
+export function refuseRequest(request: IncomingMessage, response: ServerResponse, error: S3Error): void {
+  identify(response);
+  sendError(request, response, error, decodedPath(request.url?.replace(/\?.*$/u, '') ?? '/'), undefined);
 }
 
 function describeError(error: S3Error, requestId: string, hostId: string, resource: string): string {
@@ -149,7 +164,7 @@ function loggedTarget(target: string): string {
 }
 
 function createRecord(context: RequestContext, startedAt: number, startedTime: number, errorCode: string | undefined): RequestRecord {
-  const { request, response, signature, bucketInfo, logged, sentHeaders, tls, principal } = context;
+  const { request, response, signature, bucketInfo, logged, sentHeaders, client, principal } = context;
   const text = (name: string) => sentHeaders.all(name)?.[0];
   const optional = <K extends string, V>(name: K, value: V | undefined) => (value === undefined ? {} : { [name]: value }) as { readonly [P in K]?: V };
   const filters = bucketInfo ? matchingMetrics(bucketInfo, context.operation, context.key, logged.tags) : [];
@@ -166,7 +181,7 @@ function createRecord(context: RequestContext, startedAt: number, startedTime: n
     ...optional('versionId', logged.versionId), ...optional('objectSize', logged.objectSize),
     ...optional('aclRequired', logged.aclRequired), ...optional('related', logged.related), ...(filters.length ? { metricsFilters: filters } : {}), ...optional('userAgent', text('user-agent')),
     ...optional('referer', text('referer')), ...optional('host', text('host')), ...optional('signatureVersion', signature?.version),
-    ...optional('authenticationType', signature?.type), ...optional('tlsVersion', tls?.getProtocol() ?? undefined), ...optional('cipher', tls?.getCipher()?.name),
+    ...optional('authenticationType', signature?.type), ...optional('tlsVersion', client.tlsVersion), ...optional('cipher', client.cipher),
   };
 }
 
@@ -186,10 +201,7 @@ export function createS3RequestHandler(options: S3ServerOptions): S3RequestHandl
 
   const handle = async (request: IncomingMessage, response: ServerResponse, expectsContinue: boolean): Promise<void> => {
     const [startedAt, startedTime] = [performance.now(), Date.now()];
-    const requestId = randomId(8).toString('hex').toUpperCase();
-    response.setHeader('x-amz-request-id', requestId);
-    response.setHeader('x-amz-id-2', randomId(24).toString('base64'));
-    response.setHeader('server', 's3-platform');
+    const requestId = identify(response);
     // Failures of the connection show up where the data is read or written.
     request.on('error', () => {});
     response.on('error', () => {});

@@ -52,12 +52,17 @@ interface Commands {
   settleReplication: { args: { target: string; name: string; result: ReplicationResult }; result: void };
   resumeReplication: { args: { target: string; name: string }; result: void };
   queueReplication: { args: ExistingVersions; result: void };
-  reserve: { args: { file: string; instance: string }; result: void };
+  /** In a cluster, an object may already refer to a file that another node sends. */
+  reserve: { args: { file: string; instance: string }; result: 'missing' | 'present' | undefined };
   release: { args: { file: string }; result: void };
   lease: { args: { id: string; upload: string; instance: string }; result: void };
   endLease: { args: { id: string }; result: void };
   recover: { args: { instance: string }; result: void };
+  /** Gives up the parts of objects that are gone, once nobody reads them any more. */
+  dropUploads: { args: undefined; result: void };
   garbage: { args: { limit: number }; result: string[] };
+  /** In a cluster: files are here that were missing. */
+  arrived: { args: { files: readonly string[] }; result: void };
   forget: { args: { files: string[] }; result: void };
   checkpoint: { args: undefined; result: void };
   close: { args: undefined; result: void };
@@ -67,7 +72,8 @@ export type WriterOperation = keyof Commands;
 export type WriterArgs<K extends WriterOperation> = Commands[K]['args'];
 export type WriterResult<K extends WriterOperation> = Commands[K]['result'];
 export type WriterMessage = {
-  [K in WriterOperation]: { readonly id: number; readonly operation: K; readonly args: WriterArgs<K> }
+  /** In a cluster, the term in which the files of the operation were sent to the other nodes. */
+  [K in WriterOperation]: { readonly id: number; readonly operation: K; readonly args: WriterArgs<K>; readonly term?: number }
 }[WriterOperation];
 
 /**
@@ -75,7 +81,7 @@ export type WriterMessage = {
  * or the garbage collector does the same work again. These commits skip the disk flush.
  */
 export const relaxedOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>([
-  'release', 'lease', 'endLease', 'recover', 'garbage', 'forget', 'settleReplication', 'resumeReplication',
+  'release', 'lease', 'endLease', 'recover', 'dropUploads', 'garbage', 'forget', 'arrived', 'settleReplication', 'resumeReplication',
 ]);
 
 export interface SerializedError {

@@ -1,0 +1,112 @@
+import type { ClientRequest } from 'node:http';
+import type { BlobSource } from '../storage/blob-files.js';
+import { S3Error } from '../protocol/errors.js';
+import type { Transport } from './transport.js';
+
+/** What a node may fall behind while a file is written. It fetches the file later. */
+const maximumWaiting = 16 * 1024 ** 2;
+const stalledMs = 10_000;
+/** Flushing a large file can take a while. */
+const flushMs = 60_000;
+
+const unavailable = (cause?: Error) => new S3Error('ServiceUnavailable', 'Too few servers of the cluster can store the data right now. Please try again.', cause ? { cause } : {});
+
+interface Copy { readonly request: ClientRequest; state: 'open' | 'stored' | 'failed'; full: boolean; timer: NodeJS.Timeout | undefined }
+
+/** Sends a file to the other nodes while it is written here. A majority has to have it before an object can refer to it. */
+export class FileCopy {
+  private readonly copies: Copy[];
+  private failure: Error | undefined;
+  private wake: (() => void) | undefined;
+  private ended = false;
+
+  constructor(transport: Transport, nodes: readonly string[], file: string, readonly term: number, private readonly needed: number, private readonly drop: () => void) {
+    this.copies = nodes.map((node) => {
+      const request = transport.request(node, { method: 'PUT', path: `/files/${file}?term=${term}` });
+      const copy: Copy = { request, state: 'open', full: false, timer: undefined };
+      const settle = (state: 'stored' | 'failed') => {
+        if (copy.state !== 'open') return;
+        clearTimeout(copy.timer);
+        copy.state = state;
+        this.wake?.();
+      };
+      request.on('drain', () => { clearTimeout(copy.timer); copy.full = false; this.wake?.(); });
+      request.on('response', (response) => {
+        response.resume();
+        settle(response.statusCode === 200 ? 'stored' : 'failed');
+        if (!this.ended) request.destroy();
+      });
+      request.on('error', (error) => { this.failure = error; settle('failed'); });
+      request.on('close', () => { settle('failed'); });
+      return copy;
+    });
+    this.assertPossible();
+  }
+
+  private count(test: (copy: Copy) => boolean): number { return this.copies.filter(test).length; }
+  private assertPossible(): void { if (this.count(({ state }) => state !== 'failed') < this.needed) throw unavailable(this.failure); }
+
+  private async until(done: () => boolean): Promise<void> {
+    for (;;) {
+      this.assertPossible();
+      if (done()) return;
+      await new Promise<void>((resolve) => { this.wake = resolve; });
+    }
+  }
+
+  private expect(copy: Copy, milliseconds: number): void {
+    clearTimeout(copy.timer);
+    copy.timer = setTimeout(() => { copy.request.destroy(new Error('The other node takes too long')); }, milliseconds);
+    copy.timer.unref();
+  }
+
+  /** Waits until enough nodes can keep up. */
+  async write(chunks: readonly Uint8Array[]): Promise<void> {
+    for (const copy of this.copies) {
+      if (copy.state !== 'open') continue;
+      if (copy.request.writableLength > maximumWaiting) { copy.request.destroy(); continue; }
+      copy.request.cork();
+      let room = true;
+      for (const chunk of chunks) room = copy.request.write(chunk);
+      copy.request.uncork();
+      if (!room && !copy.full) { copy.full = true; this.expect(copy, stalledMs); }
+    }
+    await this.until(() => this.count(({ state, full }) => state === 'open' && !full) >= this.needed);
+  }
+
+  /** Resolves once enough nodes have the file on disk. The others may still be at it. */
+  async finish(): Promise<void> {
+    this.ended = true;
+    for (const copy of this.copies) {
+      if (copy.state !== 'open') continue;
+      this.expect(copy, flushMs);
+      copy.request.end();
+    }
+    await this.until(() => this.count(({ state }) => state === 'stored') >= this.needed);
+  }
+
+  abort(): void {
+    for (const { request } of this.copies) request.destroy();
+    // Some nodes may have all of it.
+    if (this.ended) this.drop();
+  }
+}
+
+/** Reads a file that this node does not have yet from another one. */
+export class RemoteSource implements BlobSource {
+  constructor(private readonly transport: Transport, private readonly node: string, private readonly file: string) {}
+
+  async read(position: number, length: number): Promise<Uint8Array> {
+    const response = await this.transport.ask(this.node, `/files/${this.file}`, { headers: { range: `bytes=${position}-${position + length - 1}` } });
+    const bytes = Buffer.allocUnsafe(length);
+    let filled = 0;
+    for await (const chunk of response as AsyncIterable<Buffer>) {
+      if (response.statusCode !== 206 || filled + chunk.length > length) break;
+      filled += chunk.copy(bytes, filled);
+    }
+    if (filled !== length) throw new Error('The other node did not send all of the file');
+    return bytes;
+  }
+
+  close(): Promise<void> { return Promise.resolve(); }
+}

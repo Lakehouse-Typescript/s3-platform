@@ -3,8 +3,11 @@ import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { availableParallelism } from 'node:os';
+import type { ClusterNode, Leadership } from '../cluster/node.js';
+import { clientOf, Gateway } from '../cluster/gateway.js';
+import type { ClusterConfiguration } from '../cluster/transport.js';
 import type { RequestRecord, S3ServerOptions } from '../http/options.js';
-import { attachS3Handler, createS3RequestHandler } from '../http/server.js';
+import { attachS3Handler, createS3RequestHandler, type S3RequestHandler } from '../http/server.js';
 import { createStaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 import { limitDigestThreads } from '../protocol/digest-stream.js';
 import { limitQueryThreads } from '../select/query-threads.js';
@@ -17,7 +20,7 @@ import { Replicator, type ReplicationTarget } from '../services/replication.js';
 import { FileObjectStore } from '../storage/file-store.js';
 import type { EventTargets } from '../storage/notifications.js';
 import {
-  loadCredentials, loadEventTargets, loadListener, loadReplicationTargets, loadServerOptions, type CommandOptions, type Listener,
+  loadCluster, loadCredentials, loadEventTargets, loadListener, loadReplicationTargets, loadServerOptions, type CommandOptions, type Listener,
 } from './configuration.js';
 import { PoolConnection, WorkerPool } from './worker-pool.js';
 
@@ -54,6 +57,7 @@ interface Configuration {
   readonly eventTargets: EventTargets | undefined;
   readonly replicationTargets: Readonly<Record<string, ReplicationTarget>> | undefined;
   readonly directory: string;
+  readonly cluster: ClusterConfiguration | undefined;
   readonly workers: number;
   readonly adminPort: number | undefined;
   readonly requestLog: boolean;
@@ -69,6 +73,9 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
   };
   const workers = options.number('workers', 1, 256) ?? 1;
   if (!Number.isInteger(workers)) throw new Error('--workers must be a whole number');
+  const cluster = await loadCluster(options);
+  if (cluster && cluster.name === undefined) throw new Error('Say which node of the cluster this is with --cluster-node');
+  if (cluster && workers > 1) throw new Error('A node of a cluster has one process, so --workers must be 1');
   const credentials = await loadCredentials(options, process.env);
   const authenticator = createStaticAuthenticator(credentials);
   const targets = await loadEventTargets(options, authenticator);
@@ -76,7 +83,7 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
     listener: await loadListener(options), credentials, settings: await loadServerOptions(options),
     targets, eventTargets: targets && { has: (arn, owner) => acceptsEvents(targets, arn, owner) },
     replicationTargets: await loadReplicationTargets(options, authenticator),
-    directory: options.text('data-dir') ?? './data', workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
+    directory: options.text('data-dir') ?? './data', cluster: cluster as ClusterConfiguration | undefined, workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
     lifecycleIntervalMs: milliseconds('lifecycle-interval'), lifecycleDayMs: milliseconds('lifecycle-day'), accessLogIntervalMs: milliseconds('access-log-interval'),
   };
 }
@@ -99,44 +106,46 @@ function createReplicator({ replicationTargets: targets, settings: { keyProvider
 }
 
 /** Answers S3 requests, and writes the access logs of the buckets they were for. */
-class Endpoint implements Service {
-  readonly metrics = new Metrics();
-  address = '';
-  private readonly server: Server;
-  private readonly handler: ReturnType<typeof createS3RequestHandler>;
-  private readonly accessLogs: AccessLogWriter;
+class Application {
+  readonly handler: S3RequestHandler;
+  readonly accessLogs: AccessLogWriter;
 
-  constructor(private readonly configuration: Configuration, store: FileObjectStore, onEvent: () => void, replicationTargets?: Replicator) {
-    const { listener, credentials, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
+  constructor(configuration: Configuration, store: FileObjectStore, metrics: Metrics, onEvent: () => void, replicationTargets?: Replicator) {
+    const { credentials, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
     const { accounts, defaultAccount, identities, resolveCredential, sessions } = createStaticAuthenticator(credentials, { store });
-    const limits = { maxHeaderSize: 65_536 };
-    this.server = listener.tls ? createTlsServer({ ...limits, ...listener.tls }) : createServer(limits);
     this.accessLogs = new AccessLogWriter({
       store, accounts, defaultAccount, region: settings.region, onError: report, ...(eventTargets ? { eventTargets, onEvent } : {}), ...(accessLogIntervalMs === undefined ? {} : { intervalMs: accessLogIntervalMs }),
       ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
     });
     this.handler = createS3RequestHandler({
-      ...settings, store, accounts, defaultAccount, resolveCredential, sessions, ...(identities ? { identities } : {}), ...(eventTargets ? { eventTargets } : {}), ...(replicationTargets ? { replicationTargets } : {}),
+      ...settings, store, clientOf, accounts, defaultAccount, resolveCredential, sessions, ...(identities ? { identities } : {}), ...(eventTargets ? { eventTargets } : {}), ...(replicationTargets ? { replicationTargets } : {}),
       ...(eventTargets || replicationTargets ? { onEvent } : {}),
       onRequest: (record) => {
-        this.metrics.record(record);
+        metrics.record(record);
         this.accessLogs.record(record);
         if (requestLog) console.log(requestLine(record));
       },
       onError: (error, id) => { console.error(`Request ${id} failed`); report(error); },
     });
-    attachS3Handler(this.server, this.handler);
+  }
+}
+
+/** The server that clients talk to. */
+class Endpoint implements Service {
+  address = '';
+  private readonly server: Server;
+
+  constructor(private readonly listener: Listener, private readonly handler: S3RequestHandler) {
+    const limits = { maxHeaderSize: 65_536 };
+    this.server = listener.tls ? createTlsServer({ ...limits, ...listener.tls }) : createServer(limits);
+    attachS3Handler(this.server, handler);
   }
 
-  async start(): Promise<void> {
-    const { host, port } = this.configuration.listener;
-    this.address = await listen(this.server, port, host);
-    this.accessLogs.start();
-  }
+  async start(): Promise<void> { this.address = await listen(this.server, this.listener.port, this.listener.host); }
 
   async stop(): Promise<void> {
     const force = setTimeout(() => { this.force(); }, 30_000);
-    await stopAll([() => close(this.server), () => this.handler.waitForIdle(), () => this.accessLogs.stop()]);
+    await stopAll([() => close(this.server), () => this.handler.waitForIdle()]);
     clearTimeout(force);
   }
 
@@ -148,13 +157,14 @@ class AdminServer implements Service {
   private readonly server: Server;
 
   constructor(
-    private readonly configuration: Configuration, store: FileObjectStore, check: () => Promise<unknown>, metrics: () => Promise<Metrics>, replicator?: Replicator,
+    private readonly configuration: Configuration, store: FileObjectStore, check: () => Promise<unknown>, metrics: () => Promise<Metrics>, replicator: () => Replicator | undefined,
+    details: () => Promise<string> = () => Promise.resolve(''),
   ) {
     this.server = createServer((request, response) => {
       void (async () => {
         const path = request.url?.replace(/\?.*$/u, '');
         if (path === '/health') { await store.check(); await check(); response.setHeader('content-type', 'text/plain').end('ok\n'); }
-        else if (path === '/metrics') { const text = await (await metrics()).render(store, replicator?.progress()); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
+        else if (path === '/metrics') { const text = await (await metrics()).render(store, replicator()?.progress()) + await details(); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
         else { response.statusCode = 404; response.end('Not found\n'); }
       })().catch((error: unknown) => { report(error); response.statusCode = 503; response.end('failed\n'); });
     });
@@ -196,10 +206,13 @@ async function serveAsWorker(configuration: Configuration): Promise<void> {
     const store = await FileObjectStore.open({ directory: configuration.directory, onError: report });
     const pool = new PoolConnection();
     // The main process sends the replicas. This one only has to know the destinations.
-    const endpoint = new Endpoint(configuration, store, () => { pool.event(); }, createReplicator(configuration, store));
-    pool.listen({ check: () => store.check(), metrics: () => endpoint.metrics.snapshot() },
-      () => stopAll([() => endpoint.stop(), () => store.close()]), () => { endpoint.force(); });
+    const metrics = new Metrics();
+    const { handler, accessLogs } = new Application(configuration, store, metrics, () => { pool.event(); }, createReplicator(configuration, store));
+    const endpoint = new Endpoint(configuration.listener, handler);
+    pool.listen({ check: () => store.check(), metrics: () => metrics.snapshot() },
+      () => stopAll([() => endpoint.stop(), () => accessLogs.stop(), () => store.close()]), () => { endpoint.force(); });
     await endpoint.start();
+    accessLogs.start();
     pool.listening(endpoint.address);
   } catch (error) {
     report(error);
@@ -208,36 +221,140 @@ async function serveAsWorker(configuration: Configuration): Promise<void> {
   }
 }
 
+/** Everything that goes on without a request. */
+class BackgroundServices implements Service {
+  readonly onEvent: () => void;
+  readonly replicator: Replicator | undefined;
+  private readonly services: readonly { start(): void; stop(): Promise<void> }[];
+
+  constructor(configuration: Configuration, store: FileObjectStore) {
+    const { settings, targets, eventTargets, lifecycleIntervalMs, lifecycleDayMs } = configuration;
+    const { accounts, defaultAccount } = createStaticAuthenticator(configuration.credentials, { store });
+    const events = targets ? new EventDispatcher({ store, region: settings.region, targets, onError: report }) : undefined;
+    const replicator = this.replicator = createReplicator(configuration, store);
+    const onEvent = this.onEvent = () => { events?.wake(); replicator?.wake(); };
+    const lifecycle = new LifecycleWorker({
+      store, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(lifecycleIntervalMs === undefined ? {} : { intervalMs: lifecycleIntervalMs }),
+      ...(lifecycleDayMs === undefined ? {} : { dayMs: lifecycleDayMs }),
+    });
+    const inventory = new InventoryWorker({
+      store, region: settings.region, accounts, defaultAccount, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
+    });
+    // What the first two still do causes events and replicas.
+    this.services = [lifecycle, inventory, ...(events ? [events] : []), ...(replicator ? [replicator] : [])];
+  }
+
+  start(): void { for (const service of this.services) service.start(); }
+  stop(): Promise<void> { return stopAll(this.services.map((service) => () => service.stop())); }
+}
+
 async function serveWithStore(configuration: Configuration, store: FileObjectStore): Promise<void> {
-  const { listener, settings, targets, eventTargets, workers, lifecycleIntervalMs, lifecycleDayMs } = configuration;
-  const { accounts, defaultAccount } = createStaticAuthenticator(configuration.credentials, { store });
-  const events = targets ? new EventDispatcher({ store, region: settings.region, targets, onError: report }) : undefined;
-  const replicator = createReplicator(configuration, store);
-  const onEvent = () => { events?.wake(); replicator?.wake(); };
-  const lifecycle = new LifecycleWorker({
-    store, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(lifecycleIntervalMs === undefined ? {} : { intervalMs: lifecycleIntervalMs }),
-    ...(lifecycleDayMs === undefined ? {} : { dayMs: lifecycleDayMs }),
-  });
-  const inventory = new InventoryWorker({
-    store, region: settings.region, accounts, defaultAccount, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
-  });
+  const { listener, workers } = configuration;
+  const background = new BackgroundServices(configuration, store);
+  const { onEvent, replicator } = background;
   let address = '';
   let front: Service;
   let admin: AdminServer;
   if (workers > 1) {
     const pool = new WorkerPool({ count: workers, onEvent, onError: report });
     front = { start: async () => { address = await pool.start(); }, stop: () => pool.stop(), force: () => { pool.force(); } };
-    admin = new AdminServer(configuration, store, () => pool.query('check'), async () => Metrics.merge(await pool.query('metrics')), replicator);
+    admin = new AdminServer(configuration, store, () => pool.query('check'), async () => Metrics.merge(await pool.query('metrics')), () => replicator);
   } else {
-    const endpoint = new Endpoint(configuration, store, onEvent, replicator);
-    front = { start: async () => { await endpoint.start(); address = endpoint.address; }, stop: () => endpoint.stop(), force: () => { endpoint.force(); } };
-    admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(endpoint.metrics), replicator);
+    const metrics = new Metrics();
+    const { handler, accessLogs } = new Application(configuration, store, metrics, onEvent, replicator);
+    const endpoint = new Endpoint(listener, handler);
+    front = {
+      start: async () => { await endpoint.start(); address = endpoint.address; accessLogs.start(); },
+      stop: () => stopAll([() => endpoint.stop(), () => accessLogs.stop()]), force: () => { endpoint.force(); },
+    };
+    admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(metrics), () => replicator);
   }
-  const background: Service = {
-    start: () => { events?.start(); replicator?.start(); lifecycle.start(); inventory.start(); },
-    stop: () => stopAll([() => lifecycle.stop(), () => inventory.stop(), ...[events, replicator].map((service) => async () => { await service?.stop(); })]),
-  };
   await run(store, [front, background, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
+}
+
+/** Answers requests and runs the services while this node of a cluster leads. */
+class LeaderServices implements Service {
+  readonly metrics = new Metrics();
+  handler: S3RequestHandler | undefined;
+  background: BackgroundServices | undefined;
+  private accessLogs: AccessLogWriter | undefined;
+  private wanted: number | undefined;
+  private work: Promise<void> = Promise.resolve();
+  private unwatch: () => void = () => {};
+  private leader: string | undefined;
+
+  constructor(private readonly configuration: Configuration, private readonly store: FileObjectStore, private readonly node: ClusterNode) {}
+
+  start(): void { this.unwatch = this.node.watch((leadership) => { this.change(leadership); }); }
+
+  private change({ role, leader, term }: Leadership): void {
+    if (leader !== undefined && leader !== this.leader) console.log(leader === this.node.name ? `This node leads the cluster in term ${term}` : `The cluster is led by ${leader} in term ${term}`);
+    this.leader = leader;
+    const wanted = role === 'leader' ? term : undefined;
+    if (wanted === this.wanted) return;
+    this.wanted = wanted;
+    this.handler = undefined;
+    this.work = this.work.then(async () => {
+      await this.end();
+      if (wanted === undefined || this.wanted !== wanted) return;
+      // Everything from before has to be here first, such as the secret behind session tokens.
+      try { await this.node.confirm(); } catch { return; }
+      if (this.wanted !== wanted) return;
+      const { configuration, store } = this;
+      const background = this.background = new BackgroundServices(configuration, store);
+      const { handler, accessLogs } = new Application(configuration, store, this.metrics, background.onEvent, background.replicator);
+      this.accessLogs = accessLogs;
+      this.handler = handler;
+      accessLogs.start();
+      background.start();
+    }).catch(report);
+  }
+
+  private async end(): Promise<void> {
+    this.handler = undefined;
+    const { background, accessLogs } = this;
+    this.background = this.accessLogs = undefined;
+    await stopAll([async () => { await accessLogs?.stop(); }, async () => { await background?.stop(); }]);
+  }
+
+  async stop(): Promise<void> {
+    this.unwatch();
+    this.wanted = undefined;
+    await this.work;
+    await this.end();
+  }
+}
+
+async function clusterMetrics(node: ClusterNode, store: FileObjectStore): Promise<string> {
+  const { term, commit, applied, followers } = await node.status();
+  const family = (name: string, help: string, samples: readonly (readonly [labels: string, value: number])[]) =>
+    samples.length ? [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, ...samples.map(([labels, value]) => `${name}${labels} ${value}`)] : [];
+  return [
+    ...family('s3_cluster_leader', 'Whether this node leads the cluster.', [['', Number(node.leads)]]),
+    ...family('s3_cluster_has_leader', 'Whether this node knows who leads.', [['', Number(node.leader !== undefined)]]),
+    ...family('s3_cluster_term', 'Goes up with each election.', [['', term]]),
+    ...family('s3_cluster_unapplied_entries', 'Changes that this node knows to be decided and has not made yet.', [['', commit - applied]]),
+    ...family('s3_cluster_missing_files', 'Data files that this node still has to fetch from another one.', [['', store.missingFiles()]]),
+    ...family('s3_cluster_follower_behind_entries', 'Changes that another node does not have yet.', followers.map(({ node: name, behind }) => [`{node="${name}"}`, behind])),
+    ...family('s3_cluster_follower_silent_seconds', 'Time since another node was heard.', followers.map(({ node: name, silentMs }) => [`{node="${name}"}`, silentMs / 1000])),
+  ].join('\n') + '\n';
+}
+
+async function serveInCluster(configuration: Configuration, store: FileObjectStore, node: ClusterNode): Promise<void> {
+  const services = new LeaderServices(configuration, store, node);
+  const gateway = new Gateway(node, () => services.handler, report);
+  const endpoint = new Endpoint(configuration.listener, gateway.listener);
+  const admin = new AdminServer(configuration, store, () => {
+    if (node.leader === undefined) throw new Error('This node does not know who leads the cluster');
+    return Promise.resolve();
+  }, () => Promise.resolve(services.metrics), () => services.background?.replicator, () => clusterMetrics(node, store));
+  void store.breakdown().then((error) => {
+    // The other nodes go on without this one. It must not pass on requests or answer votes with half of its parts.
+    report(error);
+    process.exit(1);
+  });
+  // When the server stops, the cluster still works for the requests that are under way.
+  await run(store, [{ start: () => {}, stop: () => gateway.leave() }, endpoint, services, admin], () => { console.log(`S3 endpoint listening on ${configuration.listener.tls ? 'https' : 'http'}://${endpoint.address}`); });
 }
 
 /** Runs the endpoint with all its services until the process is told to stop. */
@@ -246,8 +363,9 @@ export async function serve(options: CommandOptions): Promise<void> {
   limitDigestThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
   limitQueryThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
   if (cluster.isWorker) return serveAsWorker(configuration);
-  const store = await FileObjectStore.open({ directory: configuration.directory, onError: report });
-  try { await serveWithStore(configuration, store); }
+  const { directory, cluster: nodes } = configuration;
+  const store = await FileObjectStore.open({ directory, onError: report, ...(nodes ? { cluster: nodes } : {}) });
+  try { await (store.cluster ? serveInCluster(configuration, store, store.cluster) : serveWithStore(configuration, store)); }
   catch (error) {
     await store.close();
     throw error;

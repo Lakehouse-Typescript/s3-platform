@@ -114,7 +114,7 @@ export function conditionValues(
       case 's3:authtype': return one(signature?.type);
       case 's3:signatureversion': return one(signature?.version);
       case 's3:signatureage': return signature?.type === 'REST-QUERY-STRING' ? [String(Date.now() - signature.signedAt)] : undefined;
-      case 's3:tlsversion': return one(context.tls?.getProtocol()?.replace(/^TLSv/u, ''));
+      case 's3:tlsversion': return one(context.client.tlsVersion?.replace(/^TLSv/u, ''));
       case 's3:versionid': return one(request.versionId);
       case 's3:objectcreationoperation': return request.action === 's3:PutObject' ? one(creations.get(context.operation)?.toString()) : undefined;
       // All requests come from the callers themselves.

@@ -140,6 +140,7 @@ const statusByCode = {
   RequestTimeTooSkewed: 403,
   RestoreAlreadyInProgress: 409,
   ServerSideEncryptionConfigurationNotFoundError: 404,
+  ServiceUnavailable: 503,
   SignatureDoesNotMatch: 403,
   SlowDown: 503,
   TooManyBuckets: 400,

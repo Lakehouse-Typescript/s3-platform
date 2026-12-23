@@ -1,6 +1,10 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { logFile } from '../cluster/log.js';
+import { ClusterNode } from '../cluster/node.js';
+import type { ClusterConfiguration } from '../cluster/transport.js';
 import { sealBuffer, sealedSize } from '../crypto/sealed-stream.js';
 import { objectBody, type ObjectBody } from '../protocol/body.js';
 import { multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
@@ -34,6 +38,10 @@ export interface FileObjectStoreOptions {
   readonly directory: string;
   /** Largest object kept inside the database. */
   readonly inlineBytes?: number;
+  /** Makes this server a node of a cluster, whose nodes all have the same objects. Only the one that leads can write. */
+  readonly cluster?: ClusterConfiguration;
+  /** Opens the directory of a node of a cluster just to look at it. */
+  readonly inspect?: boolean;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -86,6 +94,9 @@ export class FileObjectStore implements ObjectStore {
     private readonly instance: InstanceLock,
     private readonly inlineBytes: number,
     private readonly onError: ((error: unknown) => void) | undefined,
+    readonly cluster: ClusterNode | undefined,
+    /** Whether somebody else looks after the directory. */
+    private readonly inspecting: boolean,
   ) {}
 
   static async open(options: FileObjectStoreOptions): Promise<FileObjectStore> {
@@ -98,25 +109,39 @@ export class FileObjectStore implements ObjectStore {
     for (const name of ['blobs', 'instances']) await mkdir(join(directory, name), { recursive: true, mode: 0o700 });
     await syncDirectory(directory);
     await syncDirectory(dirname(directory));
-    const writer = new ThreadClient('./writer-thread.js', directory);
+    const { cluster } = options;
+    const inspecting = !cluster && existsSync(join(directory, logFile));
+    if (inspecting && !options.inspect) throw new Error(`${directory} belongs to a node of a cluster. Start it with the options for the cluster`);
+    let node: ClusterNode | undefined;
+    const writer = cluster
+      ? new ThreadClient('../cluster/writer-thread.js', { directory, name: cluster.name, nodes: Object.keys(cluster.nodes) }, (notice) => { node?.notice(notice); })
+      : new ThreadClient('./writer-thread.js', { directory });
     let scanner: ThreadClient | undefined;
     let instance: InstanceLock | undefined;
     try {
       await writer.ready;
-      scanner = new ThreadClient('./reader-thread.js', directory);
+      scanner = new ThreadClient('./reader-thread.js', { directory });
       await scanner.ready;
       const lock = instance = InstanceLock.acquire(join(directory, 'instances'));
+      const reader = new MetadataReader(directory);
+      node = cluster && new ClusterNode({
+        configuration: cluster, directory, writer, files: () => files, onGarbage: () => { store.scheduleGarbage(); }, onError: (error) => { store.report(error); },
+        resync: (bucket) => store.replicateAgain(bucket), missing: { list: (after, limit) => reader.missingFiles(after, limit), has: (file) => reader.isMissing(file) }, settled: async () => { await store.garbageFlight?.catch(() => {}); },
+      });
       const files = new BlobFiles(join(directory, 'blobs'), {
         reserve: async (file) => { await writer.call('reserve', { file, instance: lock.id }); },
         release: async (file) => { await writer.call('release', { file }); store.scheduleGarbage(); },
-      });
-      const store: FileObjectStore = new FileObjectStore(directory, writer, scanner, new MetadataReader(directory), files, instance, inlineBytes, options.onError);
+      }, node);
+      const store: FileObjectStore = new FileObjectStore(directory, writer, scanner, reader, files, instance, inlineBytes, options.onError, node, inspecting);
+      if (inspecting) return store;
       await store.recover();
       await store.collectGarbage();
       store.recoveryTimer = setInterval(() => store.scheduleRecovery(), 60_000);
       store.recoveryTimer.unref();
+      await node?.start();
       return store;
     } catch (error) {
+      await node?.close();
       instance?.release();
       await scanner?.call('close', undefined).catch(() => {});
       await writer.call('close', undefined).catch(() => {});
@@ -125,11 +150,19 @@ export class FileObjectStore implements ObjectStore {
   }
 
   private write<K extends WriterOperation>(operation: K, args: WriterArgs<K>): Promise<WriterResult<K>> {
-    return this.writer.call(operation, args) as Promise<WriterResult<K>>;
+    // Other nodes keep a file only until somebody else leads.
+    const term = args && typeof args === 'object' && 'blob' in args && 'file' in args.blob ? args.blob.term : undefined;
+    return this.writer.call(operation, args, term) as Promise<WriterResult<K>>;
   }
 
   private report(error: unknown): void {
     try { this.onError?.(error); } catch { /* Background work continues independently. */ }
+  }
+
+  /** Resolves when the store has broken down, so that only a new start can help. */
+  async breakdown(): Promise<Error> {
+    const error = await this.writer.stopped;
+    return this.closing ? new Promise(() => {}) : error;
   }
 
   // Recovery and garbage collection
@@ -153,7 +186,7 @@ export class FileObjectStore implements ObjectStore {
   }
 
   private scheduleGarbage(): void {
-    if (this.closing) return;
+    if (this.closing || this.inspecting) return;
     this.garbageWanted = true;
     if (this.garbageFlight) return;
     void this.collectGarbage().catch((error: unknown) => this.report(error));
@@ -166,6 +199,7 @@ export class FileObjectStore implements ObjectStore {
       let removed = 0;
       for (;;) {
         this.garbageWanted = false;
+        while (this.reader.abandonedUploads() && (!this.cluster || this.cluster.leads && !this.closing)) await this.write('dropUploads', undefined);
         const files = await this.write('garbage', { limit: 512 });
         if (files.length) {
           await this.files.remove(files);
@@ -222,7 +256,7 @@ export class FileObjectStore implements ObjectStore {
       return data && new InlineSource(data);
     }
     try { return await this.files.open(blob.slice(2)); }
-    catch (error) { if (isMissing(error)) return; throw error; }
+    catch (error) { if (isMissing(error)) return this.cluster?.source(blob.slice(2)); throw error; }
   }
 
   async openObject(address: ObjectAddress): Promise<OpenObject> {
@@ -319,7 +353,7 @@ export class FileObjectStore implements ObjectStore {
         for (const earlier of chunks) await file.write(earlier);
         chunks = [];
       }
-      if (file) return { blob: { file: await file.finish() }, size };
+      if (file) return { blob: await file.finish(), size };
     } catch (error) {
       await file?.abort().catch((failure: unknown) => this.report(failure));
       throw error;
@@ -334,7 +368,11 @@ export class FileObjectStore implements ObjectStore {
       this.scheduleGarbage();
       return result;
     } catch (error) {
-      if ('file' in blob) await this.files.discard(blob.file).catch((failure: unknown) => this.report(failure));
+      if ('file' in blob) {
+        await this.files.discard(blob.file).catch((failure: unknown) => this.report(failure));
+        // Unless it is certain that nothing refers to the file, the other nodes have to keep it.
+        if (blob.term !== undefined && error instanceof S3Error && error.code !== 'ServiceUnavailable' && error.code !== 'SlowDown') this.cluster?.drop(blob.file, blob.term);
+      }
       throw error;
     }
   }
@@ -355,7 +393,7 @@ export class FileObjectStore implements ObjectStore {
     const { source } = input;
     const { info } = source;
     const checksum = input.checksum ?? defaultChecksum;
-    const blob = info.encryption || input.dataKey ? undefined : this.fileOf.get(source);
+    const blob = info.encryption || input.dataKey || this.cluster ? undefined : this.fileOf.get(source);
     // An unencrypted file whose digests are known can be copied by the kernel.
     if (blob !== undefined && info.checksums?.[checksum] !== undefined && /^[0-9a-f]{32}$/u.test(info.etag)) {
       let file: string | undefined;
@@ -559,6 +597,9 @@ export class FileObjectStore implements ObjectStore {
     return;
   }
 
+  /** How many data files this node of a cluster still has to fetch from another one. */
+  missingFiles(): number { return this.reader.missingCount(); }
+
   /** Fails unless the store can read and write. */
   async check(): Promise<void> {
     this.reader.listBuckets({ limit: 1 });
@@ -576,7 +617,8 @@ export class FileObjectStore implements ObjectStore {
       await this.recoveryFlight;
       await this.garbageFlight?.catch(() => {});
       await this.files.close();
-      await this.collectGarbage().catch((error: unknown) => this.report(error));
+      if (!this.inspecting) await this.collectGarbage().catch((error: unknown) => this.report(error));
+      await this.cluster?.close();
       this.reader.close();
       await this.scanner.call('close', undefined).catch((error: unknown) => this.report(error));
       try { await this.writer.call('close', undefined); } finally { this.instance.release(); }

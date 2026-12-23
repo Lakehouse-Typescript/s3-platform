@@ -71,6 +71,11 @@ export class MetadataReader {
     return entry;
   }
 
+  /** Whether there are parts of a deleted object that nobody reads any more. */
+  abandonedUploads(): boolean {
+    return this.row('SELECT 1 FROM uploads WHERE state=2 AND NOT EXISTS (SELECT 1 FROM leases WHERE leases.upload=uploads.id) LIMIT 1') !== undefined;
+  }
+
   bucket(name: string): BucketInfo { return this.bucketEntry(name).info; }
 
   listBuckets(input: { owner?: string; prefix?: string; after?: string; limit?: number }): BucketInfo[] {
@@ -147,8 +152,16 @@ export class MetadataReader {
 
   /** Processes that have notes in the database, whether or not they still run. */
   instances(): string[] {
-    return this.rows('SELECT instance FROM pending UNION SELECT instance FROM leases').map((row) => String(row.instance));
+    // Those with a colon stand for a time in which another node sent files.
+    return this.rows('SELECT instance FROM pending UNION SELECT instance FROM leases').map((row) => String(row.instance)).filter((instance) => !instance.includes(':'));
   }
+
+  /** Files that this node of a cluster still has to fetch. */
+  missingFiles(after: string, limit: number): string[] {
+    return this.rows('SELECT file FROM missing WHERE file>? ORDER BY file LIMIT ?', after, limit).map((row) => String(row.file));
+  }
+  isMissing(file: string): boolean { return this.row('SELECT 1 FROM missing WHERE file=?', file) !== undefined; }
+  missingCount(): number { return Number(this.row('SELECT count(*) AS count FROM missing')!.count); }
 
   document(kind: string, name: string): { value: string; revision: number } | undefined {
     const row = this.row('SELECT value,revision FROM documents WHERE kind=? AND name=?', kind, name);

@@ -1,3 +1,4 @@
+import type { IncomingMessage } from 'node:http';
 import type { KeyProvider } from '../crypto/key-provider.js';
 import type { S3Action } from '../iam/actions.js';
 import type { Account, AccountDirectory, Principal } from '../iam/principal.js';
@@ -90,6 +91,14 @@ export interface ObjectEvent {
   readonly remoteAddress?: string;
 }
 
+/** The connection that a request came over. */
+export interface ClientConnection {
+  readonly address: string;
+  readonly secure: boolean;
+  readonly tlsVersion?: string;
+  readonly cipher?: string;
+}
+
 /** Settings of a server or request handler. The store, the region and resolveCredential are required. */
 export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly store: ObjectStore;
@@ -125,6 +134,8 @@ export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly bucketDefaults?: 'secure' | 'legacy';
   /** Take the client address and protocol from the X-Forwarded headers of a trusted proxy. */
   readonly trustProxy?: boolean;
+  /** Knows the connections of requests that another server has passed on. For all others it returns undefined. */
+  readonly clientOf?: (request: IncomingMessage) => ClientConnection | undefined;
   /** Largest object accepted in one request, and largest part. */
   readonly maximumObjectBytes?: number;
   /** Destinations that bucket notifications may name, by ARN. */

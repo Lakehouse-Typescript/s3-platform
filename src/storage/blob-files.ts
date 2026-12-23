@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, mkdir, open, rmdir, unlink, type FileHandle } from 'node:fs/promises';
+import { access, copyFile, mkdir, open, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readBuffers } from './read-buffers.js';
 import { Sealer, sealedChunkBytes, sealedOffset, sealedSaltBytes, sealedSize, sealedTagBytes, Unsealer } from '../crypto/sealed-stream.js';
@@ -46,6 +46,29 @@ export interface FileReservations {
   release(file: string): Promise<void>;
 }
 
+/** Sends a new file to other machines while it is written here. */
+export interface FileCopy {
+  /** The time for which the others keep the file. */
+  readonly term: number;
+  write(chunks: readonly Uint8Array[]): Promise<void>;
+  /** Resolves once enough of them have the file on disk. */
+  finish(): Promise<void>;
+  abort(): void;
+}
+
+export interface FileCopies {
+  copy(file: string): FileCopy;
+  /** Says that a file which was sent will not be used. */
+  drop(file: string, term: number): void;
+  /** Finds a file that is not here. */
+  source(file: string): Promise<BlobSource | undefined>;
+  /** Stops writing a file that is about to be deleted. */
+  forget(file: string): Promise<void>;
+}
+
+/** The name of a file that is not complete yet, or was not when the server stopped. */
+const partOf = (path: string): string => path + '.part';
+
 /** Immutable data files. Names are reserved in the database first, so a crash cannot leave unknown files behind. */
 export class BlobFiles {
   private readonly directories = new DirectorySync();
@@ -54,7 +77,7 @@ export class BlobFiles {
   private used = 0;
   private refill: Promise<void> | undefined;
 
-  constructor(private readonly root: string, private readonly reservations: FileReservations) {}
+  constructor(private readonly root: string, private readonly reservations: FileReservations, private readonly copies?: FileCopies) {}
 
   path(file: string): string { return join(this.root, file); }
 
@@ -104,7 +127,9 @@ export class BlobFiles {
       const handle = await this.withDirectory(file, () => open(this.path(file), 'wx', 0o600));
       const directory = this.syncDirectoryOf(file);
       directory.catch(() => {});
-      return new BlobWriter(file, handle, directory, () => this.discard(file), dataKey ? new Sealer(dataKey) : undefined);
+      let copy: FileCopy | undefined;
+      try { copy = this.copies?.copy(file); } catch (error) { await handle.close(); throw error; }
+      return new BlobWriter(file, handle, directory, () => this.discard(file), dataKey ? new Sealer(dataKey) : undefined, copy);
     } catch (error) {
       await this.discard(file);
       throw error;
@@ -126,6 +151,27 @@ export class BlobFiles {
     }
   }
 
+  /** Stores a file that comes from another machine under the name that it has there. */
+  async receive(file: string, body: AsyncIterable<Uint8Array>, signal: AbortSignal): Promise<void> {
+    const part = partOf(this.path(file));
+    const writer = new BlobWriter(file, await this.withDirectory(file, () => open(part, 'w', 0o600)), Promise.resolve(), () => Promise.resolve());
+    try {
+      for await (const chunk of body) {
+        signal.throwIfAborted();
+        await writer.write(chunk);
+      }
+      await writer.finish();
+      signal.throwIfAborted();
+      await rename(part, this.path(file));
+      await this.syncDirectoryOf(file);
+    } catch (error) {
+      await writer.abort();
+      throw error;
+    }
+  }
+
+  exists(file: string): Promise<boolean> { return access(this.path(file)).then(() => true, () => false); }
+
   private syncDirectoryOf(file: string): Promise<void> { return this.directories.sync(join(this.root, file.split('/')[0]!)); }
 
   /** Lets the garbage collector remove a file, unless it was published after all. */
@@ -135,8 +181,11 @@ export class BlobFiles {
   async remove(files: readonly string[]): Promise<void> {
     const directories = new Set<string>();
     for (const file of files) {
-      try { await unlink(this.path(file)); }
-      catch (error) { if (!isMissing(error)) throw error; }
+      await this.copies?.forget(file);
+      for (const path of this.copies ? [this.path(file), partOf(this.path(file))] : [this.path(file)]) {
+        try { await unlink(path); }
+        catch (error) { if (!isMissing(error)) throw error; }
+      }
       directories.add(file.split('/')[0]!);
     }
     await Promise.all([...directories].map((directory) => this.settleRemoval(directory)));
@@ -175,7 +224,7 @@ export class BlobWriter {
 
   constructor(
     readonly file: string, private readonly handle: FileHandle, private readonly directory: Promise<void>,
-    private readonly discard: () => Promise<void>, private readonly sealer?: Sealer,
+    private readonly discard: () => Promise<void>, private readonly sealer?: Sealer, private readonly copy?: FileCopy,
   ) { if (sealer) this.queue(sealer.salt); }
 
   private queue(bytes: Uint8Array): void {
@@ -196,6 +245,8 @@ export class BlobWriter {
     let chunks = this.chunks;
     this.chunks = [];
     this.bytes = 0;
+    const copied = chunks.length ? this.copy?.write(chunks) : undefined;
+    copied?.catch(() => {});
     while (chunks.length) {
       // The system call accepts a limited number of buffers.
       const batch = chunks.slice(0, 1000);
@@ -207,20 +258,25 @@ export class BlobWriter {
       if (bytesWritten > 0) rest[0] = rest[0]!.subarray(bytesWritten);
       chunks = rest;
     }
+    await copied;
   }
 
-  /** Makes the file durable. It still needs to be published in the database. */
-  async finish(): Promise<string> {
+  /** Makes the file durable. It still needs to be published in the database. Returns the term that this has to happen in. */
+  async finish(): Promise<{ file: string; term?: number }> {
     if (this.sealer) for (const piece of this.sealer.finish()) this.queue(piece);
     await this.flight;
     await this.flush();
+    const copied = this.copy?.finish();
+    copied?.catch(() => {});
     await this.handle.datasync();
     await this.handle.close();
     await this.directory;
-    return this.file;
+    await copied;
+    return { file: this.file, ...(this.copy ? { term: this.copy.term } : {}) };
   }
 
   async abort(): Promise<void> {
+    this.copy?.abort();
     await this.flight?.catch(() => {});
     await this.handle.close().catch(() => {});
     await this.directory.catch(() => {});

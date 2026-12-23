@@ -20,7 +20,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Temporary credentials | AssumeRole, AssumeRoleWithWebIdentity, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs, session tags | SAML, MFA, source identities, managed policies as session policies. Requests that ask for them are refused |
 | Lifecycle | Expiration, transitions between storage classes, noncurrent versions, abandoned uploads, restore | |
 | Replication | Rules with prefixes, tags and priorities, delete markers, existing objects, changes to replicas, SSE-S3 and SSE-KMS, storage class and key of the replicas | Replication Time Control, change of the owner. It is accepted, but the owner of the destination bucket always owns the replicas |
-| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Inventory, analytics, metrics, intelligent tiering, acceleration, metadata tables, access control by bucket tags |
+| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment, inventories as CSV and Parquet, request metrics with filters, access control by bucket tags | Analytics, archive tiers of intelligent tiering, acceleration, metadata tables, inventories as ORC |
 
 What the server cannot do gets an error, such as `NotImplemented`, and is never ignored. That also goes for calls it does not know, which would otherwise end up as the plain call for the object, and for unknown elements in a document. A misspelled filter in a lifecycle rule would otherwise delete the whole bucket.
 
@@ -68,7 +68,7 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 | AWS SDK for JavaScript v3 | The test suite of this repository |
 | rclone, s5cmd, s3cmd 2.4 | Copy, sync, check, server side copy, purge |
 | MinIO `mc`, minio-py | Mirror, versions, undo, retention, legal hold, lifecycle, tags, compose |
-| Terraform with the AWS provider 6.75 | Creates 31 resources of S3 and IAM, finds nothing to change in a second plan, and removes them again |
+| Terraform with the AWS provider 6.75 | Creates 38 resources of S3 and IAM, finds nothing to change in a second plan, and removes them again |
 | Keycloak 26.4 with the AWS CLI | Signs in with ID and access tokens, tags from the token, and new signing keys while the server runs |
 | Credentials per table of iceberg-typescript | Assumes a role with a policy for one table, then reads and writes with it |
 | Delta Lake (delta-rs 1.7) | 40 concurrent commits with conditional writes, compaction |
@@ -91,6 +91,9 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - An assumed role ends together with the access key that asked for it. At AWS it goes on until it expires.
 - The operator lists the identity providers that accounts may use. Thumbprints are stored but not used, because the server checks the certificate of the provider. Trust policies can test every claim of a token, not only the ones that AWS picks for each provider.
 - STS and IAM take a signature that leaves out the body over HTTPS only. boto3 sends those with `signature_version='s3v4'`, which is meant for S3.
+- Inventories come within minutes after a setting is new or changed, then every day or every Sunday (UTC). There are no fields for event holds. The policy of the destination has to let in `s3.amazonaws.com`, as at AWS.
+- Metrics configurations count into the Prometheus metrics in place of CloudWatch. A deletion does not look at the tags of the object, so it does not count for a filter with tags.
+- TagResource, UntagResource and ListTagsForResource of S3 Control work for buckets. AWS clients put the account number in front of the host name for them, so `111111111111.s3.example.com` has to lead to the server too.
 - Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
 - Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. The access key for them needs the permissions of ordinary writes besides `s3:ReplicateObject` and its kind. A rule in the older form, without a filter, needs no priority and includes delete markers.
 - The root of an account may assume roles. AWS allows that only to users and other roles.

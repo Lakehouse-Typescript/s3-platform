@@ -1,21 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { createWriteKey } from '../http/encryption.js';
+import { deliver, findBucket, owningAccount, type DeliveryOptions } from './deliveries.js';
 import { acceptsLogs, type LoggingConfiguration } from '../http/logging-config.js';
-import type { BucketEncryption } from '../http/encryption.js';
-import type { ObjectEvent, RequestRecord, S3ServerOptions } from '../http/options.js';
-import { createAccount, defaultAccountId } from '../iam/static.js';
+import type { RequestRecord } from '../http/options.js';
 import { objectBody } from '../protocol/body.js';
-import { S3Error } from '../protocol/errors.js';
-import { changeOrigin } from '../storage/notifications.js';
-import type { BucketInfo, ObjectStore } from '../storage/types.js';
 import { Schedule } from './schedule.js';
 
 /** Settings of the access log writer. Use the same accounts, region and keys as for the server. */
-export interface AccessLogWriterOptions extends Pick<S3ServerOptions, 'accounts' | 'defaultAccount' | 'eventTargets' | 'keyProvider' | 'region'> {
-  readonly store: ObjectStore;
+export interface AccessLogWriterOptions extends DeliveryOptions {
   /** How often collected lines become log objects. Five minutes by default. */
   readonly intervalMs?: number;
-  readonly onEvent?: (event: ObjectEvent) => void;
   readonly onError?: (error: unknown) => void;
 }
 
@@ -95,16 +88,8 @@ export class AccessLogWriter {
     this.flights.add(flight);
   }
 
-  private async bucket(name: string): Promise<BucketInfo | undefined> {
-    try { return await this.options.store.getBucket(name); }
-    catch (error) {
-      if (error instanceof S3Error && error.code === 'NoSuchBucket') return;
-      throw error;
-    }
-  }
-
   private async add(name: string, record: RequestRecord, operation?: string): Promise<void> {
-    const bucket = await this.bucket(name);
+    const bucket = await findBucket(this.options.store, name);
     const configuration = bucket?.configuration.logging as LoggingConfiguration | undefined;
     if (!bucket || !configuration) return;
     // A request that failed to authenticate was refused before anyone looked at the bucket.
@@ -133,20 +118,16 @@ export class AccessLogWriter {
   }
 
   private async deliver(source: string, { configuration, lines, startedAt }: Batch): Promise<void> {
-    const { store, region, keyProvider } = this.options;
-    const [sourceBucket, target] = [await this.bucket(source), await this.bucket(configuration.bucket)];
+    const { store, region } = this.options;
+    const [sourceBucket, target] = [await findBucket(store, source), await findBucket(store, configuration.bucket)];
     if (!sourceBucket || !target) return;
-    const account = this.options.accounts?.byCanonicalId(sourceBucket.owner) ?? this.options.defaultAccount ?? createAccount({ id: defaultAccountId });
+    const account = owningAccount(this.options, sourceBucket);
     const at = new Date(configuration.partitioned === 'EventTime' ? startedAt : Date.now());
     const [year, month, day] = [at.getUTCFullYear(), two(at.getUTCMonth() + 1), two(at.getUTCDate())];
     const folder = configuration.partitioned ? `${account.id}/${region}/${source}/${year}/${month}/${day}/` : '';
     const key = `${configuration.prefix}${folder}${year}-${month}-${day}-${two(at.getUTCHours())}-${two(at.getUTCMinutes())}-${two(at.getUTCSeconds())}-${
       randomBytes(8).toString('hex').toUpperCase()}`;
     if (!acceptsLogs(target, sourceBucket, account.id, key)) return;
-    const encryption = target.configuration.encryption as BucketEncryption | undefined;
-    const writeKey = await createWriteKey({ settings: { region, account, ...(keyProvider ? { keyProvider } : {}) } }, encryption ? { managed: encryption } : undefined, target.name, key);
-    const stored = await store.putObject({ bucket: target.name, key, owner: target.owner, metadata: { contentType: 'text/plain', userMetadata: {} }, ...writeKey,
-      ...changeOrigin(target, this.options.eventTargets, ['ObjectCreated:Put']) }, objectBody(lines.join('')));
-    this.options.onEvent?.({ name: 'ObjectCreated:Put', bucket: target.name, key, versionId: stored.versionId, size: stored.size, etag: stored.etag, at: Date.now() });
+    await deliver(this.options, { source: sourceBucket, target, key, contentType: 'text/plain' }, objectBody(lines.join('')));
   }
 }

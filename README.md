@@ -199,7 +199,7 @@ process.once('SIGTERM', () => server.close(() => void store.close()));
 - To look up keys elsewhere, pass your own `resolveCredential`. It may be asynchronous. `authorize` adds a last check to every S3 request.
 - `tokenVerifier: new TokenVerifier(['https://keycloak.example.com/realms/main'])` accepts the tokens of these identity providers. A second argument sets the `fetch` function that gets their keys.
 - `createS3RequestHandler` gives a handler for a server that you already have, and `attachS3Handler` connects it.
-- `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher`, `Replicator` and `LifecycleWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event. The replicator goes into `replicationTargets`.
+- `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher`, `Replicator`, `LifecycleWorker` and `InventoryWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event. The replicator goes into `replicationTargets`.
 - `ObjectStore` is the interface to implement for another kind of storage.
 
 The store also works without HTTP. Failures are `S3Error` objects with the S3 error code in `code`.
@@ -225,9 +225,24 @@ try {
 
 **Processes.** `--workers 4` answers requests in four processes. Hashing, file access and the database run on other threads in any case, so one process goes a long way.
 
-**Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
+**Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. A metrics configuration of a bucket adds counters of its own there, for a prefix or for tags. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
 
 **Notifications.** `--event-targets-file` maps ARNs to webhooks: `{ "arn:aws:sqs:us-east-1:111111111111:queue": { "url": "https://example.com/hook" } }`. Buckets name the ARN in their notification configuration. An event is stored in the same transaction as the change it reports, so neither exists without the other. It is kept until the webhook accepts it, for a day at most, and may arrive twice after a crash.
+
+**Inventories.** A bucket can list its objects in another bucket every day or week, as compressed CSV or as Parquet, for DuckDB or Spark to read. The policy of the other bucket has to allow it:
+
+```sh
+aws s3api put-bucket-policy --bucket reports --policy '{ "Version": "2012-10-17", "Statement": [{
+  "Effect": "Allow", "Principal": { "Service": "s3.amazonaws.com" }, "Action": "s3:PutObject", "Resource": "arn:aws:s3:::reports/*",
+  "Condition": { "ArnLike": { "aws:SourceArn": "arn:aws:s3:::lakehouse" } } }] }'
+aws s3api put-bucket-inventory-configuration --bucket lakehouse --id objects --inventory-configuration '{
+  "Id": "objects", "IsEnabled": true, "IncludedObjectVersions": "Current", "Schedule": { "Frequency": "Daily" },
+  "OptionalFields": ["Size", "LastModifiedDate", "ETag", "StorageClass"],
+  "Destination": { "S3BucketDestination": { "Bucket": "arn:aws:s3:::reports", "Format": "Parquet" } }
+}'
+```
+
+The first report comes within minutes. `manifest.json` names its files.
 
 **Backup.** Stop the server and copy the data directory, or take a snapshot of the volume, which may happen while the server runs. `s3-platform verify --data-dir ./copy` reads everything and compares it with the checksums.
 

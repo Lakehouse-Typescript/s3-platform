@@ -41,8 +41,8 @@ export class RequestContext {
   virtualHost = false;
   /** Filled in once the bucket has been looked up. */
   bucketInfo: BucketInfo | undefined;
-  /** Details for the access log. */
-  readonly logged: { versionId?: string; objectSize?: number; aclRequired?: boolean; related?: RelatedObject[] } = {};
+  /** Details for the access log and the metrics. */
+  readonly logged: { versionId?: string; objectSize?: number; tags?: Readonly<Record<string, string>>; aclRequired?: boolean; related?: RelatedObject[] } = {};
   /** The options of the operation: the request's headers, or the fields of an uploaded form. */
   headers: RequestHeaders;
   /** When the first byte of the response was sent. */

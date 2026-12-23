@@ -121,6 +121,7 @@ export async function copyObject(context: RequestContext): Promise<void> {
     }, sourceKey);
     context.logged.versionId = stored.versionId;
     context.logged.objectSize = stored.size;
+    if (stored.tags) context.logged.tags = stored.tags;
     context.logged.related = [{
       role: 'copy-source', bucket: sourceBucket.name, bucketOwner: sourceBucket.owner, key: info.key, versionId: info.versionId, size: info.size, status: 200,
     }];

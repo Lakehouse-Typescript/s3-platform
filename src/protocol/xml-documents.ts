@@ -14,6 +14,8 @@ const notification = { ...texts('Id', 'Event'), Filter: { S3Key: { FilterRule: t
 
 /** The documents that S3 clients send, with everything that AWS knows in them, whether this server can do it or not. */
 const documents = {
+  AbacStatus: status,
+  AccelerateConfiguration: status,
   AccessControlPolicy: { Owner: texts('DisplayName', 'ID'), AccessControlList: grants },
   BucketLoggingStatus: {
     LoggingEnabled: {
@@ -28,6 +30,10 @@ const documents = {
   CORSConfiguration: { CORSRule: texts('ID', 'AllowedHeader', 'AllowedMethod', 'AllowedOrigin', 'ExposeHeader', 'MaxAgeSeconds') },
   CreateBucketConfiguration: { LocationConstraint: null, Location: texts('Type', 'Name'), Bucket: texts('DataRedundancy', 'Type'), Tags: tag },
   Delete: { Object: texts('Key', 'VersionId', 'ETag', 'LastModifiedTime', 'Size'), Quiet: null },
+  InventoryConfiguration: {
+    ...texts('Id', 'IsEnabled', 'IncludedObjectVersions'), Filter: texts('Prefix'), OptionalFields: texts('Field'), Schedule: texts('Frequency'),
+    Destination: { S3BucketDestination: { ...texts('AccountId', 'Bucket', 'Format', 'Prefix'), Encryption: { 'SSE-S3': {}, 'SSE-KMS': texts('KeyId') } } },
+  },
   LegalHold: status,
   LifecycleConfiguration: {
     Rule: {
@@ -37,6 +43,7 @@ const documents = {
       NoncurrentVersionExpiration: texts('NoncurrentDays', 'NewerNoncurrentVersions'), AbortIncompleteMultipartUpload: texts('DaysAfterInitiation'),
     },
   },
+  MetricsConfiguration: { Id: null, Filter: { ...texts('Prefix', 'AccessPointArn'), ...tag, And: { ...texts('Prefix', 'AccessPointArn'), ...tag } } },
   NotificationConfiguration: {
     TopicConfiguration: { ...notification, Topic: null }, QueueConfiguration: { ...notification, Queue: null },
     CloudFunctionConfiguration: { ...notification, ...texts('CloudFunction', 'InvocationRole') }, EventBridgeConfiguration: {},
@@ -62,6 +69,7 @@ const documents = {
     Rule: { ApplyServerSideEncryptionByDefault: texts('SSEAlgorithm', 'KMSMasterKeyID'), BucketKeyEnabled: null, BlockedEncryptionTypes: texts('EncryptionType') },
   },
   Tagging: { TagSet: tag },
+  TagResourceRequest: { Tags: tag },
   VersioningConfiguration: texts('MfaDelete', 'Status'),
   WebsiteConfiguration: {
     ErrorDocument: texts('Key'), IndexDocument: texts('Suffix'), RedirectAllRequestsTo: texts('HostName', 'Protocol'),

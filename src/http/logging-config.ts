@@ -1,8 +1,7 @@
-import { bucketAcl, effectiveOwnership, parsedBucketPolicy } from './bucket-access.js';
+import { bucketAcl, effectiveOwnership } from './bucket-access.js';
 import type { RequestContext } from './context.js';
+import { serviceDecision } from './service-access.js';
 import { logDelivery } from '../iam/acl.js';
-import { evaluatePolicies } from '../iam/policy.js';
-import type { Principal } from '../iam/principal.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlWrap } from '../protocol/xml.js';
 import { childElement, childText, type XmlNode } from '../protocol/xml-input.js';
@@ -16,16 +15,9 @@ export interface LoggingConfiguration {
   readonly simplePrefix?: boolean;
 }
 
-const loggingService: Principal = { type: 'service', arn: 'logging.s3.amazonaws.com', userId: 'logging.s3.amazonaws.com', policies: [] };
-
 /** Whether a bucket lets the log service write logs about another bucket into it. */
 export function acceptsLogs(target: BucketInfo, source: BucketInfo, sourceAccount: string | undefined, key: string): boolean {
-  const policy = parsedBucketPolicy(target)?.policy;
-  const decision = policy ? evaluatePolicies([policy], {
-    principal: loggingService, action: 's3:PutObject', resource: `arn:aws:s3:::${target.name}/${key}`,
-    condition: (name) => name === 'aws:sourcearn' ? ['arn:aws:s3:::' + source.name] : name === 'aws:sourceaccount' && sourceAccount !== undefined
-      ? [sourceAccount] : name === 'aws:securetransport' || name === 'aws:principalisawsservice' ? ['true'] : undefined,
-  }) : 'none';
+  const decision = serviceDecision('logging.s3.amazonaws.com', target, source, sourceAccount, key);
   if (decision === 'deny') return false;
   if (decision === 'allow') return true;
   return effectiveOwnership(target) !== 'BucketOwnerEnforced' && bucketAcl(target)?.grants.some(({ grantee, permission }) =>

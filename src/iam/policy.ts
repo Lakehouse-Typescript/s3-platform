@@ -68,7 +68,7 @@ const conditionKeys = new Set([
   's3:x-amz-object-ownership', 's3:x-amz-server-side-encryption', 's3:x-amz-server-side-encryption-aws-kms-key-id',
   's3:x-amz-server-side-encryption-customer-algorithm', 's3:x-amz-storage-class', 's3:x-amz-website-redirect-location',
 ]);
-const taggedKeys = ['aws:principaltag/', 'aws:requesttag/', 'aws:resourcetag/', 's3:existingobjecttag/', 's3:requestobjecttag/'];
+const taggedKeys = ['aws:principaltag/', 'aws:requesttag/', 'aws:resourcetag/', 's3:buckettag/', 's3:existingobjecttag/', 's3:requestobjecttag/'];
 
 const numeric = (test: (left: number, right: number) => boolean) => (left: string, right: string) => {
   const [a, b] = [Number(left), Number(right)];

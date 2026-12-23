@@ -53,6 +53,8 @@ export interface BucketChange {
   readonly objectLock?: ObjectLockSettings;
   /** Replaces the named entries. A null value removes one. */
   readonly configuration?: Readonly<Record<string, unknown>>;
+  /** Makes the change only if the bucket still has this revision. Otherwise it fails with ConditionalRequestConflict. */
+  readonly ifRevision?: number;
 }
 
 /** Counts all versions, but not unfinished uploads. */

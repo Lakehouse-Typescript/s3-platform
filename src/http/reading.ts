@@ -46,6 +46,7 @@ async function admit(context: RequestContext, target: ReadTarget, info: ObjectVe
   await context.authorize({ action: actions[versionId === undefined ? 0 : 1], bucket, key, versionId, object: info });
   context.logged.versionId = info.versionId;
   context.logged.objectSize = info.size;
+  if (info.tags) context.logged.tags = info.tags;
 }
 
 /** Looks an object up and checks that the caller may see it. */

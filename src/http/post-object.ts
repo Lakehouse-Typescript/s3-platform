@@ -217,6 +217,7 @@ export async function postObject(context: RequestContext, principalOf: (credenti
   }, limited(body, limits));
   context.logged.versionId = stored.versionId;
   context.logged.objectSize = stored.size;
+  if (stored.tags) context.logged.tags = stored.tags;
   const { etag } = validatorHeaders(stored);
   const location = `${context.secure ? 'https' : 'http'}://${context.sentHeaders.get('host')}/${context.virtualHost ? '' : bucket.name + '/'}${key.split('/').map(awsEncode).join('/')}`;
   const headers = { etag, location, ...writtenVersion(bucket, stored.versionId), ...checksumHeaders(stored), ...encryptionHeaders(context, stored.encryption) };

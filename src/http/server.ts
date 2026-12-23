@@ -4,8 +4,10 @@ import { createServer as createTlsServer, type ServerOptions as TlsServerOptions
 import type { Duplex } from 'node:stream';
 import { admitToBucket } from './bucket-access.js';
 import { assertSignatureV2, RequestContext, type ServerSettings } from './context.js';
+import { handleControlRequest, isControlRequest, selectResource } from './control-service.js';
 import { addCorsHeaders, preflight } from './cors.js';
 import { identityService } from './identity-service.js';
+import { matchingMetrics } from './metrics-config.js';
 import type { RequestRecord, S3ServerOptions } from './options.js';
 import { postObject } from './post-object.js';
 import { handleQueryRequest, isQueryRequest } from './query-api.js';
@@ -64,6 +66,11 @@ async function authenticate(context: RequestContext, principalOf: (credential: A
 async function dispatch(context: RequestContext, principalOf: (credential: AccessCredential) => Principal): Promise<void> {
   const { method, bucketName, key } = context;
   if (method === 'OPTIONS') { context.operation = 'PreflightRequest'; return preflight(context); }
+  if (isControlRequest(context)) {
+    selectResource(context);
+    await authenticate(context, principalOf);
+    return handleControlRequest(context);
+  }
   if (isQueryRequest(context)) return handleQueryRequest(context, [tokenService, identityService], principalOf);
   if (bucketName !== undefined) validateBucketName(bucketName);
   await addCorsHeaders(context);
@@ -145,6 +152,7 @@ function createRecord(context: RequestContext, startedAt: number, startedTime: n
   const { request, response, signature, bucketInfo, logged, sentHeaders, tls, principal } = context;
   const text = (name: string) => sentHeaders.all(name)?.[0];
   const optional = <K extends string, V>(name: K, value: V | undefined) => (value === undefined ? {} : { [name]: value }) as { readonly [P in K]?: V };
+  const filters = bucketInfo ? matchingMetrics(bucketInfo, context.operation, context.key, logged.tags) : [];
   const now = performance.now();
   const length = Number(response.getHeader('content-length') ?? 0);
   return {
@@ -156,7 +164,7 @@ function createRecord(context: RequestContext, startedAt: number, startedTime: n
     ...optional('errorCode', errorCode), ...(principal.type === 'anonymous' ? {} : { principal }), ...optional('accessKeyId', signature?.accessKeyId),
     ...optional('bucket', context.bucketName), ...optional('bucketOwner', bucketInfo?.owner), ...optional('key', context.key),
     ...optional('versionId', logged.versionId), ...optional('objectSize', logged.objectSize),
-    ...optional('aclRequired', logged.aclRequired), ...optional('related', logged.related), ...optional('userAgent', text('user-agent')),
+    ...optional('aclRequired', logged.aclRequired), ...optional('related', logged.related), ...(filters.length ? { metricsFilters: filters } : {}), ...optional('userAgent', text('user-agent')),
     ...optional('referer', text('referer')), ...optional('host', text('host')), ...optional('signatureVersion', signature?.version),
     ...optional('authenticationType', signature?.type), ...optional('tlsVersion', tls?.getProtocol() ?? undefined), ...optional('cipher', tls?.getCipher()?.name),
   };

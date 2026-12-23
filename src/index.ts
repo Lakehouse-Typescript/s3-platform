@@ -12,6 +12,7 @@ export { SessionIssuer, type IdentityProvider, type IdentitySource, type Role, t
 export { TokenVerifier, type TokenClaims, type WebToken } from './iam/web-identity.js';
 export type { Acl, AclPermission, Grant, Grantee } from './iam/acl.js';
 export { LocalKeyProvider, type GeneratedKey, type KeyProvider } from './crypto/key-provider.js';
+export { InventoryWorker, type InventoryReport, type InventoryWorkerOptions } from './services/inventory.js';
 export { LifecycleWorker, type LifecycleReport, type LifecycleWorkerOptions } from './services/lifecycle.js';
 export { EventDispatcher, type EventDispatcherOptions, type EventTarget } from './services/events.js';
 export { Replicator, type ReplicationProgress, type ReplicationTarget, type ReplicatorOptions } from './services/replication.js';

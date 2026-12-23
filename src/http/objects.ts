@@ -160,6 +160,7 @@ export async function putObject(context: RequestContext): Promise<void> {
   }, body);
   context.logged.versionId = stored.versionId;
   context.logged.objectSize = stored.size;
+  if (stored.tags) context.logged.tags = stored.tags;
   context.respond(200, {
     etag: validatorHeaders(stored).etag, ...writtenVersion(bucket, stored.versionId), ...checksumHeaders(stored),
     ...encryptionHeaders(context, stored.encryption), ...expirationHeader(bucket, stored),

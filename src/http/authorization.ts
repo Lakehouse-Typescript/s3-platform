@@ -1,5 +1,5 @@
 import type { RequestContext } from './context.js';
-import { effectiveOwnership, parsedBucketPolicy, publicAccess } from './bucket-access.js';
+import { bucketTag, effectiveOwnership, parsedBucketPolicy, publicAccess, tagValue } from './bucket-access.js';
 import { aclAllows, type Acl, type AclPermission } from '../iam/acl.js';
 import type { S3Action } from '../iam/actions.js';
 import { evaluatePolicies, type PolicyDecision, type PolicyRequest } from '../iam/policy.js';
@@ -76,15 +76,8 @@ function identityCondition(principal: Principal, name: string): string | undefin
   }
 }
 
-/** Finds a value by its name. If there is none, one whose name has other capital letters counts. */
-function named<T>(values: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
-  if (!values) return;
-  if (Object.hasOwn(values, name)) return values[name];
-  return Object.entries(values).find(([other]) => other.toLowerCase() === name.toLowerCase())?.[1];
-}
-
 /** The value of the tag that a condition key such as aws:principaltag/unit names. */
-const tagOf = (tags: Readonly<Record<string, string>> | undefined, key: string) => named(tags, key.slice(key.indexOf('/') + 1));
+const tagOf = (tags: Readonly<Record<string, string>> | undefined, key: string) => tagValue(tags, key.slice(key.indexOf('/') + 1));
 
 /** Looks up condition keys on demand, because most requests meet no policy with conditions. */
 export function conditionValues(
@@ -93,10 +86,11 @@ export function conditionValues(
   const one = (value: string | undefined) => value === undefined ? undefined : [value];
   const { principal, signature } = context;
   return (key) => {
-    const extra = named(request.conditions, key);
+    const extra = tagValue(request.conditions, key);
     if (extra !== undefined) return typeof extra === 'string' ? [extra] : extra;
     if (key.startsWith('s3:existingobjecttag/')) return one(tagOf(request.object?.tags, key));
     if (key.startsWith('aws:principaltag/')) return one(tagOf(principal.tags, key));
+    if (key.startsWith('aws:resourcetag/') || key.startsWith('s3:buckettag/')) return one(request.bucket && bucketTag(request.bucket, key));
     if (requestHeaderKeys.has(key)) return one(context.option(key.slice(3)));
     switch (key) {
       case 'aws:currenttime': return [new Date().toISOString()];

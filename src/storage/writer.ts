@@ -19,7 +19,7 @@ import {
 import { metadataFile, prepareDatabase } from './schema.js';
 import { WriteTurn } from './write-turn.js';
 import type {
-  BucketInfo, ChangeOrigin, CompleteUploadInput, DeleteObjectInput, DeleteObjectResult, MultipartUploadInfo, ObjectAddress, ObjectChange,
+  BucketChange, BucketInfo, ChangeOrigin, CompleteUploadInput, DeleteObjectInput, DeleteObjectResult, MultipartUploadInfo, ObjectAddress, ObjectChange,
   ObjectAttributes, ObjectVersion, PartInfo, ReplicaIdentity, ReplicatedAttribute, ReplicationState, Retention, UpdateObjectOptions, UploadAddress,
 } from './types.js';
 import {
@@ -226,8 +226,11 @@ export class MetadataWriter {
     return created.info;
   }
 
-  private updateBucket(name: string, change: Partial<BucketInfo>): void {
+  private updateBucket(name: string, change: BucketChange): void {
     const { id, info } = this.bucket(name);
+    if (change.ifRevision !== undefined && change.ifRevision !== info.revision) {
+      throw new S3Error('ConditionalRequestConflict', 'Somebody else changed the bucket at the same time. Try again.');
+    }
     const versioning = change.versioning ?? info.versioning;
     const objectLock = change.objectLock ?? info.objectLock;
     if (objectLock && versioning !== 'Enabled') {

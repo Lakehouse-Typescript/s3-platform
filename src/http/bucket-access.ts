@@ -22,6 +22,23 @@ export function effectiveOwnership(bucket: BucketInfo): ObjectOwnership {
   return bucket.configuration.ownershipControls as ObjectOwnership | undefined ?? 'ObjectWriter';
 }
 
+/** Whether policies may ask about the tags of a bucket. They can only once somebody has turned that on for the bucket. */
+export function usesTagsForAccess(bucket: BucketInfo): boolean { return bucket.configuration.abac === true; }
+
+/** The tag of a bucket that a condition key such as aws:resourcetag/unit names. */
+export function bucketTag(bucket: BucketInfo, conditionKey: string): string | undefined {
+  const name = /^(?:aws:resourcetag|s3:buckettag)\/(.+)$/u.exec(conditionKey)?.[1];
+  if (name === undefined || !usesTagsForAccess(bucket)) return;
+  return tagValue(bucket.configuration.tagging as Readonly<Record<string, string>> | undefined, name);
+}
+
+/** Finds a value by its name. If there is none, one whose name has other capital letters counts. */
+export function tagValue<T>(values: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
+  if (!values) return;
+  if (Object.hasOwn(values, name)) return values[name];
+  return Object.entries(values).find(([other]) => other.toLowerCase() === name.toLowerCase())?.[1];
+}
+
 export function bucketAcl(bucket: BucketInfo): Acl | undefined { return bucket.configuration.acl as Acl | undefined; }
 
 export interface ParsedBucketPolicy { readonly policy: Policy; readonly isPublic: boolean }

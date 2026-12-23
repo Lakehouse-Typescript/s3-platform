@@ -57,6 +57,8 @@ export interface RequestRecord {
   readonly cipher?: string;
   /** Whether only an access control list permitted the request. */
   readonly aclRequired?: boolean;
+  /** The IDs of the metrics configurations of the bucket that the request matches. */
+  readonly metricsFilters?: readonly string[];
   /** Other objects that the request was about: each deletion of a batch, and the source of a copy. */
   readonly related?: readonly RelatedObject[];
 }

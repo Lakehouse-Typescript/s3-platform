@@ -176,6 +176,7 @@ export async function completeMultipartUpload(context: RequestContext): Promise<
   });
   context.logged.versionId = stored.versionId;
   context.logged.objectSize = stored.size;
+  if (stored.tags) context.logged.tags = stored.tags;
   context.respondXml('CompleteMultipartUploadResult', xmlElement('Location', objectUrl(context, bucket.name, key)) +
     xmlElement('Bucket', bucket.name) + xmlElement('Key', key) + xmlElement('ETag', quoteEtag(stored.etag)) + checksumXml(stored), {
     ...writtenVersion(bucket, stored.versionId), ...encryptionHeaders(context, stored.encryption), ...expirationHeader(bucket, stored),

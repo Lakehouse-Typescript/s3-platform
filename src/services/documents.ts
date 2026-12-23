@@ -6,6 +6,7 @@ import type { ExistingVersions } from '../storage/writer-protocol.js';
 export interface DocumentStore extends ObjectStore {
   /** Documents of a kind in the order of their names. */
   documents(kind: string, limit?: number): { name: string; value: string; revision: number }[];
+  putDocument(kind: string, name: string, value: string): Promise<unknown>;
   deleteDocument(kind: string, name: string): Promise<unknown>;
   /** Takes a role that only one process at a time can have, or returns undefined while another one has it. */
   claim(role: string): { release(): void } | undefined;

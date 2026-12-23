@@ -1,5 +1,5 @@
 import {
-  cors, deleteBucketPolicy, emptyConfigurationList, encryption, getAccelerate, getBucketAcl, getBucketPolicy, getBucketPolicyStatus,
+  abac, accelerate, cors, deleteBucketPolicy, emptyConfigurationList, encryption, getBucketAcl, getBucketPolicy, getBucketPolicyStatus,
   getBucketVersioning, getObjectLockConfiguration, lifecycle, logging, notification, ownershipControls, publicAccessBlock,
   putBucketAcl, putBucketPolicy, putBucketVersioning, putObjectLockConfiguration, replication, requestPayment, tagging, website,
 } from './bucket-config.js';
@@ -7,7 +7,9 @@ import { createBucket, deleteBucket, getBucketLocation, headBucket, listBuckets 
 import type { RequestContext } from './context.js';
 import { copyObject } from './copy.js';
 import { deleteObjects } from './delete-objects.js';
+import { inventory } from './inventory-config.js';
 import { listObjects, listObjectVersions } from './listings.js';
+import { metrics } from './metrics-config.js';
 import {
   abortMultipartUpload, completeMultipartUpload, createMultipartUpload, listMultipartUploads, listParts, uploadPart,
 } from './multipart.js';
@@ -19,7 +21,12 @@ import { deleteObject, putObject, readObject } from './objects.js';
 import { S3Error } from '../protocol/errors.js';
 
 type Handler = (context: RequestContext) => Promise<void>;
-export interface Route { readonly operation: string; readonly handle: Handler }
+export interface Route {
+  readonly operation: string;
+  readonly handle: Handler;
+  /** The call that it is instead when the query has an ID. */
+  readonly withId?: Route;
+}
 type Methods = Readonly<Partial<Record<string, Route>>>;
 
 const route = (operation: string, handle: Handler): Route => ({ operation, handle });
@@ -27,13 +34,17 @@ const route = (operation: string, handle: Handler): Route => ({ operation, handl
 const settingRoutes = (name: string, { get, put, remove }: { get: Handler; put: Handler; remove: Handler }, removable = true): Methods => ({
   GET: route('Get' + name, get), PUT: route('Put' + name, put), ...(removable ? { DELETE: route('Delete' + name, remove) } : {}),
 });
+/** The calls of a setting that a bucket can have many times. */
+const listedRoutes = (name: string, { list, get, put, remove }: { list: Handler; get: Handler; put: Handler; remove: Handler }): Methods => ({
+  GET: { ...route(`List${name}s`, list), withId: route('Get' + name, get) }, PUT: route('Put' + name, put), DELETE: route('Delete' + name, remove),
+});
 const notImplemented = () => new S3Error('NotImplemented', 'A header or query you provided implies functionality that is not implemented.');
 const unsupported = (name: string): Route => route(name, () => Promise.reject(notImplemented()));
 
 /** Calls that a query parameter selects, by its name and the method. */
 const bucketSubresources: Readonly<Record<string, Methods>> = {
-  abac: { GET: unsupported('GetBucketAbac'), PUT: unsupported('PutBucketAbac') },
-  accelerate: { GET: route('GetBucketAccelerateConfiguration', getAccelerate), PUT: unsupported('PutBucketAccelerateConfiguration') },
+  abac: settingRoutes('BucketAbac', abac, false),
+  accelerate: settingRoutes('BucketAccelerateConfiguration', accelerate, false),
   acl: { GET: route('GetBucketAcl', getBucketAcl), PUT: route('PutBucketAcl', putBucketAcl) },
   analytics: {
     GET: route('ListBucketAnalyticsConfigurations', emptyConfigurationList('s3:GetAnalyticsConfiguration', 'ListBucketAnalyticsConfigurationResult')),
@@ -46,10 +57,7 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
     GET: route('ListBucketIntelligentTieringConfigurations', emptyConfigurationList('s3:GetIntelligentTieringConfiguration', 'ListBucketIntelligentTieringConfigurationsResult')),
     PUT: unsupported('PutBucketIntelligentTieringConfiguration'), DELETE: unsupported('DeleteBucketIntelligentTieringConfiguration'),
   },
-  inventory: {
-    GET: route('ListBucketInventoryConfigurations', emptyConfigurationList('s3:GetInventoryConfiguration', 'ListInventoryConfigurationsResult')),
-    PUT: unsupported('PutBucketInventoryConfiguration'), DELETE: unsupported('DeleteBucketInventoryConfiguration'),
-  },
+  inventory: listedRoutes('BucketInventoryConfiguration', inventory),
   lifecycle: settingRoutes('BucketLifecycleConfiguration', lifecycle),
   location: { GET: route('GetBucketLocation', getBucketLocation) },
   logging: settingRoutes('BucketLogging', logging, false),
@@ -64,10 +72,7 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
     GET: unsupported('GetBucketMetadataTableConfiguration'), POST: unsupported('CreateBucketMetadataTableConfiguration'),
     DELETE: unsupported('DeleteBucketMetadataTableConfiguration'),
   },
-  metrics: {
-    GET: route('ListBucketMetricsConfigurations', emptyConfigurationList('s3:GetMetricsConfiguration', 'ListMetricsConfigurationsResult')),
-    PUT: unsupported('PutBucketMetricsConfiguration'), DELETE: unsupported('DeleteBucketMetricsConfiguration'),
-  },
+  metrics: listedRoutes('BucketMetricsConfiguration', metrics),
   notification: settingRoutes('BucketNotificationConfiguration', notification, false),
   'object-lock': { GET: route('GetObjectLockConfiguration', getObjectLockConfiguration), PUT: route('PutObjectLockConfiguration', putObjectLockConfiguration) },
   ownershipControls: settingRoutes('BucketOwnershipControls', ownershipControls),
@@ -152,5 +157,6 @@ export function findRoute(context: RequestContext): Route {
   if (found.operation === 'PutObject' && context.query('partNumber') !== undefined) {
     throw new S3Error('InvalidArgument', 'This operation does not accept partNumber without upload-id');
   }
+  if (found.withId && context.query('id') !== undefined) return found.withId;
   return found.operation === 'ListObjects' && context.query('list-type') === '2' ? listV2 : found;
 }

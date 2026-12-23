@@ -1,5 +1,5 @@
 import { aclsNotSupported, aclXml, assertAclAccepted, parseAcl, requestedAcl } from './acls.js';
-import { bucketAcl, effectiveOwnership, parsedBucketPolicy, publicAccess, type ObjectOwnership, type PublicAccessBlock } from './bucket-access.js';
+import { bucketAcl, effectiveOwnership, parsedBucketPolicy, publicAccess, usesTagsForAccess, type ObjectOwnership, type PublicAccessBlock } from './bucket-access.js';
 import type { RequestContext } from './context.js';
 import { corsXml, parseCors, type CorsRule } from './cors.js';
 import type { BucketEncryption } from './encryption.js';
@@ -48,11 +48,13 @@ interface Setting<T> {
   readonly putStatus?: number;
   /** Response headers that belong to the value. */
   readonly headers?: (value: T) => Record<string, string>;
+  /** Fails if the setting cannot be changed as things are. */
+  readonly assertChange?: (bucket: BucketInfo) => void;
 }
 
 /** Most bucket settings work alike: an XML document that is checked, stored and given back. */
 function setting<T>(definition: Setting<T>): { get: Handler; put: Handler; remove: Handler } {
-  const { name, root, read, write, parse, render, missing, putStatus = 200, headers } = definition;
+  const { name, root, read, write, parse, render, missing, putStatus = 200, headers, assertChange } = definition;
   return {
     async get(context) {
       const bucket = await admit(context, read);
@@ -63,12 +65,14 @@ function setting<T>(definition: Setting<T>): { get: Handler; put: Handler; remov
     },
     async put(context) {
       const bucket = await admit(context, write);
+      assertChange?.(bucket);
       const value = await parse(await context.xml(root), context, bucket);
       await context.store.updateBucket(bucket.name, { configuration: { [name]: value } });
       context.respond(putStatus, value === null ? {} : headers?.(value));
     },
     async remove(context) {
       const bucket = await admit(context, write);
+      assertChange?.(bucket);
       await context.store.updateBucket(bucket.name, { configuration: { [name]: null } });
       context.respond(204);
     },
@@ -87,6 +91,31 @@ export const cors = setting<readonly CorsRule[]>({
 export const tagging = setting<Readonly<Record<string, string>>>({
   name: 'tagging', root: 'Tagging', read: 's3:GetBucketTagging', write: 's3:PutBucketTagging', putStatus: 204,
   parse: (root) => parseTagging(root, 50), render: taggingXml, missing: missingError('NoSuchTagSet', 'The TagSet does not exist'),
+  assertChange(bucket) {
+    // Whoever may only do this must not gain access by it.
+    if (usesTagsForAccess(bucket)) throw new S3Error('BadRequest', 'The bucket has ABAC enabled. Use TagResource and UntagResource to change its tags.');
+  },
+});
+
+/** Whether policies may ask about the tags of the bucket. */
+export const abac = setting<boolean>({
+  name: 'abac', root: 'AbacStatus', read: 's3:GetBucketABAC', write: 's3:PutBucketABAC',
+  parse(root) {
+    const status = childText(root, 'Status');
+    return status === 'Enabled' ? true : status === 'Disabled' ? null : malformed();
+  },
+  render: () => xmlElement('Status', 'Enabled'), missing: () => xmlElement('Status', 'Disabled'),
+});
+
+/** There is no network of edge locations here, so a bucket can only be without acceleration. */
+export const accelerate = setting<'Suspended'>({
+  name: 'accelerate', root: 'AccelerateConfiguration', read: 's3:GetAccelerateConfiguration', write: 's3:PutAccelerateConfiguration',
+  parse(root) {
+    const status = childText(root, 'Status');
+    if (status === 'Enabled') throw new S3Error('NotImplemented', 'Transfer acceleration is not supported');
+    return status === 'Suspended' ? status : malformed();
+  },
+  render: (status) => xmlElement('Status', status), missing: () => '',
 });
 
 export const encryption = setting<BucketEncryption>({
@@ -302,11 +331,6 @@ export async function putObjectLockConfiguration(context: RequestContext): Promi
 }
 
 // Settings that this server does not have. Reading them gives the answer of a bucket without them.
-
-export async function getAccelerate(context: RequestContext): Promise<void> {
-  await admit(context, 's3:GetAccelerateConfiguration');
-  context.respondXml('AccelerateConfiguration', '');
-}
 
 export function emptyConfigurationList(action: BucketAction, root: string): Handler {
   return async (context) => {

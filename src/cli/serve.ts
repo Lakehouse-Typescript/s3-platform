@@ -9,6 +9,7 @@ import { createStaticAuthenticator, type StaticConfiguration } from '../iam/stat
 import { limitDigestThreads } from '../protocol/digest-stream.js';
 import { AccessLogWriter } from '../services/access-logs.js';
 import { EventDispatcher, type EventTarget } from '../services/events.js';
+import { InventoryWorker } from '../services/inventory.js';
 import { LifecycleWorker } from '../services/lifecycle.js';
 import { Metrics } from '../services/metrics.js';
 import { Replicator, type ReplicationTarget } from '../services/replication.js';
@@ -206,12 +207,16 @@ async function serveAsWorker(configuration: Configuration): Promise<void> {
 
 async function serveWithStore(configuration: Configuration, store: FileObjectStore): Promise<void> {
   const { listener, settings, targets, eventTargets, workers, lifecycleIntervalMs, lifecycleDayMs } = configuration;
+  const { accounts, defaultAccount } = createStaticAuthenticator(configuration.credentials, { store });
   const events = targets ? new EventDispatcher({ store, region: settings.region, targets, onError: report }) : undefined;
   const replicator = createReplicator(configuration, store);
   const onEvent = () => { events?.wake(); replicator?.wake(); };
   const lifecycle = new LifecycleWorker({
     store, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(lifecycleIntervalMs === undefined ? {} : { intervalMs: lifecycleIntervalMs }),
     ...(lifecycleDayMs === undefined ? {} : { dayMs: lifecycleDayMs }),
+  });
+  const inventory = new InventoryWorker({
+    store, region: settings.region, accounts, defaultAccount, onEvent, onError: report, ...(eventTargets ? { eventTargets } : {}), ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
   });
   let address = '';
   let front: Service;
@@ -226,8 +231,8 @@ async function serveWithStore(configuration: Configuration, store: FileObjectSto
     admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(endpoint.metrics), replicator);
   }
   const background: Service = {
-    start: () => { events?.start(); replicator?.start(); lifecycle.start(); },
-    stop: () => stopAll([() => lifecycle.stop(), ...[events, replicator].map((service) => async () => { await service?.stop(); })]),
+    start: () => { events?.start(); replicator?.start(); lifecycle.start(); inventory.start(); },
+    stop: () => stopAll([() => lifecycle.stop(), () => inventory.stop(), ...[events, replicator].map((service) => async () => { await service?.stop(); })]),
   };
   await run(store, [front, background, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
 }

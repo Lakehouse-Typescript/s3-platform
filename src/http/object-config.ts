@@ -64,9 +64,11 @@ export function parseTagging(root: XmlNode, maximum: number): Record<string, str
   return validateTags(childElements(set, 'Tag').map((tag) => [childText(tag, 'Key', true), childText(tag, 'Value', true)] as const), maximum);
 }
 
-export function taggingXml(tags: Readonly<Record<string, string>>): string {
-  return xmlWrap('TagSet', Object.entries(tags).sort(([a], [b]) => a < b ? -1 : 1).map(([key, value]) => xmlWrap('Tag', xmlElement('Key', key) + xmlElement('Value', value))).join(''));
+export function tagsXml(tags: Readonly<Record<string, string>>): string {
+  return Object.entries(tags).sort(([a], [b]) => a < b ? -1 : 1).map(([key, value]) => xmlWrap('Tag', xmlElement('Key', key) + xmlElement('Value', value))).join('');
 }
+
+export function taggingXml(tags: Readonly<Record<string, string>>): string { return xmlWrap('TagSet', tagsXml(tags)); }
 
 export async function getObjectTagging(context: RequestContext): Promise<void> {
   const { bucket, info } = await find(context, 's3:GetObjectTagging', 's3:GetObjectVersionTagging');

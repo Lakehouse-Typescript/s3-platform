@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { randomId } from './identities.js';
+import { mergeTags, randomId } from './identities.js';
 import { parsePolicy, type Policy } from './policy.js';
 import type { Account, Principal } from './principal.js';
 import type { AccessCredential } from './static.js';
@@ -18,12 +18,22 @@ export interface Role {
   readonly tags?: Readonly<Record<string, string>>;
 }
 
-/** Where the permanent access keys and the roles come from. */
+/** An OpenID Connect provider that an account trusts to know its users. */
+export interface IdentityProvider {
+  /** The audiences that its tokens may have. */
+  readonly clients: readonly string[];
+  /** Vouches for the sessions of its users. */
+  readonly secret: string;
+}
+
+/** Where the permanent access keys, the roles and the identity providers come from. */
 export interface IdentitySource {
   credential(accessKeyId: string): AccessCredential | undefined;
   /** Finds a role by its ARN. */
   role(arn: string): Role | undefined;
-  /** Changes whenever keys, roles or their permissions do. */
+  /** Finds an identity provider by its ARN. */
+  provider(arn: string): IdentityProvider | undefined;
+  /** Changes whenever keys, roles, providers or permissions do. */
   readonly revision: number;
 }
 
@@ -39,16 +49,21 @@ export interface TemporaryCredentials {
 /**
  * What a session is allowed to do: what a role may, what the owner of the access key may, or the part
  * of the latter that a policy names. A policy is optional for the first kind, and only takes away.
+ * Tags count for policies like those of the role or user, and win over them.
  */
 export type SessionRequest =
-  | { readonly type: 'role'; readonly role: string; readonly name: string; readonly policy?: string }
+  | {
+    readonly type: 'role'; readonly role: string; readonly name: string; readonly policy?: string; readonly tags?: Readonly<Record<string, string>>;
+    /** The keys of the tags that go on to further sessions. */
+    readonly transitive?: readonly string[];
+  }
   | { readonly type: 'user' }
-  | { readonly type: 'federated'; readonly name: string; readonly policy?: string };
+  | { readonly type: 'federated'; readonly name: string; readonly policy?: string; readonly tags?: Readonly<Record<string, string>> };
 
 /** The contents of a session token. */
 interface SessionClaims {
   readonly accessKeyId: string;
-  /** The permanent access key that vouches for the session. */
+  /** The permanent access key that vouches for the session, or the ARN of the identity provider. */
   readonly issuer: string;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -72,8 +87,8 @@ export function randomSecret(): string { return randomBytes(30).toString('base64
 
 /**
  * Issues temporary credentials, and recognizes them again. Nothing is stored. A token holds the claims of its session,
- * signed with a key that comes from the secret of the access key it was issued to. Every process with the same
- * configuration accepts it therefore, and it ends together with that access key or its role.
+ * signed with a key that comes from the secret of the access key or identity provider it was issued to. Every process
+ * with the same configuration accepts it therefore, and it ends together with that key or provider, or with its role.
  */
 export class SessionIssuer {
   private readonly sessions = new Map<string, KnownSession>();
@@ -85,8 +100,9 @@ export class SessionIssuer {
 
   /** Finds a role by its ARN. */
   role(arn: string): Role | undefined { return this.source.role(arn); }
+  provider(arn: string): IdentityProvider | undefined { return this.source.provider(arn); }
 
-  /** Creates credentials in the name of a permanent access key. The caller has checked that its owner may have them. */
+  /** Creates credentials in the name of a permanent access key, or of an identity provider given by its ARN. The caller has checked that its owner may have them. */
   issue(issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
     const issuedAt = Date.now();
     const roleId = session.type === 'role' ? this.role(session.role)?.id : undefined;
@@ -141,34 +157,34 @@ export class SessionIssuer {
   }
 
   private seal(issuer: string, payload: string): { readonly token: Buffer; readonly secret: string } {
-    const parent = this.source.credential(issuer);
-    if (!parent) throw invalidToken();
-    const key = createHmac('sha256', parent.secretAccessKey).update('s3-platform session').digest();
+    const vouching = this.source.credential(issuer)?.secretAccessKey ?? this.source.provider(issuer)?.secret;
+    if (vouching === undefined) throw invalidToken();
+    const key = createHmac('sha256', vouching).update('s3-platform session').digest();
     const derive = (purpose: string) => createHmac('sha256', key).update(purpose + '\n' + payload).digest();
     return { token: derive('token'), secret: derive('secret').subarray(0, 30).toString('base64') };
   }
 
   /** Who a session acts as. Follows the current configuration of its role or user. */
   private credential({ issuer, session, roleId }: SessionClaims): Principal {
-    const parent = this.source.credential(issuer)?.principal;
-    if (!parent?.account) throw invalidToken();
-    if (session.type === 'user') return parent;
-    const { name, policy } = session;
+    const parent = session.type === 'role' ? undefined : this.source.credential(issuer)?.principal;
+    if (session.type !== 'role' && !parent?.account) throw invalidToken();
+    if (session.type === 'user') return parent!;
+    const { name, policy, tags = {} } = session;
     const sessionPolicies = policy === undefined ? undefined : [parsePolicy(policy, { kind: 'identity' })];
     if (session.type === 'federated') {
-      const { account } = parent;
+      const account = parent!.account!;
       return {
-        type: 'session', account, name, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`,
+        type: 'session', account, name, creatorArn: parent!.arn, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`, tags: mergeTags(parent!.tags ?? {}, tags),
         // Without a policy, a federated user starts with no permissions.
-        policies: parent.type === 'root' ? [everything] : parent.policies, sessionPolicies: sessionPolicies ?? [],
+        policies: parent!.type === 'root' ? [everything] : parent!.policies, sessionPolicies: sessionPolicies ?? [],
       };
     }
     const role = this.role(session.role);
     if (!role || role.id !== roleId) throw invalidToken();
     return {
       type: 'session', account: role.account, name, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
-      userId: `${role.id}:${name}`, policies: role.policies, ...(role.tags ? { tags: role.tags } : {}),
-      ...(sessionPolicies ? { sessionPolicies } : {}),
+      userId: `${role.id}:${name}`, policies: role.policies, tags: mergeTags(role.tags ?? {}, tags),
+      transitiveTags: Object.fromEntries(Object.entries(tags).filter(([key]) => session.transitive?.includes(key))), ...(sessionPolicies ? { sessionPolicies } : {}),
     };
   }
 }

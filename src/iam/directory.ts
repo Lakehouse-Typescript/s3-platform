@@ -1,7 +1,7 @@
-import { Identities, type AccountIdentities, type RoleRecord, type UserRecord } from './identities.js';
+import { Identities, type AccountIdentities, type ProviderRecord, type RoleRecord, type UserRecord } from './identities.js';
 import { parsePolicy, type Policy } from './policy.js';
 import { rootPrincipal, type Account, type AccountDirectory, type Principal } from './principal.js';
-import type { IdentitySource, Role } from './sessions.js';
+import type { IdentityProvider, IdentitySource, Role } from './sessions.js';
 import type { AccessCredential } from './static.js';
 import { S3Error } from '../protocol/errors.js';
 
@@ -47,6 +47,11 @@ class Snapshot {
     return this.roles.get(arn);
   }
 
+  provider(arn: string): ProviderRecord | undefined {
+    const account = this.accounts.byId(arn.split(':')[4] ?? '');
+    return account && this.identities.account(account.id).findProvider(arn);
+  }
+
   private principal(identities: AccountIdentities, user: UserRecord | undefined): Principal | undefined {
     // The account may have been taken out of the configuration since.
     const account = this.accounts.byId(identities.id);
@@ -66,7 +71,7 @@ class Snapshot {
 
   private describeRole(account: Account, identities: AccountIdentities, role: RoleRecord, arn: string): Role {
     return {
-      arn, account, id: role.id, name: role.name, maximumSeconds: role.maximumSeconds, trust: parsePolicy(role.trust, { kind: 'trust' }), tags: role.tags,
+      arn, account, id: role.id, name: role.name, maximumSeconds: role.maximumSeconds, trust: parsePolicy(role.trust, { kind: 'trust', stored: true }), tags: role.tags,
       policies: this.parse(identities.documentsOf(role)),
     };
   }
@@ -103,6 +108,7 @@ export class IdentityDirectory implements IdentitySource {
 
   credential(accessKeyId: string): AccessCredential | undefined { return this.snapshot().credential(accessKeyId); }
   role(arn: string): Role | undefined { return this.snapshot().role(arn); }
+  provider(arn: string): IdentityProvider | undefined { return this.snapshot().provider(arn); }
 
   /** The identities of an account. Use change() to change them. */
   account(id: string): AccountIdentities { return this.snapshot().identities.account(id); }

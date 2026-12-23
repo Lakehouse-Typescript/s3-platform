@@ -12,7 +12,7 @@ export interface PolicyRequest {
   readonly principal: Principal;
   readonly action: string;
   readonly resource: string;
-  /** Values of a condition key, or undefined when the request does not have that key. Names are lowercase, apart from tag keys. */
+  /** Values of a condition key, or undefined when the request does not have that key. Names come from conditionKey(). */
   readonly condition: (key: string) => readonly string[] | undefined;
 }
 
@@ -47,8 +47,13 @@ export interface Policy {
   readonly statements: readonly Statement[];
 }
 
-/** "delegate" is an allowance for a whole account, whose own policies then decide about its users. */
-export type PolicyDecision = 'allow' | 'delegate' | 'deny' | 'none';
+/**
+ * "limited" is an allowance for the role or user behind a session, whose session policies still apply. "delegate" is one for
+ * a whole account, whose own policies then decide about its users.
+ */
+export type PolicyDecision = 'allow' | 'limited' | 'delegate' | 'deny' | 'none';
+/** The allowances from the weakest to the strongest. */
+const allowances: readonly PolicyDecision[] = ['none', 'delegate', 'limited', 'allow'];
 
 const conditionKeys = new Set([
   'aws:currenttime', 'aws:epochtime', 'aws:multifactorauthpresent', 'aws:principalaccount', 'aws:principalarn', 'aws:principaltype',
@@ -97,6 +102,15 @@ const negatedOperators: Readonly<Record<string, string>> = {
   numericnotequals: 'numericequals', datenotequals: 'dateequals', notipaddress: 'ipaddress', arnnotequals: 'arnlike', arnnotlike: 'arnlike',
 };
 
+/**
+ * Writes a condition key as requests are asked for it. Capital letters make no difference to these names. They stay
+ * behind a slash, for the case that two tags of a resource differ in nothing else.
+ */
+export function conditionKey(name: string): string {
+  const slash = name.indexOf('/');
+  return slash < 0 ? name.toLowerCase() : name.slice(0, slash).toLowerCase() + name.slice(slash);
+}
+
 /** Writes an IPv4 address that arrived over IPv6 in its usual form. */
 export function normalizeAddress(address: string): string {
   return address.replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/iu, '');
@@ -125,6 +139,8 @@ interface ParseOptions {
   /** The bucket a bucket policy is attached to. */
   readonly bucket?: string;
   readonly code?: S3ErrorCode;
+  /** Set for a policy that was accepted before. It stays usable when the checks for new ones get stricter. */
+  readonly stored?: boolean;
 }
 
 class PolicyParser {
@@ -242,9 +258,10 @@ class PolicyParser {
     if (type === 'AWS') {
       if (name === '*') return { type: 'everyone' };
       if (/^\d{12}$/u.test(name)) return { type: 'account', value: name };
-      const match = /^arn:aws[a-z-]*:(iam|sts)::([A-Za-z0-9_-]*):(root|(?:user|role|assumed-role|federated-user)\/.+)$/u.exec(name);
-      if (!match || match[3] !== 'root' && name.includes('*')) return this.fail('Invalid principal in policy');
-      return match[3] === 'root' ? { type: 'account', value: match[2]! } : { type: 'arn', value: name };
+      // A name that no caller can have must not pass, because a denial for it would never apply.
+      const match = /^arn:aws[a-z-]*:(?:iam::([\w-]*):(?:(root)|(?:user|role)\/.+)|sts::[\w-]*:(?:assumed-role\/[^/]+|federated-user)\/[^/]+)$/u.exec(name);
+      if (!match || name.includes('*')) return this.options.stored ? { type: 'arn', value: name } : this.fail('Invalid principal in policy');
+      return match[2] ? { type: 'account', value: match[1]! } : { type: 'arn', value: name };
     }
     if (type === 'CanonicalUser') return { type: 'canonical', value: name };
     if (type === 'Service') {
@@ -272,8 +289,7 @@ class PolicyParser {
       typeof item === 'boolean' || typeof item === 'number' ? String(item) : item);
     if (!listed.length || !listed.every((item) => typeof item === 'string')) this.fail('Invalid policy syntax.');
     const values = listed as string[];
-    const slash = name.indexOf('/');
-    const key = slash < 0 ? name.toLowerCase() : name.slice(0, slash).toLowerCase() + name.slice(slash);
+    const key = conditionKey(name);
     const known = conditionKeys.has(key) || taggedKeys.some((prefix) => key.startsWith(prefix) && key.length > prefix.length);
     if (!known && (/^(?:aws|s3):/u.test(key) || this.options.kind === 'bucket')) this.fail('Policy has an invalid condition key');
     const wildcards = positive === 'stringlike' || positive === 'arnlike' || positive === 'arnequals';
@@ -318,31 +334,39 @@ function conditionHolds(condition: Condition, request: PolicyRequest, resolve: V
   return every ? values.every(holds) : values.some(holds);
 }
 
-function principalMatch(matchers: readonly PrincipalMatcher[], principal: Principal): 'direct' | 'account' | undefined {
-  let result: 'account' | undefined;
+type Allowance = Exclude<PolicyDecision, 'deny' | 'none'>;
+
+/** How far an allowance for these principals reaches, or undefined if the caller is none of them. */
+function principalMatch(matchers: readonly PrincipalMatcher[], principal: Principal): Allowance | undefined {
+  let result: Allowance | undefined;
+  // Session policies hold for what is given to somebody as whom the session acts, not for what is given to the session itself.
+  const behind = principal.sessionPolicies ? 'limited' : 'allow';
+  const itself = principal.type === 'session' ? 'allow' : behind;
   for (const matcher of matchers) {
     switch (matcher.type) {
-      case 'everyone': return 'direct';
+      case 'everyone': return 'allow';
       case 'account':
-        if (principal.account?.id === matcher.value) { if (principal.type === 'root') return 'direct'; result = 'account'; }
-        break;
-      case 'arn': if (principal.arn === matcher.value || principal.roleArn === matcher.value) return 'direct'; break;
       case 'canonical':
-        if (principal.account?.canonicalId === matcher.value) { if (principal.type === 'root') return 'direct'; result = 'account'; }
+        if (principal.account?.[matcher.type === 'account' ? 'id' : 'canonicalId'] !== matcher.value) break;
+        if (principal.type === 'root') result = itself;
+        result ??= 'delegate';
         break;
-      case 'service': if (principal.type === 'service' && principal.arn === matcher.value) return 'direct'; break;
-      case 'federated': break;
+      case 'arn':
+        if (principal.arn === matcher.value) result = itself;
+        else if (result !== 'allow' && (principal.roleArn === matcher.value || principal.creatorArn === matcher.value)) result = behind;
+        break;
+      case 'service': case 'federated': if (principal.type === matcher.type && principal.arn === matcher.value) return 'allow';
     }
   }
   return result;
 }
 
-function statementMatch(statement: Statement, request: PolicyRequest, resolve: VariableResolver): 'direct' | 'account' | undefined {
+function statementMatch(statement: Statement, request: PolicyRequest, resolve: VariableResolver): Allowance | undefined {
   const action = request.action.toLowerCase();
   if (statement.actions.patterns.some((pattern) => matchesPattern(pattern, action)) === statement.actions.except) return;
   if (statement.resources &&
     statement.resources.patterns.some((pattern) => matchesPattern(pattern, request.resource, resolve)) === statement.resources.except) return;
-  let match: 'direct' | 'account' = 'direct';
+  let match: Allowance = 'allow';
   if (statement.principals) {
     const found = principalMatch(statement.principals.matchers, request.principal);
     if (statement.principals.except) { if (found) return; }
@@ -355,8 +379,7 @@ function statementMatch(statement: Statement, request: PolicyRequest, resolve: V
 /** Decides on a request. A denial wins over any permission. */
 export function evaluatePolicies(policies: Iterable<Policy>, request: PolicyRequest): PolicyDecision {
   const resolve: VariableResolver = (name) => {
-    const slash = name.indexOf('/');
-    const values = request.condition(slash < 0 ? name.toLowerCase() : name.slice(0, slash).toLowerCase() + name.slice(slash));
+    const values = request.condition(conditionKey(name));
     return values?.length === 1 ? values[0] : undefined;
   };
   let decision: PolicyDecision = 'none';
@@ -366,7 +389,7 @@ export function evaluatePolicies(policies: Iterable<Policy>, request: PolicyRequ
       const match = statementMatch(statement, request, resolve);
       if (!match) continue;
       if (statement.effect === 'Deny') return 'deny';
-      decision = match === 'direct' ? 'allow' : 'delegate';
+      if (allowances.indexOf(match) > allowances.indexOf(decision)) decision = match;
     }
   }
   return decision;

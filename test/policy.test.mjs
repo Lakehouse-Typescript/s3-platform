@@ -121,6 +121,11 @@ test('refuses malformed policies with a reason', () => {
   ]) assert.throws(() => parse(document), refused('MalformedPolicy', message), JSON.stringify(document));
   assert.throws(() => parsePolicy({ Statement: { Effect: 'Allow', Action: 's3:*', Resource: 'bucket' } }, { kind: 'identity' }), refused('MalformedPolicy', /ARN/u));
   assert.throws(() => parsePolicy({ Statement: { ...good } }, { kind: 'identity' }), refused('MalformedPolicy', /Unknown field Principal/u));
+  // A policy that is already in place keeps working for everybody else when its names no longer pass.
+  const older = { Version: '2012-10-17', Statement: [{ ...good, Principal: { AWS: ['arn:aws:iam::1:assumed-role/a/b', ana.arn] }, Resource: 'arn:aws:s3:::b/*', Action: 's3:GetObject' }] };
+  assert.throws(() => parse(older), refused('MalformedPolicy', /principal/u));
+  const request = (principal) => ({ principal, action: 's3:GetObject', resource: 'arn:aws:s3:::b/k', condition: () => undefined });
+  assert.deepEqual([ana, anonymous].map((who) => evaluatePolicies([parsePolicy(older, { kind: 'bucket', stored: true })], request(who))), ['allow', 'none']);
   const trust = parsePolicy({ Statement: { Effect: 'Allow', Principal: { AWS: ana.arn }, Action: 'sts:AssumeRole' } }, { kind: 'trust' });
   assert.equal(evaluate(trust, { action: 'sts:AssumeRole' }), 'allow');
 });

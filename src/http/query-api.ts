@@ -7,10 +7,13 @@ import { xmlDocument, xmlElement, xmlWrap } from '../protocol/xml.js';
 
 const maximumRequestBytes = 256 * 1024;
 
+const tagKeyPattern = /^[\p{L}\p{Z}\p{N}_.:/=+\-@]{1,128}$/u;
+
 /** What the calls have in common: who asks, and with which permanent access key. */
 export interface QueryCall {
   readonly context: RequestContext;
   readonly parameters: Parameters;
+  /** Vouches for the caller. Empty if an action does not need a signature. */
   readonly issuer: string;
   /** Whether the caller uses temporary credentials. */
   readonly temporary: boolean;
@@ -19,6 +22,8 @@ export interface QueryCall {
 export interface QueryAction {
   /** The parameters it knows. Lists end in .member. */
   readonly parameters: readonly string[];
+  /** Whether it takes something else for a proof of identity than a signature. */
+  readonly unsigned?: boolean;
   /** Gives the contents of the result element, or undefined for an action without one. */
   readonly run: (call: QueryCall) => string | undefined | Promise<string | undefined>;
 }
@@ -94,6 +99,16 @@ export class Parameters {
     if (given.size !== items.length) throw new S3Error('InvalidArgument', `Invalid value for ${name}`);
     return items;
   }
+
+  /** The keys and values of the tags that a call names. */
+  tags(): (readonly [key: string, value: string])[] {
+    return this.list('Tags', (item) => {
+      const key = this.text(item + '.Key', tagKeyPattern);
+      return key === undefined ? undefined : [key, this.text(item + '.Value', /^/u) ?? ''] as const;
+    });
+  }
+
+  tagKeys(name: string): string[] { return this.list(name, (item) => this.text(item, tagKeyPattern)); }
 }
 
 export function denied({ arn }: Principal, action: string, resource?: string): never {
@@ -111,17 +126,19 @@ export async function handleQueryRequest(
   const [name, version] = [form.get('Action') ?? '', form.get('Version') ?? services[0].version];
   const service = services.find((item) => item.version === version) ?? services[0];
   context.describeError = errorDescriber(service);
-  if (!headers.has('authorization')) throw new S3Error('AccessDenied', 'Request is missing Authentication Token');
-  const signature = await verifySignatureV4(method, target, headers, settings, [service.name], { content: body, maybeUnsigned: context.secure });
-  const { accessKeyId, credential } = signature;
-  context.signature = signature;
-  context.principal = principalOf(credential);
   const action = service.version === version && Object.hasOwn(service.actions, name) ? service.actions[name] : undefined;
+  let caller = { issuer: '', temporary: false };
+  if (!action?.unsigned) {
+    if (!headers.has('authorization')) throw new S3Error('AccessDenied', 'Request is missing Authentication Token');
+    const signature = await verifySignatureV4(method, target, headers, settings, [service.name], { content: body, maybeUnsigned: context.secure });
+    const { accessKeyId, credential } = signature;
+    context.signature = signature;
+    context.principal = principalOf(credential);
+    caller = { issuer: credential.issuer ?? accessKeyId, temporary: credential.sessionToken !== undefined };
+  }
   if (!action) throw new S3Error('NotImplemented', `Could not find operation ${name} for version ${version}`);
   context.operation = name;
-  const result = await action.run({
-    context, parameters: new Parameters(form, action.parameters), issuer: credential.issuer ?? accessKeyId, temporary: credential.sessionToken !== undefined,
-  });
+  const result = await action.run({ context, parameters: new Parameters(form, action.parameters), ...caller });
   const answer = Buffer.from(xmlDocument(name + 'Response', (result === undefined ? '' : xmlWrap(name + 'Result', result)) +
     xmlWrap('ResponseMetadata', xmlElement('RequestId', context.requestId)), namespaceOf(service)));
   response.writeHead(200, { 'content-type': 'text/xml', 'content-length': answer.length, 'cache-control': 'no-store' });

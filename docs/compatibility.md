@@ -7,7 +7,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Area | Supported | Not supported |
 | --- | --- | --- |
 | Buckets | Create, head, delete, list with paging, location, tags | |
-| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent |
+| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent, annotations, rename, a change of the encryption in place |
 | Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
 | Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
 | Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
@@ -16,11 +16,13 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Object Lock | Governance, compliance, legal hold, bucket defaults | |
 | Encryption | SSE-S3, SSE-KMS with local keys, SSE-C, bucket defaults | Two layers for `aws:kms:dsse`. It is accepted, but data is encrypted once |
 | Access | Signature V4 and V2, presigned URLs, bucket and IAM policies, ACLs, ownership controls, public access block, several accounts | |
-| IAM API | Users, groups, roles, access keys, inline and managed policies with versions, tags, paths, paging. Five policies of AWS: `AdministratorAccess`, `AmazonS3FullAccess`, `AmazonS3ReadOnlyAccess`, `IAMFullAccess`, `IAMReadOnlyAccess` | Permission boundaries, passwords, MFA, instance profiles, SAML, when a key was last used. Calls that ask for them are refused |
-| Temporary credentials | AssumeRole, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs | SAML and web identities, session tags, MFA. Requests that ask for them are refused |
+| IAM API | Users, groups, roles, access keys, inline and managed policies with versions, tags, paths, paging. Five policies of AWS: `AdministratorAccess`, `AmazonS3FullAccess`, `AmazonS3ReadOnlyAccess`, `IAMFullAccess`, `IAMReadOnlyAccess`. OpenID Connect providers | Permission boundaries, passwords, MFA, instance profiles, SAML, when a key was last used. Calls that ask for them are refused |
+| Temporary credentials | AssumeRole, AssumeRoleWithWebIdentity, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs, session tags | SAML, MFA, source identities, managed policies as session policies. Requests that ask for them are refused |
 | Lifecycle | Expiration, transitions between storage classes, noncurrent versions, abandoned uploads, restore | |
 | Replication | Rules with prefixes, tags and priorities, delete markers, existing objects, changes to replicas, SSE-S3 and SSE-KMS, storage class and key of the replicas | Replication Time Control, change of the owner. It is accepted, but the owner of the destination bucket always owns the replicas |
-| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Inventory, analytics, metrics, intelligent tiering, acceleration |
+| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Inventory, analytics, metrics, intelligent tiering, acceleration, metadata tables, access control by bucket tags |
+
+A call that the server does not know gets the error `NotImplemented`. It never ends up as the plain call for the same bucket or object.
 
 Storage classes are labels here. A transition changes the class of an object and what a client may do with it, but all data stays in the same directory.
 
@@ -47,7 +49,14 @@ The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough 
 | `get_object_torrent` | 1 | Not supported |
 | `list_buckets_paginated`, `atomic_*` | 3 | Pass alone on an empty server and over HTTPS. The suite runs them in parallel with others and over HTTP |
 
-In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed tests, where the client library repairs the header that the test had broken. `test_iam.py` and `test_sts.py` create users and roles with the IAM API, which this server does not have.
+In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed tests, where the client library repairs the header that the test had broken.
+
+`test_iam.py` and `test_sts.py` give 56 passed and 70 failed tests as they are. Most of the failures come from the setup that they expect: the users, ARNs and tenants of Ceph, and an identity provider without TLS. Adapted to accounts of AWS and to Keycloak over HTTPS, they give this:
+
+| Tests | Passed | Why the others fail |
+| --- | --- | --- |
+| Users of one account with their policies, and roles | 33 of 36 | Only Ceph behaves like that |
+| Web identities | 19 of 27 | Tags with several values, two tags with one key, and the condition key `s3:ResourceTag`, which AWS does not have |
 
 ## Clients
 
@@ -59,6 +68,8 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 | AWS SDK for JavaScript v3 | The test suite of this repository |
 | rclone, s5cmd, s3cmd 2.4 | Copy, sync, check, server side copy, purge |
 | MinIO `mc`, minio-py | Mirror, versions, undo, retention, legal hold, lifecycle, tags, compose |
+| Terraform with the AWS provider 6.75 | Creates 31 resources of S3 and IAM, finds nothing to change in a second plan, and removes them again |
+| Keycloak 26.4 with the AWS CLI | Signs in with ID and access tokens, tags from the token, and new signing keys while the server runs |
 | Credentials per table of iceberg-typescript | Assumes a role with a policy for one table, then reads and writes with it |
 | Delta Lake (delta-rs 1.7) | 40 concurrent commits with conditional writes, compaction |
 | PyIceberg 0.12, PyArrow 27, DuckDB 2.0, obstore 0.12, s3fs | Tables and partitioned Parquet, conditional writes, ranges |
@@ -75,6 +86,7 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - Metadata outside ASCII comes back as the UTF-8 bytes that were sent, not in the encoding of RFC 2047.
 - Policies refer to users and roles by ARN. A user with the name of a deleted one gets what bucket policies and trust policies still allow it. AWS remembers who was meant.
 - An assumed role ends together with the access key that asked for it. At AWS it goes on until it expires.
+- The operator lists the identity providers that accounts may use. Thumbprints are stored but not used, because the server checks the certificate of the provider. Trust policies can test every claim of a token, not only the ones that AWS picks for each provider.
 - STS and IAM take a signature that leaves out the body over HTTPS only. boto3 sends those with `signature_version='s3v4'`, which is meant for S3.
 - Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
 - Destinations of replication are other servers from a file of the operator. The role in the configuration is not used, and there are no replication events. A rule in the older form, without a filter, needs no priority and includes delete markers.

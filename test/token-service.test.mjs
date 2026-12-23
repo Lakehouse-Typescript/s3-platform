@@ -86,6 +86,36 @@ test('a policy narrows a session down', async () => {
   await refused('AccessDenied', 403, { Action: 'AssumeRole', RoleArn: arn(first, 'tables'), RoleSessionName: 'job' }, session);
 });
 
+test('a bucket policy can give a session more than its policy, but not by naming its role or user', async () => {
+  const Bucket = 'lakehouse';
+  const Policy = JSON.stringify(document(allow('s3:GetObject', 'arn:aws:s3:::lakehouse/a/*')));
+  const [role, federated] = [await assume('tables', catalog, { Policy }), await credentials({ Action: 'GetFederationToken', Name: 'ana', Policy }, vendor)];
+  const session = (kind) => `arn:aws:sts::${first}:${kind}`;
+  const objects = 'arn:aws:s3:::lakehouse/*';
+  try {
+    for (const [AWS, user, wider] of [
+      [arn(first, 'tables'), role, false], [session('assumed-role/tables/job'), role, true], [session('assumed-role/tables/other'), role, false], ['*', role, true], [first, role, false],
+      [`arn:aws:iam::${first}:user/vendor`, federated, false], [session('federated-user/ana'), federated, true], [[session('federated-user/ana'), `arn:aws:iam::${first}:user/vendor`], federated, true],
+    ]) {
+      await s3.run('PutBucketPolicy', { Bucket, Policy: JSON.stringify(document({ Effect: 'Allow', Principal: { AWS }, Action: ['s3:GetObject', 's3:GetObjectTagging'], Resource: objects, Condition: { StringEquals: { 'aws:PrincipalAccount': first } } })) });
+      const what = `${AWS} for ${user.arn}`;
+      assert.equal(await get('a/1', user), 'a/1');
+      if (wider) assert.equal(await get('b/1', user), 'b/1', what);
+      else await assert.rejects(get('b/1', user), denied, what);
+      // The session policy leaves this out, and the user behind the federated session has no right to it.
+      if (wider) await s3.run('GetObjectTagging', { Bucket, Key: 'a/1' }, user);
+      else await assert.rejects(s3.run('GetObjectTagging', { Bucket, Key: 'a/1' }, user), denied, what);
+      await s3.run('PutBucketPolicy', { Bucket, Policy: JSON.stringify(document({ Effect: 'Deny', Principal: { AWS }, Action: 's3:GetObject', Resource: objects })) });
+      if (AWS.includes('other')) assert.equal(await get('a/1', user), 'a/1');
+      else await assert.rejects(get('a/1', user), denied, `denied ${what}`);
+    }
+    // Names that no caller has are refused, because such a denial would do nothing.
+    for (const name of [`arn:aws:iam::${first}:assumed-role/tables/job`, session('assumed-role/tables'), session('role/tables'), session('root'), `arn:aws:iam::${first}:group/all`, session('assumed-role/tables/*')]) {
+      await assert.rejects(s3.run('PutBucketPolicy', { Bucket, Policy: JSON.stringify(document({ Effect: 'Deny', Principal: { AWS: name }, Action: 's3:GetObject', Resource: objects })) }), fails(400, 'MalformedPolicy'), name);
+    }
+  } finally { await s3.run('DeleteBucketPolicy', { Bucket }); }
+});
+
 test('trust policies decide who may assume a role', async () => {
   const parameters = { Action: 'AssumeRole', RoleArn: arn(first, 'named'), RoleSessionName: 'job' };
   // Trusting a user of the same account by name is enough.

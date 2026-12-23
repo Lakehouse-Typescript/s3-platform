@@ -4,6 +4,7 @@ import type { Account, AccountDirectory, Principal } from '../iam/principal.js';
 import type { IdentityDirectory } from '../iam/directory.js';
 import type { SessionIssuer } from '../iam/sessions.js';
 import type { AccessCredential } from '../iam/static.js';
+import type { TokenVerifier } from '../iam/web-identity.js';
 import type { SignatureOptions } from '../protocol/sigv4.js';
 import type { EventTargets } from '../storage/notifications.js';
 import type { ReplicationTargets } from '../storage/replication.js';
@@ -98,6 +99,8 @@ export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly sessions?: SessionIssuer;
   /** Lets the IAM API manage users, groups, roles and policies. Comes from createStaticAuthenticator, if that is given a store. */
   readonly identities?: IdentityDirectory;
+  /** Lets accounts trust OpenID Connect providers, whose users then assume roles with their tokens. */
+  readonly tokenVerifier?: TokenVerifier;
   /** An additional check that runs after policies allowed a request. Return false to refuse it. */
   readonly authorize?: (request: S3AuthorizationRequest) => boolean | Promise<boolean>;
   /** Host suffixes for virtual-hosted bucket requests, such as s3.example.com. */

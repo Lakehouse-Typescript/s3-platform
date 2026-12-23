@@ -168,7 +168,7 @@ export function createStaticAuthenticator(
   const identities = store && new IdentityDirectory(store, directory, names);
   const credential = (accessKeyId: string) => entries.get(accessKeyId) ?? identities?.credential(accessKeyId);
   const sessions = new SessionIssuer({
-    credential, role: (arn) => roles.get(arn) ?? identities?.role(arn), get revision() { return identities?.revision ?? 0; },
+    credential, role: (arn) => roles.get(arn) ?? identities?.role(arn), provider: (arn) => identities?.provider(arn), get revision() { return identities?.revision ?? 0; },
   });
   const inUse = [...entries.values(), ...roles.values()].flatMap(({ principal, account }: { principal?: Principal; account?: Account }) => principal?.account ?? account ?? []);
   return {
@@ -198,7 +198,7 @@ function staticRole(configuration: RoleConfiguration, account: Account): Role {
     invalid(`maxSessionSeconds of role ${name} must be between 3600 and 43200`);
   }
   const arn = `arn:aws:iam::${account.id}:role/${name}`;
-  const ownAccount = { Statement: { Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${account.id}:root` }, Action: 'sts:AssumeRole' } };
+  const ownAccount = { Statement: { Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${account.id}:root` }, Action: ['sts:AssumeRole', 'sts:TagSession'] } };
   let trustPolicy: Policy;
   try { trustPolicy = parsePolicy(trust ?? ownAccount, { kind: 'trust' }); }
   catch (error) { return invalid(`Invalid trust policy for role ${name}: ${(error as Error).message}`); }

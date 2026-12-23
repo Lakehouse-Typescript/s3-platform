@@ -2,7 +2,7 @@
 
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It runs on one machine, needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure.
 
-- **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, encryption, lifecycle rules, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
+- **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
 - **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
@@ -101,6 +101,38 @@ aws sts assume-role --role-arn arn:aws:iam::000000000000:role/tables --role-sess
 
 The session may do what both the role and the policy allow. A role trusts its own account, unless `trust` holds a trust policy that says otherwise. Users need the permission `sts:AssumeRole`. Sessions are not stored. They end early when the access key that asked for them, or the role, is removed.
 
+### Access without keys
+
+A program that has a token of an OpenID Connect provider can trade it for temporary credentials. Kubernetes gives each pod such a token, GitHub Actions each job, and Keycloak each user. Name the provider when the server starts, so that it may fetch the public keys from there:
+
+```sh
+s3-platform serve --token-issuer https://token.actions.githubusercontent.com
+```
+
+Then create the provider in an account, and a role that says which tokens it accepts:
+
+```sh
+aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com --client-id-list sts.amazonaws.com
+aws iam create-role --role-name build --assume-role-policy-document '{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow", "Action": "sts:AssumeRoleWithWebIdentity",
+    "Principal": { "Federated": "arn:aws:iam::000000000000:oidc-provider/token.actions.githubusercontent.com" },
+    "Condition": { "StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": "repo:example/project:ref:refs/heads/main"
+    } }
+  }]
+}'
+aws iam attach-role-policy --role-name build --policy-arn arn:aws:iam::aws:policy/AmazonS3FullAccess
+```
+
+Always check `sub` if others use the provider too. Without it, a job in any repository on GitHub could assume this role.
+
+The AWS CLI and the SDKs sign in by themselves, and again before the credentials end, if `AWS_WEB_IDENTITY_TOKEN_FILE` names a file with the token and `AWS_ROLE_ARN` the role. They need `AWS_ENDPOINT_URL` as well, or they ask AWS.
+
+The server reads `/.well-known/openid-configuration` of the provider and the keys it names over HTTPS, without signing in there. For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
+
 ## Encryption
 
 ```sh
@@ -162,6 +194,7 @@ process.once('SIGTERM', () => server.close(() => void store.close()));
 ```
 
 - To look up keys elsewhere, pass your own `resolveCredential`. It may be asynchronous. `authorize` adds a last check to every S3 request.
+- `tokenVerifier: new TokenVerifier(['https://keycloak.example.com/realms/main'])` accepts the tokens of these identity providers. A second argument sets the `fetch` function that gets their keys.
 - `createS3RequestHandler` gives a handler for a server that you already have, and `attachS3Handler` connects it.
 - `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher`, `Replicator` and `LifecycleWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event. The replicator goes into `replicationTargets`.
 - `ObjectStore` is the interface to implement for another kind of storage.

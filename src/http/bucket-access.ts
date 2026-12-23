@@ -33,7 +33,7 @@ export function parsedBucketPolicy(bucket: BucketInfo): ParsedBucketPolicy | und
     const source = bucket.configuration.policy as string | undefined;
     if (source === undefined) result = null;
     else {
-      const policy = parsePolicy(source, { kind: 'bucket' });
+      const policy = parsePolicy(source, { kind: 'bucket', stored: true });
       result = { policy, isPublic: isPublicPolicy(policy) };
     }
     parsed.set(bucket, result);

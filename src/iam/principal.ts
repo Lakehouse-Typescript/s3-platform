@@ -19,7 +19,8 @@ export interface AccountDirectory {
 
 /** Who makes a request, and what policies are attached to them. */
 export interface Principal {
-  readonly type: 'anonymous' | 'root' | 'user' | 'session' | 'service';
+  /** "federated" is the owner of an identity provider's token, who can only ask for a session of a role. */
+  readonly type: 'anonymous' | 'root' | 'user' | 'session' | 'service' | 'federated';
   /** Missing for anonymous requests and services. */
   readonly account?: Account;
   /** The ARN that policies name, such as arn:aws:iam::123456789012:user/ana. */
@@ -28,11 +29,15 @@ export interface Principal {
   readonly name?: string;
   /** For a session of a role: the role itself, which policies may name instead of the session. */
   readonly roleArn?: string;
+  /** For the session of a federated user: the user who created it, whom policies may name as well. */
+  readonly creatorArn?: string;
   /** What the identity may do. The root of an account needs none. */
   readonly policies: readonly Policy[];
   /** Limits a session to what these policies allow as well. */
   readonly sessionPolicies?: readonly Policy[];
   readonly tags?: Readonly<Record<string, string>>;
+  /** The tags that a session hands on when it assumes another role. */
+  readonly transitiveTags?: Readonly<Record<string, string>>;
 }
 
 /** The canonical ID that owns what anonymous requests create. */

@@ -273,7 +273,8 @@ test('an object that takes long does not hold up the others after a failure', as
   await one.put(source, 'broken', 'x');
   await one.put(source, 'other', 'x');
   await eventually(async () => assert.equal((await two.contents(target)).length, 2));
-  assert.equal(one.replicator.progress()[0].waiting, 1);
+  // The source takes a version off its queue once it has read the answer.
+  await eventually(() => assert.equal(one.replicator.progress()[0].waiting, 1));
   release();
   await settled(one);
   await same(one, source, two, target);

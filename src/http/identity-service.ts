@@ -3,8 +3,8 @@ import type { RequestContext } from './context.js';
 import { denied, type Parameters, type QueryAction, type QueryCall, type QueryService } from './query-api.js';
 import type { IdentityDirectory } from '../iam/directory.js';
 import {
-  assertQuota, quotas, randomId, type AccessKeyRecord, type AccountIdentities, type GroupRecord, type PolicyHolder, type PolicyRecord, type RoleRecord,
-  type Tags, type UserRecord,
+  assertQuota, createTags, mergeTags, quotas, randomId, removeTags, type AccessKeyRecord, type AccountIdentities, type GroupRecord, type PolicyHolder,
+  type PolicyRecord, type ProviderRecord, type RoleRecord, type TagOptions, type Tags, type UserRecord,
 } from '../iam/identities.js';
 import { awsPolicies } from '../iam/managed-policies.js';
 import { parsePolicy, type PolicyKind } from '../iam/policy.js';
@@ -24,7 +24,8 @@ const prefixPattern = /^\/[\u0021-\u007e]{0,511}$/u;
 const policyArnPattern = /^arn:aws:iam::(?:aws|[\w-]{1,64}):policy\/[\u0021-\u007e]{1,1024}$/u;
 const keyIdPattern = /^\w{16,128}$/u;
 const documentPattern = /^[\t\n\r\u0020-\u00ff]{1,131072}$/u;
-const tagPattern = /^[\p{L}\p{Z}\p{N}_.:/=+\-@]{1,128}$/u;
+const providerArnPattern = /^arn:aws:iam::[\w-]{1,64}:oidc-provider\/[\u0021-\u007e]{1,255}$/u;
+const clientPattern = /^[^\p{Cc}]{1,255}$/u;
 const textPattern = /^[\t\n\r\u0020-\u007e\u00a1-\u00ff]{0,1000}$/u;
 /** How long policies may be, without white space. */
 const policySizes = { user: 2048, group: 5120, role: 10_240, policy: 6144, trust: 2048 } as const;
@@ -47,9 +48,9 @@ class IdentityRequest {
       'aws:resourceaccount': this.identities.id, 'iam:policyarn': this.parameters.text('PolicyArn', policyArnPattern),
     };
     for (const [key, value] of Object.entries(this.identities.tagsOf(resource))) conditions['aws:resourcetag/' + key] = conditions['iam:resourcetag/' + key] = value;
-    const requested = this.tagItems();
+    const requested = this.parameters.tags();
     for (const [key, value] of requested) conditions['aws:requesttag/' + key] = value;
-    const keys = [...requested.map(([key]) => key), ...this.tagKeys()];
+    const keys = [...requested.map(([key]) => key), ...this.parameters.tagKeys('TagKeys')];
     if (keys.length) conditions['aws:tagkeys'] = keys;
     const condition = conditionValues(context, { conditions });
     if (identityDecision(principal, { principal, action, resource, condition }) !== 'allow') denied(principal, action, resource);
@@ -80,32 +81,21 @@ class IdentityRequest {
     return name === undefined ? this.identities.keys : this.identities.users.get(name).keys;
   }
 
-  private tagItems(): (readonly [string, string])[] {
-    return this.parameters.list('Tags', (item) => {
-      const key = this.parameters.text(item + '.Key', tagPattern);
-      return key === undefined ? undefined : [key, this.parameters.text(item + '.Value', /^[\p{L}\p{Z}\p{N}_.:/=+\-@]{0,256}$/u) ?? ''] as const;
-    });
+  /** The tags that a call sets. */
+  tags(options?: TagOptions): Tags { return createTags(this.parameters.tags(), options); }
+
+  providerArn(): string { return this.parameters.required('OpenIDConnectProviderArn', providerArnPattern); }
+  provider(): ProviderRecord {
+    const arn = this.providerArn();
+    return this.identities.findProvider(arn) ?? (() => { throw new S3Error('NoSuchEntity', `OpenIDConnect Provider not found for arn ${arn}`); })();
   }
 
-  /** The names of tags that a call takes away. */
-  tagKeys(): string[] { return this.parameters.list('TagKeys', (item) => this.parameters.text(item, tagPattern)); }
-
-  tags(): Tags {
-    const tags = this.tagItems();
-    if (new Set(tags.map(([key]) => key.toLowerCase())).size !== tags.length) throw new S3Error('InvalidArgument', 'Duplicate tag keys found.');
-    if (tags.some(([key]) => /^aws:/iu.test(key))) throw new S3Error('InvalidArgument', 'Tag keys must not start with aws:');
-    return this.mergeTags({}, tags);
-  }
-
-  mergeTags(present: Tags, changes: Iterable<readonly [string, string]>): Tags {
-    const tags = new Map(Object.entries(present));
-    for (const [key, value] of changes) {
-      // Names of tags are the same with other capital letters.
-      for (const known of tags.keys()) if (known.toLowerCase() === key.toLowerCase()) tags.delete(known);
-      tags.set(key, value);
-    }
-    assertQuota(tags.size, quotas.tags, 'TagsPerResource');
-    return Object.fromEntries(tags);
+  /** The audiences or thumbprints of a provider that a call names. */
+  providerList(name: 'ClientIDList' | 'ThumbprintList'): string[] {
+    const [pattern, quota] = name === 'ClientIDList' ? [clientPattern, quotas.clients] : [/^[\da-fA-F]{40}$/u, quotas.thumbprints];
+    const values = this.parameters.list(name, (item) => this.parameters.text(item, pattern));
+    assertQuota(values.length, quota, name);
+    return [...new Set(values)];
   }
 
   document(parameter: string, holder: keyof typeof policySizes, others: readonly string[] = []): string {
@@ -200,6 +190,8 @@ interface IdentityAction {
 type Actions = Record<string, IdentityAction>;
 
 const paging = ['Marker', 'MaxItems'];
+/** Two tags of a managed policy or identity provider can differ in capital letters alone. */
+const exactTags: TagOptions = { exact: true };
 const tagList = 'Tags.member';
 
 function existing(kind: 'user' | 'group' | 'role') {
@@ -530,19 +522,25 @@ function holderActions(kind: 'user' | 'group' | 'role', title: 'User' | 'Group' 
   };
 }
 
-/** Tags of users, roles and policies. */
-function tagActions(title: 'User' | 'Role' | 'Policy', parameter: string, on: IdentityAction['on'], find: (request: IdentityRequest) => { tags: Tags }): Actions {
+/** Tags of users, roles, policies and identity providers. */
+function tagActions(
+  title: 'User' | 'Role' | 'Policy' | 'OpenIDConnectProvider', parameter: string, on: IdentityAction['on'], find: (request: IdentityRequest) => { tags: Tags }, options?: TagOptions,
+): Actions {
   return {
     [`Tag${title}`]: {
       parameters: [parameter, tagList], on, changes: true,
-      run: (request) => { const record = find(request); record.tags = request.mergeTags(record.tags, Object.entries(request.tags())); return undefined; },
+      run: (request) => {
+        const record = find(request);
+        record.tags = mergeTags(record.tags, request.tags(options), options);
+        assertQuota(Object.keys(record.tags).length, quotas.tags, 'TagsPerResource');
+        return undefined;
+      },
     },
     [`Untag${title}`]: {
       parameters: [parameter, 'TagKeys.member'], on, changes: true,
       run: (request) => {
         const record = find(request);
-        const keys = request.tagKeys().map((key) => key.toLowerCase());
-        record.tags = Object.fromEntries(Object.entries(record.tags).filter(([key]) => !keys.includes(key.toLowerCase())));
+        record.tags = removeTags(record.tags, request.parameters.tagKeys('TagKeys'), options);
         return undefined;
       },
     },
@@ -579,7 +577,7 @@ const policies: Actions = {
       const { identities, parameters } = request;
       const [record, document, description] = [newRecord(request, 'policy'), request.document('PolicyDocument', 'policy'), parameters.text('Description', textPattern)];
       const policy = identities.policies.add({
-        ...record, ...(description ? { description } : {}), tags: request.tags(), updatedAt: record.createdAt, current: 'v1', created: 1,
+        ...record, ...(description ? { description } : {}), tags: request.tags(exactTags), updatedAt: record.createdAt, current: 'v1', created: 1,
         versions: [{ id: 'v1', document, createdAt: record.createdAt }],
       });
       const arn = identities.arn('policy', policy);
@@ -676,6 +674,69 @@ const policies: Actions = {
   },
 };
 
+const providerParameter = 'OpenIDConnectProviderArn';
+const onProvider = (request: IdentityRequest) => request.providerArn();
+
+/** OpenID Connect providers, whose users can assume the roles that trust them. */
+const providers: Actions = {
+  CreateOpenIDConnectProvider: {
+    parameters: ['Url', 'ClientIDList.member', 'ThumbprintList.member', tagList], changes: true,
+    on: (request) => request.identities.arn('oidc-provider', { name: providerName(request) }),
+    run: (request) => {
+      const { context, identities } = request;
+      const name = providerName(request);
+      if (!context.settings.tokenVerifier?.accepts('https://' + name)) {
+        throw new S3Error('InvalidArgument', `The operator of this server has to allow tokens of https://${name} first`);
+      }
+      const provider = identities.providers.add({
+        name, createdAt: Date.now(), secret: randomSecret(), clients: request.providerList('ClientIDList'), thumbprints: request.providerList('ThumbprintList'),
+        tags: request.tags(exactTags),
+      });
+      return xmlElement(providerParameter, identities.arn('oidc-provider', provider)) + optionalTags(provider.tags);
+    },
+  },
+  GetOpenIDConnectProvider: {
+    parameters: [providerParameter], on: onProvider,
+    run: (request) => {
+      const { name, clients, thumbprints, createdAt, tags } = request.provider();
+      // AWS leaves out https://. It has no providers with a port, and Terraform does not understand one without the rest of the URL.
+      return xmlElement('Url', (/^[^/]*:/u.test(name) ? 'https://' : '') + name) + textMembers('ClientIDList', clients) + textMembers('ThumbprintList', thumbprints) + xmlElement('CreateDate', date(createdAt)) + optionalTags(tags);
+    },
+  },
+  ListOpenIDConnectProviders: {
+    parameters: [], on: everything,
+    run: ({ identities }) => members('OpenIDConnectProviderList', [...identities.providers].map((provider) => xmlElement('Arn', identities.arn('oidc-provider', provider)))),
+  },
+  DeleteOpenIDConnectProvider: {
+    parameters: [providerParameter], on: onProvider, changes: true,
+    run: (request) => { request.identities.providers.delete(request.provider()); return undefined; },
+  },
+  AddClientIDToOpenIDConnectProvider: {
+    parameters: [providerParameter, 'ClientID'], on: onProvider, changes: true,
+    run: (request) => {
+      const provider = request.provider();
+      const clients = [...new Set([...provider.clients, request.parameters.required('ClientID', clientPattern)])];
+      assertQuota(clients.length, quotas.clients, 'ClientIdsPerOpenIdConnectProvider');
+      provider.clients = clients;
+      return undefined;
+    },
+  },
+  RemoveClientIDFromOpenIDConnectProvider: {
+    parameters: [providerParameter, 'ClientID'], on: onProvider, changes: true,
+    run: (request) => {
+      const [provider, client] = [request.provider(), request.parameters.required('ClientID', clientPattern)];
+      provider.clients = provider.clients.filter((item) => item !== client);
+      return undefined;
+    },
+  },
+  UpdateOpenIDConnectProviderThumbprint: {
+    parameters: [providerParameter, 'ThumbprintList.member'], on: onProvider, changes: true,
+    run: (request) => { request.provider().thumbprints = request.providerList('ThumbprintList'); return undefined; },
+  },
+};
+
+function providerName(request: IdentityRequest): string { return request.parameters.required('Url', /^https:\/\/[\u0021-\u007e]{1,247}$/u).slice('https://'.length); }
+
 function emptyList(name: string, parameters: readonly string[], on: IdentityAction['on']): IdentityAction {
   return { parameters: [...parameters, ...paging], on, run: () => members(name, []) + xmlElement('IsTruncated', false) };
 }
@@ -692,7 +753,8 @@ const account: Actions = {
       RolesQuota: quotas.roles, Policies: identities.policies.size, PoliciesQuota: quotas.policies, AccessKeysPerUserQuota: quotas.keys,
       GroupsPerUserQuota: quotas.groupsPerUser, AttachedPoliciesPerUserQuota: quotas.attached, AttachedPoliciesPerGroupQuota: quotas.attached,
       AttachedPoliciesPerRoleQuota: quotas.attached, VersionsPerPolicyQuota: quotas.versions, PolicySizeQuota: policySizes.policy,
-      UserPolicySizeQuota: policySizes.user, GroupPolicySizeQuota: policySizes.group, AccountAccessKeysPresent: identities.keys.length ? 1 : 0, AccountMFAEnabled: 0,
+      UserPolicySizeQuota: policySizes.user, GroupPolicySizeQuota: policySizes.group, Providers: identities.providers.size,
+      AccountAccessKeysPresent: identities.keys.length ? 1 : 0, AccountMFAEnabled: 0,
     }).map(([key, value]) => xmlWrap('entry', xmlElement('key', key) + xmlElement('value', value))).join('')),
   },
   ListAccountAliases: emptyList('AccountAliases', [], everything),
@@ -702,7 +764,6 @@ const account: Actions = {
 const absent: Actions = {
   ListInstanceProfilesForRole: emptyList('InstanceProfiles', ['RoleName'], existing('role')),
   ListMFADevices: emptyList('MFADevices', ['UserName'], userOrCaller),
-  ListOpenIDConnectProviders: emptyList('OpenIDConnectProviderList', [], everything),
   ListServiceSpecificCredentials: emptyList('ServiceSpecificCredentials', ['UserName', 'ServiceName'], userOrCaller),
   ListSigningCertificates: emptyList('Certificates', ['UserName'], userOrCaller),
   ListSSHPublicKeys: emptyList('SSHPublicKeys', ['UserName'], userOrCaller),
@@ -712,9 +773,10 @@ const absent: Actions = {
 };
 
 const actions: Actions = {
-  ...users, ...accessKeys, ...groups, ...roles, ...policies, ...account, ...absent, ...holderActions('user', 'User'), ...holderActions('group', 'Group'), ...holderActions('role', 'Role'),
+  ...users, ...accessKeys, ...groups, ...roles, ...policies, ...providers, ...account, ...absent, ...holderActions('user', 'User'), ...holderActions('group', 'Group'), ...holderActions('role', 'Role'),
   ...tagActions('User', 'UserName', existing('user'), (request) => request.user()), ...tagActions('Role', 'RoleName', existing('role'), (request) => request.role()),
-  ...tagActions('Policy', 'PolicyArn', onPolicy, (request) => request.policy()),
+  ...tagActions('Policy', 'PolicyArn', onPolicy, (request) => request.policy(), exactTags),
+  ...tagActions('OpenIDConnectProvider', providerParameter, onProvider, (request) => request.provider(), exactTags),
 };
 
 function queryAction(name: string, { parameters, on, changes, run }: IdentityAction): QueryAction {
@@ -736,7 +798,7 @@ function queryAction(name: string, { parameters, on, changes, run }: IdentityAct
   };
 }
 
-/** AWS Identity and Access Management: users, groups, roles, access keys and policies. */
+/** AWS Identity and Access Management: users, groups, roles, access keys, policies and identity providers. */
 export const identityService: QueryService = {
   name: 'iam',
   version: '2010-05-08',

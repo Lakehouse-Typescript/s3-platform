@@ -2,7 +2,7 @@ import type { RequestContext } from './context.js';
 import { effectiveOwnership, parsedBucketPolicy, publicAccess } from './bucket-access.js';
 import { aclAllows, type Acl, type AclPermission } from '../iam/acl.js';
 import type { S3Action } from '../iam/actions.js';
-import { evaluatePolicies, type PolicyRequest } from '../iam/policy.js';
+import { evaluatePolicies, type PolicyDecision, type PolicyRequest } from '../iam/policy.js';
 import type { Principal } from '../iam/principal.js';
 import { S3Error } from '../protocol/errors.js';
 import type { BucketInfo } from '../storage/types.js';
@@ -50,7 +50,7 @@ const requestHeaderKeys = new Set([
 ]);
 
 const principalTypes: Readonly<Record<Principal['type'], string>> = {
-  anonymous: 'Anonymous', root: 'Account', user: 'User', session: 'AssumedRole', service: 'Service',
+  anonymous: 'Anonymous', root: 'Account', user: 'User', session: 'AssumedRole', service: 'Service', federated: 'WebIdentityUser',
 };
 
 function identityCondition(principal: Principal, name: string): string | undefined {
@@ -65,18 +65,22 @@ function identityCondition(principal: Principal, name: string): string | undefin
   }
 }
 
-/** The value of the tag that a condition key such as aws:principaltag/unit names. */
-function tagOf(tags: Readonly<Record<string, string>> | undefined, key: string): string | undefined {
-  const name = key.slice(key.indexOf('/') + 1);
-  return tags && Object.hasOwn(tags, name) ? tags[name] : undefined;
+/** Finds a value by its name. If there is none, one whose name has other capital letters counts. */
+function named<T>(values: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
+  if (!values) return;
+  if (Object.hasOwn(values, name)) return values[name];
+  return Object.entries(values).find(([other]) => other.toLowerCase() === name.toLowerCase())?.[1];
 }
+
+/** The value of the tag that a condition key such as aws:principaltag/unit names. */
+const tagOf = (tags: Readonly<Record<string, string>> | undefined, key: string) => named(tags, key.slice(key.indexOf('/') + 1));
 
 /** Looks up condition keys on demand, because most requests meet no policy with conditions. */
 export function conditionValues(context: RequestContext, request: Pick<AccessRequest, 'bucket' | 'conditions' | 'object'>): PolicyRequest['condition'] {
   const one = (value: string | undefined) => value === undefined ? undefined : [value];
   const { principal, signature } = context;
   return (key) => {
-    const extra = request.conditions?.[key];
+    const extra = named(request.conditions, key);
     if (extra !== undefined) return typeof extra === 'string' ? [extra] : extra;
     if (key.startsWith('s3:existingobjecttag/')) return one(tagOf(request.object?.tags, key));
     if (key.startsWith('aws:principaltag/')) return one(tagOf(principal.tags, key));
@@ -107,11 +111,19 @@ function resourceArn({ action, bucket, bucketName, key }: AccessRequest): string
   return 'arn:aws:s3:::' + (key === undefined ? name : name + '/' + key);
 }
 
-/** What the caller's own policies say. A session gets only what its own policies allow as well. */
+/** What the caller's own policies say. A session gets only what its session policies allow as well. */
 export function identityDecision(principal: Principal, request: PolicyRequest): 'allow' | 'deny' | 'none' {
   const identity = principal.type === 'root' ? 'allow' : evaluatePolicies(principal.policies, request);
   const session = principal.sessionPolicies ? evaluatePolicies(principal.sessionPolicies, request) : 'allow';
   return identity === 'deny' || session === 'deny' ? 'deny' : identity === 'allow' && session === 'allow' ? 'allow' : 'none';
+}
+
+/**
+ * Whether the policy of a resource is enough for a caller of the same account. Session policies limit what it gives to the
+ * role or user behind a session. They do not limit what it gives to the session itself or to everyone.
+ */
+export function resourceAllows(decision: PolicyDecision, principal: Principal, request: PolicyRequest): boolean {
+  return decision === 'allow' || decision === 'limited' && evaluatePolicies(principal.sessionPolicies ?? [], request) === 'allow';
 }
 
 /** Whether the request may proceed, and whether only an access control list lets it. */
@@ -138,7 +150,7 @@ function decide(context: RequestContext, request: AccessRequest): boolean | 'acl
   // Policies of the bucket owner do not reach into objects that somebody else owns.
   if (foreignOwner !== undefined) resource = 'none';
   if (canonicalId !== undefined && canonicalId === (foreignOwner ?? bucket.owner)) {
-    return identity === 'allow' || resource === 'allow' && !principal.sessionPolicies;
+    return identity === 'allow' || resourceAllows(resource, principal, policyRequest);
   }
   const acl = !aclsEnabled || !covering ? undefined : covering.on === 'object' ? object?.acl : bucket.configuration.acl as Acl | undefined;
   if (principal.type !== 'anonymous' && principal.type !== 'service' && identity !== 'allow') return false;

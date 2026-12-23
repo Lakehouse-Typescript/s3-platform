@@ -2,6 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { LocalKeyProvider } from '../crypto/key-provider.js';
 import type { S3ServerOptions } from '../http/options.js';
+import { TokenVerifier } from '../iam/web-identity.js';
 import type { EventTarget } from '../services/events.js';
 import type { ReplicationTarget } from '../services/replication.js';
 import type { StaticAccessKey, StaticAuthenticator, StaticConfiguration } from '../iam/static.js';
@@ -31,6 +32,8 @@ Network
 Access
   --region <name>                 Signing region (default us-east-1)
   --credentials-file <path>       JSON file with access keys, or with accounts, keys and roles
+  --token-issuer <url>            OpenID Connect provider, such as https://keycloak.example.com/realms/main,
+                                  whose tokens accounts may accept for their roles. Repeatable
   --encryption-keys-file <path>   JSON file that maps key IDs to 32 byte keys in base64
   --bucket-defaults <mode>        secure (default) blocks public access and turns off
                                   access control lists on new buckets. legacy does not
@@ -60,7 +63,7 @@ Every option can also come from the environment: --data-dir from S3_DATA_DIR,
 const optionTypes = {
   'data-dir': { type: 'string' }, host: { type: 'string' }, port: { type: 'string' }, 'tls-cert': { type: 'string' }, 'tls-key': { type: 'string' },
   'virtual-host-suffix': { type: 'string', multiple: true }, 'website-host-suffix': { type: 'string', multiple: true }, 'trust-proxy': { type: 'boolean' },
-  region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
+  region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'token-issuer': { type: 'string', multiple: true }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
   'signature-v2': { type: 'string' }, 'allow-insecure-customer-keys': { type: 'boolean' },
   bucket: { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
   'admin-port': { type: 'string' }, workers: { type: 'string' }, 'request-log': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
@@ -189,7 +192,7 @@ export async function loadServerOptions(options: CommandOptions): Promise<Omit<S
   return {
     region, bucketDefaults, virtualHostSuffix: options.list('virtual-host-suffix'),
     websiteHostSuffix: options.list('website-host-suffix'), trustProxy: options.flag('trust-proxy'),
-    signatureV2, allowInsecureCustomerKeys: options.flag('allow-insecure-customer-keys'),
+    tokenVerifier: new TokenVerifier(options.list('token-issuer')), signatureV2, allowInsecureCustomerKeys: options.flag('allow-insecure-customer-keys'),
     ...(keys ? { keyProvider: new LocalKeyProvider(keys as Record<string, string>) } : {}),
   };
 }

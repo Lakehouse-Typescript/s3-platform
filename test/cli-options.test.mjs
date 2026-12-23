@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { get as httpsGet } from 'node:https';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createTlsServer, get as httpsGet } from 'node:https';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { ListBucketsCommand, S3Client } from '@aws-sdk/client-s3';
+import { Provider } from './support/provider.mjs';
+import { sign } from './support/signer.mjs';
 
 const executable = new URL('../dist/bin.js', import.meta.url).pathname;
 const faults = new URL('./fixtures/cli-faults.mjs', import.meta.url).href;
@@ -141,4 +143,32 @@ test('reports request errors and handles repeated signals and shutdown errors', 
   const closing = await start(['--data-dir', join(path, 'close'), '--port', '0'], env({ S3_TEST_FAULT: 'close' }));
   await closing.stop(1);
   assert.match(closing.stderr, /close fault/u);
+});
+
+test('asks identity providers from the options for their keys', async (t) => {
+  const path = await directory(t);
+  let provider;
+  const server = createTlsServer({ cert: await readFile(cert), key: await readFile(key) }, (request, response) => { response.end(JSON.stringify(provider.answer(request.url))); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  provider = new Provider(`https://localhost:${server.address().port}`);
+  const running = await start(['--data-dir', join(path, 'data'), '--port', '0', '--token-issuer', provider.url, '--token-issuer', 'https://example.test'], env({ NODE_EXTRA_CA_CERTS: cert }));
+  const call = async (service, Version, parameters, signed) => {
+    const body = new URLSearchParams({ Version, ...parameters }).toString();
+    const headers = { host: new URL(running.endpoint).host, 'content-type': 'application/x-www-form-urlencoded' };
+    const response = await fetch(running.endpoint, { method: 'POST', body, headers: signed ? sign({ method: 'POST', path: '/', headers, body, credentials, service }).headers : headers });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return text;
+  };
+  try {
+    const arn = `arn:aws:iam::000000000000:oidc-provider/${provider.url.slice(8)}`;
+    const trust = { Version: '2012-10-17', Statement: { Effect: 'Allow', Principal: { Federated: arn }, Action: 'sts:AssumeRoleWithWebIdentity' } };
+    assert.match(await call('iam', '2010-05-08', { Action: 'CreateOpenIDConnectProvider', Url: provider.url, 'ClientIDList.member.1': 'lake' }, true), new RegExp(arn, 'u'));
+    assert.ok((await call('iam', '2010-05-08', { Action: 'GetOpenIDConnectProvider', OpenIDConnectProviderArn: arn }, true)).includes(`<Url>${provider.url}</Url>`));
+    await call('iam', '2010-05-08', { Action: 'CreateRole', RoleName: 'readers', AssumeRolePolicyDocument: JSON.stringify(trust) }, true);
+    const RoleArn = 'arn:aws:iam::000000000000:role/readers';
+    assert.match(await call('sts', '2011-06-15', { Action: 'AssumeRoleWithWebIdentity', RoleArn, RoleSessionName: 'job', WebIdentityToken: provider.token() }), /<AccessKeyId>ASIA/u);
+  } finally { await running.stop(); }
 });

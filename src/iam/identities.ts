@@ -10,9 +10,14 @@ export interface AccessKeyRecord {
   active: boolean;
 }
 
+export type RecordKind = 'user' | 'group' | 'role' | 'policy' | 'oidc-provider';
+
 /** Something with a name that is unique in its account, whatever its capital letters. */
 interface NamedRecord {
   name: string;
+}
+
+interface IdentityRecord extends NamedRecord {
   path: string;
   /** Stays the same when the name changes, and is never used again. */
   readonly id: string;
@@ -20,7 +25,7 @@ interface NamedRecord {
 }
 
 /** What policies can be attached to. */
-export interface PolicyHolder extends NamedRecord {
+export interface PolicyHolder extends IdentityRecord {
   /** Policies that belong to it alone. */
   policies: { readonly name: string; document: string }[];
   /** ARNs of managed policies. */
@@ -47,7 +52,7 @@ export interface RoleRecord extends PolicyHolder {
   maximumSeconds: number;
 }
 
-export interface PolicyRecord extends NamedRecord {
+export interface PolicyRecord extends IdentityRecord {
   readonly description?: string;
   tags: Tags;
   updatedAt: number;
@@ -58,8 +63,22 @@ export interface PolicyRecord extends NamedRecord {
   created: number;
 }
 
+/** An OpenID Connect provider. Its name is its URL without https://. */
+export interface ProviderRecord extends NamedRecord {
+  readonly createdAt: number;
+  /** Vouches for the sessions of its users. */
+  readonly secret: string;
+  /** The audiences that its tokens may have. */
+  clients: string[];
+  /** AWS takes these for certificates that it does not trust otherwise. Here they are only stored. */
+  thumbprints: string[];
+  tags: Tags;
+}
+
 /** What can be stored of each kind in an account. The numbers are those of AWS. */
-export const quotas = { users: 5000, groups: 300, roles: 1000, policies: 1500, keys: 2, versions: 5, attached: 10, groupsPerUser: 10, tags: 50 } as const;
+export const quotas = {
+  users: 5000, groups: 300, roles: 1000, policies: 1500, keys: 2, versions: 5, attached: 10, groupsPerUser: 10, tags: 50, providers: 100, clients: 100, thumbprints: 5,
+} as const;
 
 /** An ID as AWS makes them. The first letters tell what it belongs to. */
 export function randomId(prefix: 'AIDA' | 'AGPA' | 'AROA' | 'ANPA' | 'AKIA' | 'ASIA', length = 17): string {
@@ -70,11 +89,38 @@ export function assertQuota(count: number, quota: number, what: string): void {
   if (count > quota) throw new S3Error('LimitExceeded', `Cannot exceed quota for ${what}: ${quota}`);
 }
 
+const tagKeyPattern = /^[\p{L}\p{Z}\p{N}_.:/=+\-@]{1,128}$/u;
+const tagValuePattern = /^[\p{L}\p{Z}\p{N}_.:/=+\-@]{0,256}$/u;
+
+/** Whether capital letters make a difference to the keys of tags. As at AWS, they do not for users, roles and sessions. */
+export interface TagOptions { readonly exact?: boolean }
+
+const tagName = (key: string, { exact = false }: TagOptions) => exact ? key : key.toLowerCase();
+
+/** Checks the tags that a caller asks for. */
+export function createTags(items: readonly (readonly [string, string])[], options: TagOptions = {}): Tags {
+  for (const [key, value] of items) if (!tagKeyPattern.test(key) || !tagValuePattern.test(value)) throw new S3Error('InvalidArgument', 'Invalid value for a tag');
+  if (new Set(items.map(([key]) => tagName(key, options))).size !== items.length) throw new S3Error('InvalidArgument', 'Duplicate tag keys found.');
+  if (items.some(([key]) => /^aws:/iu.test(key))) throw new S3Error('InvalidArgument', 'Tag keys must not start with aws:');
+  assertQuota(items.length, quotas.tags, 'TagsPerResource');
+  return Object.fromEntries(items);
+}
+
+export function removeTags(present: Readonly<Tags>, keys: readonly string[], options: TagOptions = {}): Tags {
+  const removed = new Set(keys.map((key) => tagName(key, options)));
+  return Object.fromEntries(Object.entries(present).filter(([key]) => !removed.has(tagName(key, options))));
+}
+
+/** Adds tags, or replaces those with the same key. */
+export function mergeTags(present: Readonly<Tags>, changes: Readonly<Tags>, options: TagOptions = {}): Tags {
+  return { ...removeTags(present, Object.keys(changes), options), ...changes };
+}
+
 /** Records of one kind, in the order of their names. */
 export class Records<T extends NamedRecord> implements Iterable<T> {
   private readonly records = new Map<string, T>();
 
-  constructor(private readonly kind: 'user' | 'group' | 'role' | 'policy', private readonly quota: number, records: readonly T[] = []) {
+  constructor(private readonly kind: RecordKind, private readonly quota: number, records: readonly T[] = []) {
     for (const record of records) this.records.set(record.name.toLowerCase(), record);
   }
 
@@ -114,6 +160,7 @@ interface StoredAccount {
   readonly groups?: GroupRecord[];
   readonly roles?: RoleRecord[];
   readonly policies?: PolicyRecord[];
+  readonly providers?: ProviderRecord[];
 }
 
 /** The users, groups, roles and policies of an account. */
@@ -125,26 +172,33 @@ export class AccountIdentities {
   readonly groups: Records<GroupRecord>;
   readonly roles: Records<RoleRecord>;
   readonly policies: Records<PolicyRecord>;
+  readonly providers: Records<ProviderRecord>;
 
-  constructor({ id, keys = [], users, groups, roles, policies }: StoredAccount) {
+  constructor({ id, keys = [], users, groups, roles, policies, providers }: StoredAccount) {
     this.id = id;
     this.keys = keys;
     this.users = new Records('user', quotas.users, users);
     this.groups = new Records('group', quotas.groups, groups);
     this.roles = new Records('role', quotas.roles, roles);
     this.policies = new Records('policy', quotas.policies, policies);
+    this.providers = new Records('oidc-provider', quotas.providers, providers);
   }
 
   toJSON(): StoredAccount {
-    return { id: this.id, keys: this.keys, users: [...this.users], groups: [...this.groups], roles: [...this.roles], policies: [...this.policies] };
+    return {
+      id: this.id, keys: this.keys, users: [...this.users], groups: [...this.groups], roles: [...this.roles], policies: [...this.policies],
+      providers: [...this.providers],
+    };
   }
 
-  arn(kind: 'user' | 'group' | 'role' | 'policy', { path, name }: Pick<NamedRecord, 'path' | 'name'>): string {
+  arn(kind: RecordKind, { path = '/', name }: { readonly path?: string; readonly name: string }): string {
     return `arn:aws:iam::${this.id}:${kind}${path}${name}`;
   }
 
-  /** The tags of the user, role or policy with an ARN. */
+  /** The tags of the user, role, policy or provider with an ARN. */
   tagsOf(arn: string): Tags {
+    const provider = this.findProvider(arn);
+    if (provider) return provider.tags;
     const [kind, name] = [/^arn:aws:iam::[^:]*:(user|role|policy)\//u.exec(arn)?.[1] as 'user' | 'role' | 'policy' | undefined, arn.slice(arn.lastIndexOf('/') + 1)];
     const record = kind && { user: this.users, role: this.roles, policy: this.policies }[kind].find(name);
     return record && this.arn(kind, record) === arn ? record.tags : {};
@@ -159,6 +213,11 @@ export class AccountIdentities {
   findPolicy(arn: string): PolicyRecord | undefined {
     const policy = this.policies.find(arn.slice(arn.lastIndexOf('/') + 1));
     return policy && this.arn('policy', policy) === arn ? policy : undefined;
+  }
+
+  findProvider(arn: string): ProviderRecord | undefined {
+    const provider = this.providers.find(arn.slice(arn.indexOf('/') + 1));
+    return provider && this.arn('oidc-provider', provider) === arn ? provider : undefined;
   }
 
   /** The text of a managed policy, or undefined if there is none with this ARN. */

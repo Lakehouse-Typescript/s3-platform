@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import {
@@ -91,7 +92,10 @@ export class MetadataWriter {
   private readonly turn: WriteTurn;
 
   constructor(directory: string) {
-    this.db = new DatabaseSync(join(directory, metadataFile));
+    const file = join(directory, metadataFile);
+    // The database holds the secrets of access keys. SQLite gives the files beside it the same permissions.
+    closeSync(openSync(file, 'a', 0o600));
+    this.db = new DatabaseSync(file);
     prepareDatabase(this.db);
     this.turn = new WriteTurn(directory, this.db);
   }

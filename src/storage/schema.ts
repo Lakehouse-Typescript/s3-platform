@@ -54,6 +54,10 @@ const definition = `
   ) WITHOUT ROWID;
 `;
 
+/** The kind and name of the document that holds the users, groups, roles and policies of the IAM API. */
+export const identitiesDocument = ['iam', 'identities'] as const;
+const identitiesIndex = `CREATE INDEX IF NOT EXISTS identities ON documents(kind, name, revision) WHERE kind='${identitiesDocument[0]}'`;
+
 export function assertWalVersion(version: string): void {
   const [major = 0, minor = 0, patch = 0] = version.split('.').map(Number);
   // These releases include the SQLite WAL-reset fix.
@@ -78,6 +82,8 @@ export function prepareDatabase(db: DatabaseSync): void {
       throw new Error('The storage directory was written by an older version of this server. Start that version on another port and copy its buckets, for example with "aws s3 sync"');
     }
     if (current === 0) db.exec(definition + `PRAGMA user_version=${schemaVersion};`);
+    // The first stores of version 2 were made without it.
+    db.exec(identitiesIndex);
     db.exec('COMMIT');
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch { /* The original error is more useful. */ }

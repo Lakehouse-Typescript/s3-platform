@@ -5,6 +5,7 @@ import { createServer as createTlsServer } from 'node:https';
 import { availableParallelism } from 'node:os';
 import type { RequestRecord, S3ServerOptions } from '../http/options.js';
 import { attachS3Handler, createS3RequestHandler } from '../http/server.js';
+import { createStaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 import { limitDigestThreads } from '../protocol/digest-stream.js';
 import { AccessLogWriter } from '../services/access-logs.js';
 import { EventDispatcher, type EventTarget } from '../services/events.js';
@@ -14,7 +15,7 @@ import { Replicator, type ReplicationTarget } from '../services/replication.js';
 import { FileObjectStore } from '../storage/file-store.js';
 import type { EventTargets } from '../storage/notifications.js';
 import {
-  loadAuthenticator, loadEventTargets, loadListener, loadReplicationTargets, loadServerOptions, type CommandOptions, type Listener,
+  loadCredentials, loadEventTargets, loadListener, loadReplicationTargets, loadServerOptions, type CommandOptions, type Listener,
 } from './configuration.js';
 import { PoolConnection, WorkerPool } from './worker-pool.js';
 
@@ -45,7 +46,8 @@ function requestLine({ principal, ...record }: RequestRecord): string {
 
 interface Configuration {
   readonly listener: Listener;
-  readonly settings: Omit<S3ServerOptions, 'store'>;
+  readonly credentials: StaticConfiguration;
+  readonly settings: Omit<S3ServerOptions, 'store' | 'resolveCredential'>;
   readonly targets: Readonly<Record<string, EventTarget>> | undefined;
   readonly eventTargets: EventTargets | undefined;
   readonly replicationTargets: Readonly<Record<string, ReplicationTarget>> | undefined;
@@ -65,11 +67,11 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
   };
   const workers = options.number('workers', 1, 256) ?? 1;
   if (!Number.isInteger(workers)) throw new Error('--workers must be a whole number');
-  const [targets, authenticator] = [await loadEventTargets(options), await loadAuthenticator(options, process.env)];
+  const [targets, credentials] = [await loadEventTargets(options), await loadCredentials(options, process.env)];
   return {
-    listener: await loadListener(options), settings: await loadServerOptions(options, authenticator),
+    listener: await loadListener(options), credentials, settings: await loadServerOptions(options),
     targets, eventTargets: targets && { has: (arn) => Object.hasOwn(targets, arn) },
-    replicationTargets: await loadReplicationTargets(options, authenticator),
+    replicationTargets: await loadReplicationTargets(options, createStaticAuthenticator(credentials)),
     directory: options.text('data-dir') ?? './data', workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
     lifecycleIntervalMs: milliseconds('lifecycle-interval'), lifecycleDayMs: milliseconds('lifecycle-day'), accessLogIntervalMs: milliseconds('access-log-interval'),
   };
@@ -101,16 +103,16 @@ class Endpoint implements Service {
   private readonly accessLogs: AccessLogWriter;
 
   constructor(private readonly configuration: Configuration, store: FileObjectStore, onEvent: () => void, replicationTargets?: Replicator) {
-    const { listener, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
+    const { listener, credentials, settings, eventTargets, accessLogIntervalMs, requestLog } = configuration;
+    const { accounts, defaultAccount, identities, resolveCredential, sessions } = createStaticAuthenticator(credentials, { store });
     const limits = { maxHeaderSize: 65_536 };
     this.server = listener.tls ? createTlsServer({ ...limits, ...listener.tls }) : createServer(limits);
     this.accessLogs = new AccessLogWriter({
-      store, region: settings.region, onError: report, ...(eventTargets ? { eventTargets, onEvent } : {}), ...(accessLogIntervalMs === undefined ? {} : { intervalMs: accessLogIntervalMs }),
-      ...(settings.accounts ? { accounts: settings.accounts } : {}), ...(settings.defaultAccount ? { defaultAccount: settings.defaultAccount } : {}),
+      store, accounts, defaultAccount, region: settings.region, onError: report, ...(eventTargets ? { eventTargets, onEvent } : {}), ...(accessLogIntervalMs === undefined ? {} : { intervalMs: accessLogIntervalMs }),
       ...(settings.keyProvider ? { keyProvider: settings.keyProvider } : {}),
     });
     this.handler = createS3RequestHandler({
-      ...settings, store, ...(eventTargets ? { eventTargets } : {}), ...(replicationTargets ? { replicationTargets } : {}),
+      ...settings, store, accounts, defaultAccount, resolveCredential, sessions, ...(identities ? { identities } : {}), ...(eventTargets ? { eventTargets } : {}), ...(replicationTargets ? { replicationTargets } : {}),
       ...(eventTargets || replicationTargets ? { onEvent } : {}),
       onRequest: (record) => {
         this.metrics.record(record);

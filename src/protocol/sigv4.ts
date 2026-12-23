@@ -160,6 +160,13 @@ export function isSignatureV4(target: RequestTarget, headers: RequestHeaders): b
   return queryValue(target, 'X-Amz-Algorithm') !== undefined || (headers.get('authorization')?.startsWith('AWS4') ?? false);
 }
 
+/** The complete body of a request to a service that has the signature cover it. */
+export interface SignedBody {
+  readonly content: Uint8Array;
+  /** Accept a client that leaves the body out of its signature, because something else protects it. */
+  readonly maybeUnsigned?: boolean;
+}
+
 /**
  * Verifies a header or presigned signature. S3 clients declare the payload hash in a
  * header, which the body reader checks later. Other services sign the hash without
@@ -167,7 +174,7 @@ export function isSignatureV4(target: RequestTarget, headers: RequestHeaders): b
  */
 export async function verifySignatureV4<T extends S3Credential>(
   method: string, target: RequestTarget, headers: RequestHeaders, options: SignatureOptions<T>,
-  services: readonly string[] = ['s3'], body?: Uint8Array,
+  services: readonly string[] = ['s3'], body?: SignedBody,
 ): Promise<VerifiedSignature<T>> {
   const authorization = headers.get('authorization');
   const presigned = queryValue(target, 'X-Amz-Algorithm');
@@ -238,7 +245,7 @@ export async function verifySignatureV4<T extends S3Credential>(
         { details: { HeadersNotSigned: name } });
     }
   }
-  const bodyHash = body === undefined ? undefined : hash('sha256', body, 'hex');
+  const bodyHash = body && hash('sha256', body.content, 'hex');
   const payloadHash = headers.get('x-amz-content-sha256') ?? bodyHash ??
     (presigned === undefined ? undefined : queryValue(target, 'X-Amz-Content-Sha256') ?? unsignedPayload);
   if (payloadHash === undefined) {
@@ -249,7 +256,10 @@ export async function verifySignatureV4<T extends S3Credential>(
       'STREAMING-AWS4-HMAC-SHA256-PAYLOAD, STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER or a valid sha256 value.',
     { details: { ArgumentName: 'x-amz-content-sha256', ArgumentValue: payloadHash } });
   }
-  if (bodyHash !== undefined && payloadHash.toLowerCase() !== bodyHash) {
+  if (bodyHash !== undefined && payloadHash === unsignedPayload && !body!.maybeUnsigned) {
+    throw new S3Error('AccessDenied', `Calls to ${scope.service} must sign their body, unless the connection is encrypted`);
+  }
+  if (bodyHash !== undefined && payloadHash !== unsignedPayload && payloadHash.toLowerCase() !== bodyHash) {
     throw new S3Error('XAmzContentSHA256Mismatch', "The provided 'x-amz-content-sha256' header does not match what was computed.");
   }
   const token = headers.get('x-amz-security-token') ?? queryValue(target, 'X-Amz-Security-Token');

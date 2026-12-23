@@ -79,6 +79,9 @@ test('supports bucket and object operations, ranges, metadata and copy', async (
   }));
   assert.equal(copy.CopyObjectResult.ETag, head.ETag);
   assert.deepEqual((await get(Bucket, 'copy')).bytes, input);
+  // S3 reads a plus sign as a space here.
+  await send(new CopyObjectCommand({ Bucket, Key: 'copy', CopySource: Bucket + '/folder/space+%21%25%2B%C3%A9' }));
+  await assert.rejects(send(new CopyObjectCommand({ Bucket, Key: 'copy', CopySource: Bucket + '/folder/space%20%21%25+%C3%A9' })), status(404));
   const deleted = await send(new DeleteObjectsCommand({ Bucket, Delete: { Objects: [{ Key }, { Key: 'copy' }] } }));
   assert.equal(deleted.Deleted.length, 2);
   await assert.rejects(get(Bucket, Key), status(404));

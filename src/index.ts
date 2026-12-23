@@ -7,7 +7,8 @@ export {
 } from './iam/static.js';
 export { accountDirectory, anonymous, rootPrincipal, type Account, type AccountDirectory, type Principal } from './iam/principal.js';
 export { parsePolicy, type Policy } from './iam/policy.js';
-export { SessionIssuer, type Role, type SessionRequest, type TemporaryCredentials } from './iam/sessions.js';
+export { IdentityDirectory, type IdentityStore } from './iam/directory.js';
+export { SessionIssuer, type IdentitySource, type Role, type SessionRequest, type TemporaryCredentials } from './iam/sessions.js';
 export type { Acl, AclPermission, Grant, Grantee } from './iam/acl.js';
 export { LocalKeyProvider, type GeneratedKey, type KeyProvider } from './crypto/key-provider.js';
 export { LifecycleWorker, type LifecycleReport, type LifecycleWorkerOptions } from './services/lifecycle.js';

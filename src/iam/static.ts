@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { S3Credential } from '../protocol/sigv4.js';
 import { s3Actions, type S3Action } from './actions.js';
+import { IdentityDirectory, type IdentityStore } from './directory.js';
 import { parsePolicy, type Policy } from './policy.js';
 import { accountDirectory, rootPrincipal, type Account, type AccountDirectory, type Principal } from './principal.js';
 import { SessionIssuer, type Role } from './sessions.js';
@@ -71,6 +72,8 @@ export interface StaticAuthenticator {
   readonly accountsInUse: readonly Account[];
   readonly defaultAccount: Account;
   readonly sessions: SessionIssuer;
+  /** What the IAM API creates. Only there if the authenticator was given a store. */
+  readonly identities?: IdentityDirectory;
   resolveCredential(accessKeyId: string, sessionToken?: string): AccessCredential | undefined;
 }
 
@@ -118,8 +121,13 @@ function validGrant(grant: AccessGrant | undefined): AccessGrant {
   return grant;
 }
 
-/** Checks a fixed set of access keys and roles, and resolves them for a server. */
-export function createStaticAuthenticator(configuration: readonly StaticAccessKey[] | StaticConfiguration): StaticAuthenticator {
+/**
+ * Checks a fixed set of access keys and roles, and resolves them for a server. With a store, the accounts can also
+ * create users, groups, roles, keys and policies of their own with the IAM API, while the server runs.
+ */
+export function createStaticAuthenticator(
+  configuration: readonly StaticAccessKey[] | StaticConfiguration, { store }: { readonly store?: IdentityStore } = {},
+): StaticAuthenticator {
   const { accounts: configured = [], keys, roles: configuredRoles = [] }: StaticConfiguration = Array.isArray(configuration)
     ? { keys: configuration as readonly StaticAccessKey[] } : configuration as StaticConfiguration;
   if (!Array.isArray(keys) || !keys.length) invalid('At least one access key is required');
@@ -155,11 +163,17 @@ export function createStaticAuthenticator(configuration: readonly StaticAccessKe
     if (roles.has(role.arn)) invalid(`Duplicate role ${role.arn}`);
     roles.set(role.arn, role);
   }
-  const sessions = new SessionIssuer(entries, roles);
+  const directory = accountDirectory(accounts.values());
+  const names = [...[...entries.values()].map(({ principal }) => principal!.arn), ...roles.keys()];
+  const identities = store && new IdentityDirectory(store, directory, names);
+  const credential = (accessKeyId: string) => entries.get(accessKeyId) ?? identities?.credential(accessKeyId);
+  const sessions = new SessionIssuer({
+    credential, role: (arn) => roles.get(arn) ?? identities?.role(arn), get revision() { return identities?.revision ?? 0; },
+  });
   const inUse = [...entries.values(), ...roles.values()].flatMap(({ principal, account }: { principal?: Principal; account?: Account }) => principal?.account ?? account ?? []);
   return {
-    accounts: accountDirectory(accounts.values()), accountsInUse: [...new Set(inUse)], defaultAccount, sessions,
-    resolveCredential: (accessKeyId, sessionToken) => entries.get(accessKeyId) ??
+    accounts: directory, accountsInUse: [...new Set(inUse)], defaultAccount, sessions, ...(identities ? { identities } : {}),
+    resolveCredential: (accessKeyId, sessionToken) => credential(accessKeyId) ??
       (sessionToken === undefined ? undefined : sessions.resolve(accessKeyId, sessionToken)),
   };
 }

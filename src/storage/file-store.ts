@@ -13,6 +13,7 @@ import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
 import { idSequence, nextSequence, sequencedId, type StagedBlob } from './records.js';
 import { readBuffers } from './read-buffers.js';
 import { replicationTargets, scanKind, type ReplicationResult, type ReplicationScan } from './replication.js';
+import { identitiesDocument } from './schema.js';
 import { ThreadClient } from './thread-client.js';
 import type {
   BucketChange, BucketInfo, BucketUsage, ByteRange, CompleteUploadInput, CopyDataInput, CreateBucketInput, CreateUploadInput,
@@ -448,6 +449,10 @@ export class FileObjectStore implements ObjectStore {
   // Documents: small JSON records for other parts of the server, such as identities
 
   document(kind: string, name: string): { value: string; revision: number } | undefined { return this.reader.document(kind, name); }
+  /** What the IAM API manages, as JSON. */
+  identities(): { readonly value: string; readonly revision: number } | undefined { return this.reader.document(...identitiesDocument); }
+  identitiesRevision(): number { return this.reader.identitiesRevision(); }
+  async putIdentities(value: string, revision: number): Promise<void> { await this.putDocument(...identitiesDocument, value, revision); }
   documents(kind: string, limit?: number): { name: string; value: string; revision: number }[] { return this.reader.documents(kind, limit); }
   putDocument(kind: string, name: string, value: string, revision?: number): Promise<number> {
     return this.write('putDocument', { kind, name, value, ...(revision === undefined ? {} : { revision }) });

@@ -1,6 +1,7 @@
 import type { KeyProvider } from '../crypto/key-provider.js';
 import type { S3Action } from '../iam/actions.js';
 import type { Account, AccountDirectory, Principal } from '../iam/principal.js';
+import type { IdentityDirectory } from '../iam/directory.js';
 import type { SessionIssuer } from '../iam/sessions.js';
 import type { AccessCredential } from '../iam/static.js';
 import type { SignatureOptions } from '../protocol/sigv4.js';
@@ -95,6 +96,8 @@ export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly defaultAccount?: Account;
   /** Hands out temporary credentials. Comes from createStaticAuthenticator, together with a resolveCredential that knows them. */
   readonly sessions?: SessionIssuer;
+  /** Lets the IAM API manage users, groups, roles and policies. Comes from createStaticAuthenticator, if that is given a store. */
+  readonly identities?: IdentityDirectory;
   /** An additional check that runs after policies allowed a request. Return false to refuse it. */
   readonly authorize?: (request: S3AuthorizationRequest) => boolean | Promise<boolean>;
   /** Host suffixes for virtual-hosted bucket requests, such as s3.example.com. */

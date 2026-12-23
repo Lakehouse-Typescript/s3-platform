@@ -34,9 +34,9 @@ export async function startServer(options = {}, { keys = [], roles = [], storeOp
   const directory = await mkdtemp(join(tmpdir(), 's3-platform-test-'));
   const [errors, records, events] = [[], [], []];
   const store = await FileObjectStore.open({ directory: join(directory, 'data'), onError: (error) => errors.push(error), ...storeOptions });
-  const authenticator = createStaticAuthenticator({ accounts, keys: [...Object.values(users), ...keys], roles });
+  const { accountsInUse, ...identity } = createStaticAuthenticator({ accounts, keys: [...Object.values(users), ...keys], roles }, { store });
   const server = createS3Server({
-    store, region: 'us-east-1', accounts: authenticator.accounts, resolveCredential: authenticator.resolveCredential, sessions: authenticator.sessions,
+    store, region: 'us-east-1', ...identity,
     onError: (error) => errors.push(error), onRequest: (record) => records.push(record), onEvent: (event) => events.push(event), ...options,
   });
   server.listen(0, '127.0.0.1');
@@ -73,7 +73,7 @@ export async function startServer(options = {}, { keys = [], roles = [], storeOp
   };
 
   return {
-    directory, store, server, port, endpoint, errors, records, events, accounts: authenticator.accounts, as, run, raw,
+    directory, store, server, port, endpoint, errors, records, events, accounts: identity.accounts, as, run, raw,
     async bucket(input = {}, user = 'owner') {
       const Bucket = `test-${process.pid}-${++counter}`;
       await run('CreateBucket', { Bucket, ...input }, user);

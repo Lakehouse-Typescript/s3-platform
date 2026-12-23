@@ -4,10 +4,12 @@ import { createServer as createTlsServer, type ServerOptions as TlsServerOptions
 import type { Duplex } from 'node:stream';
 import { assertSignatureV2, RequestContext, type ServerSettings } from './context.js';
 import { addCorsHeaders, preflight } from './cors.js';
+import { identityService } from './identity-service.js';
 import type { RequestRecord, S3ServerOptions } from './options.js';
 import { postObject } from './post-object.js';
+import { handleQueryRequest, isQueryRequest } from './query-api.js';
 import { findRoute } from './router.js';
-import { handleTokenRequest, isTokenRequest } from './token-service.js';
+import { tokenService } from './token-service.js';
 import { validateBucketName, validateKey } from './validation.js';
 import { serveWebsite } from './website.js';
 import { rootPrincipal, type Principal } from '../iam/principal.js';
@@ -80,7 +82,7 @@ async function admitToBucket(context: RequestContext): Promise<void> {
 async function dispatch(context: RequestContext, principalOf: (credential: AccessCredential) => Principal): Promise<void> {
   const { method, bucketName, key } = context;
   if (method === 'OPTIONS') { context.operation = 'PreflightRequest'; return preflight(context); }
-  if (isTokenRequest(context)) return handleTokenRequest(context, principalOf);
+  if (isQueryRequest(context)) return handleQueryRequest(context, [tokenService, identityService], principalOf);
   if (bucketName !== undefined) validateBucketName(bucketName);
   await addCorsHeaders(context);
   const form = method === 'POST' && bucketName !== undefined && key === undefined && !context.target.query.some(({ name }) => name === 'delete');

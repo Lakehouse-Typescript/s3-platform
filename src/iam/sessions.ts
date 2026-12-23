@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomId } from './identities.js';
 import { parsePolicy, type Policy } from './policy.js';
 import type { Account, Principal } from './principal.js';
 import type { AccessCredential } from './static.js';
@@ -14,6 +15,16 @@ export interface Role {
   /** Who may assume the role. */
   readonly trust: Policy;
   readonly maximumSeconds: number;
+  readonly tags?: Readonly<Record<string, string>>;
+}
+
+/** Where the permanent access keys and the roles come from. */
+export interface IdentitySource {
+  credential(accessKeyId: string): AccessCredential | undefined;
+  /** Finds a role by its ARN. */
+  role(arn: string): Role | undefined;
+  /** Changes whenever keys, roles or their permissions do. */
+  readonly revision: number;
 }
 
 /** Credentials that stop working at a point in time. */
@@ -42,6 +53,8 @@ interface SessionClaims {
   readonly issuedAt: number;
   readonly expiresAt: number;
   readonly session: SessionRequest;
+  /** ID of the role, since another one with the same name may follow it. */
+  readonly roleId?: string;
 }
 
 /** A session whose token was checked before. */
@@ -54,10 +67,8 @@ const maximumCachedSessions = 1000;
 const everything = parsePolicy({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] }, { kind: 'identity' });
 const invalidToken = () => new S3Error('InvalidToken', 'The provided token is malformed or otherwise invalid.');
 
-/** Letters and digits as in the access key IDs of AWS. */
-function randomKeyId(): string {
-  return 'ASIA' + Array.from(randomBytes(16), (byte) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[byte & 31]).join('');
-}
+/** A secret of 40 letters, digits and signs that need no escaping anywhere. */
+export function randomSecret(): string { return randomBytes(30).toString('base64url'); }
 
 /**
  * Issues temporary credentials, and recognizes them again. Nothing is stored. A token holds the claims of its session,
@@ -67,15 +78,21 @@ function randomKeyId(): string {
 export class SessionIssuer {
   private readonly sessions = new Map<string, KnownSession>();
 
-  constructor(private readonly keys: ReadonlyMap<string, AccessCredential>, private readonly roles: ReadonlyMap<string, Role>) {}
+  /** The state of the identities that the known sessions belong to. */
+  private revision = 0;
+
+  constructor(private readonly source: IdentitySource) {}
 
   /** Finds a role by its ARN. */
-  role(arn: string): Role | undefined { return this.roles.get(arn); }
+  role(arn: string): Role | undefined { return this.source.role(arn); }
 
   /** Creates credentials in the name of a permanent access key. The caller has checked that its owner may have them. */
   issue(issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
     const issuedAt = Date.now();
-    const claims: SessionClaims = { accessKeyId: randomKeyId(), issuer, issuedAt, expiresAt: issuedAt + seconds * 1000, session };
+    const roleId = session.type === 'role' ? this.role(session.role)?.id : undefined;
+    const claims: SessionClaims = {
+      accessKeyId: randomId('ASIA', 16), issuer, issuedAt, expiresAt: issuedAt + seconds * 1000, session, ...(roleId === undefined ? {} : { roleId }),
+    };
     const credential = this.credential(claims);
     const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
     const { token, secret } = this.seal(issuer, payload);
@@ -87,6 +104,11 @@ export class SessionIssuer {
 
   /** Finds the secret and the identity of temporary credentials. */
   resolve(accessKeyId: string, sessionToken: string): AccessCredential {
+    const { revision } = this.source;
+    if (revision !== this.revision) {
+      this.sessions.clear();
+      this.revision = revision;
+    }
     let found = this.sessions.get(sessionToken);
     if (!found) {
       const [payload = '', signature = '', ...rest] = sessionToken.split('.');
@@ -119,7 +141,7 @@ export class SessionIssuer {
   }
 
   private seal(issuer: string, payload: string): { readonly token: Buffer; readonly secret: string } {
-    const parent = this.keys.get(issuer);
+    const parent = this.source.credential(issuer);
     if (!parent) throw invalidToken();
     const key = createHmac('sha256', parent.secretAccessKey).update('s3-platform session').digest();
     const derive = (purpose: string) => createHmac('sha256', key).update(purpose + '\n' + payload).digest();
@@ -127,8 +149,8 @@ export class SessionIssuer {
   }
 
   /** Who a session acts as. Follows the current configuration of its role or user. */
-  private credential({ issuer, session }: SessionClaims): Principal {
-    const parent = this.keys.get(issuer)?.principal;
+  private credential({ issuer, session, roleId }: SessionClaims): Principal {
+    const parent = this.source.credential(issuer)?.principal;
     if (!parent?.account) throw invalidToken();
     if (session.type === 'user') return parent;
     const { name, policy } = session;
@@ -141,11 +163,12 @@ export class SessionIssuer {
         policies: parent.type === 'root' ? [everything] : parent.policies, sessionPolicies: sessionPolicies ?? [],
       };
     }
-    const role = this.roles.get(session.role);
-    if (!role) throw invalidToken();
+    const role = this.role(session.role);
+    if (!role || role.id !== roleId) throw invalidToken();
     return {
       type: 'session', account: role.account, name, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
-      userId: `${role.id}:${name}`, policies: role.policies, ...(sessionPolicies ? { sessionPolicies } : {}),
+      userId: `${role.id}:${name}`, policies: role.policies, ...(role.tags ? { tags: role.tags } : {}),
+      ...(sessionPolicies ? { sessionPolicies } : {}),
     };
   }
 }

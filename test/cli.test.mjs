@@ -14,6 +14,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { FileObjectStore, objectBody } from '../dist/index.js';
 import { eventually } from './support/server.mjs';
+import { sign } from './support/signer.mjs';
 
 const executable = new URL('../dist/bin.js', import.meta.url).pathname;
 const admin = { accessKeyId: 'ADMINKEY', secretAccessKey: 'admin-test-secret-1234' };
@@ -204,6 +205,43 @@ test('CLI shares the work between processes', async (t) => {
   });
   assert.match(running.stderr, /A worker stopped \(SIGKILL\), starting another one/u);
   assert.equal((await run(ListObjectsV2Command)).KeyCount, 60);
+});
+
+test('CLI keeps users of the IAM API, and all processes know them', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-users-'));
+  const keys = join(directory, 'keys.json');
+  await writeFile(keys, JSON.stringify([admin]), { mode: 0o600 });
+  let running;
+  t.after(async () => { await running?.stop(); await rm(directory, { recursive: true, force: true }); });
+  const iam = async (parameters) => {
+    const body = new URLSearchParams({ Version: '2010-05-08', UserName: 'ana', ...parameters }).toString();
+    const headers = { host: new URL(running.endpoint).host, 'content-type': 'application/x-www-form-urlencoded' };
+    const response = await fetch(running.endpoint, { method: 'POST', body, headers: sign({ method: 'POST', path: '/', headers, body, credentials: admin, service: 'iam' }).headers });
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return (name) => new RegExp(`<${name}>([^<]*)`, 'u').exec(text)[1];
+  };
+  /** Asks over new connections, so that every process gets a part. */
+  const statuses = async (credentials) => new Set(await Promise.all(Array.from({ length: 20 }, async () => {
+    const headers = sign({ method: 'GET', path: '/', headers: { host: new URL(running.endpoint).host, connection: 'close' }, credentials }).headers;
+    const response = await fetch(running.endpoint, { headers });
+    await response.arrayBuffer();
+    return response.status;
+  })));
+  running = await start(join(directory, 'data'), keys, ['--workers', '2']);
+  await iam({ Action: 'CreateUser' });
+  const created = await iam({ Action: 'CreateAccessKey' });
+  const ana = { accessKeyId: created('AccessKeyId'), secretAccessKey: created('SecretAccessKey') };
+  assert.deepEqual(await statuses(ana), new Set([403]));
+  await iam({ Action: 'AttachUserPolicy', PolicyArn: 'arn:aws:iam::aws:policy/AmazonS3FullAccess' });
+  assert.deepEqual(await statuses(ana), new Set([200]));
+  await running.stop();
+  running = await start(join(directory, 'data'), keys, ['--workers', '2']);
+  assert.deepEqual(await statuses(ana), new Set([200]));
+  await iam({ Action: 'DeleteAccessKey', AccessKeyId: ana.accessKeyId });
+  assert.deepEqual(await statuses(ana), new Set([403]));
+  await running.stop();
+  assert.equal(running.stderr, '');
 });
 
 test('CLI replicates between servers', async (t) => {

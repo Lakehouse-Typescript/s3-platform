@@ -151,7 +151,7 @@ test('checks the limits of presigned URLs', async () => {
 });
 
 test('checks the complete body for services other than S3', async () => {
-  const service = (changes = {}) => verify('POST', '/', { ...signed, ...changes }, {}, ['sts'], Buffer.from('Action=x'));
+  const service = (changes = {}) => verify('POST', '/', { ...signed, ...changes }, {}, ['sts'], { content: Buffer.from('Action=x') });
   const base = { host: 'localhost', 'x-amz-date': '20240101T000000Z' };
   const canonical = ['POST', '/', '', 'host:localhost\nx-amz-date:20240101T000000Z\n', 'host;x-amz-date', sha256('Action=x')].join('\n');
   const scope = '20240101/us-east-1/sts/aws4_request';

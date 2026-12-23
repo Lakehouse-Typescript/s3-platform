@@ -2,7 +2,7 @@
 
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It runs on one machine, needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure.
 
-- **Compatible.** Versioning, Object Lock, policies, ACLs, temporary credentials, encryption, lifecycle rules, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
+- **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, encryption, lifecycle rules, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
 - **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
@@ -69,6 +69,20 @@ A key without `user` is the root of its account. `grants` are a short form for c
 
 New buckets follow the AWS defaults: public access is blocked and ACLs are off. `--bucket-defaults legacy` leaves both open, which some older tools need.
 
+### Users and roles without a restart
+
+The endpoint also speaks the API of AWS Identity and Access Management. With it, an account manages users, groups, roles, access keys and policies while the server runs, from the AWS CLI, an SDK or Terraform:
+
+```sh
+aws iam create-user --user-name ana
+aws iam attach-user-policy --user-name ana --policy-arn arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+aws iam create-access-key --user-name ana
+```
+
+A change counts from the next request on, in every process. A key that is deleted or set to inactive stops working at once, and so do the sessions that it asked for. The root of an account may do all of this. Users need permissions such as `iam:CreateUser`.
+
+Accounts still come from the credentials file, and the API does not change the users and roles in there. Everything else is stored in the data directory, together with the secrets of the access keys. Keep copies of it as safe as the credentials file.
+
 ### Temporary credentials
 
 The endpoint also answers `AssumeRole`, `GetSessionToken`, `GetFederationToken` and `GetCallerIdentity` of the AWS Security Token Service. A catalog can use that to give each reader a key for one table that ends after an hour. Add a role to the credentials file:
@@ -85,7 +99,7 @@ aws sts assume-role --role-arn arn:aws:iam::000000000000:role/tables --role-sess
   --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::lakehouse/sales/*"}]}'
 ```
 
-The session may do what both the role and the policy allow. A role trusts its own account, unless `trust` holds a trust policy that says otherwise. Users need the permission `sts:AssumeRole`. Sessions are not stored. They end early when the access key that asked for them, or the role, is removed from the file and the server restarts.
+The session may do what both the role and the policy allow. A role trusts its own account, unless `trust` holds a trust policy that says otherwise. Users need the permission `sts:AssumeRole`. Sessions are not stored. They end early when the access key that asked for them, or the role, is removed.
 
 ## Encryption
 
@@ -134,10 +148,12 @@ For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
 import { createS3Server, createStaticAuthenticator, FileObjectStore } from 's3-platform';
 
 const store = await FileObjectStore.open({ directory: './data' });
+const keys = [{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! }];
 const server = createS3Server({
   store,
   region: 'us-east-1',
-  ...createStaticAuthenticator([{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! }]),
+  // The store is only needed for the IAM API.
+  ...createStaticAuthenticator(keys, { store }),
   onError: (error, requestId) => console.error(requestId, error),
 });
 server.listen(9000, '127.0.0.1');
@@ -211,7 +227,7 @@ Four virtual cores, shared with the load generator, one local ext4 disk, Node.js
 ## Limits
 
 - Each server holds all of its data on one machine. There is no cluster and no erasure coding. Use redundant disks, and [replication](#replication) for a second copy. It is asynchronous, so conditions such as `If-None-Match` hold on one server and not across two.
-- Accounts, keys and roles come from a file or from your code. There is no IAM API to change them.
+- New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
 - No S3 Select. [More details](docs/compatibility.md).
 
 ## Development

@@ -65,6 +65,12 @@ function identityCondition(principal: Principal, name: string): string | undefin
   }
 }
 
+/** The value of the tag that a condition key such as aws:principaltag/unit names. */
+function tagOf(tags: Readonly<Record<string, string>> | undefined, key: string): string | undefined {
+  const name = key.slice(key.indexOf('/') + 1);
+  return tags && Object.hasOwn(tags, name) ? tags[name] : undefined;
+}
+
 /** Looks up condition keys on demand, because most requests meet no policy with conditions. */
 export function conditionValues(context: RequestContext, request: Pick<AccessRequest, 'bucket' | 'conditions' | 'object'>): PolicyRequest['condition'] {
   const one = (value: string | undefined) => value === undefined ? undefined : [value];
@@ -72,8 +78,8 @@ export function conditionValues(context: RequestContext, request: Pick<AccessReq
   return (key) => {
     const extra = request.conditions?.[key];
     if (extra !== undefined) return typeof extra === 'string' ? [extra] : extra;
-    if (key.startsWith('s3:existingobjecttag/')) return one(request.object?.tags?.[key.slice(21)]);
-    if (key.startsWith('aws:principaltag/')) return one(principal.tags?.[key.slice(17)]);
+    if (key.startsWith('s3:existingobjecttag/')) return one(tagOf(request.object?.tags, key));
+    if (key.startsWith('aws:principaltag/')) return one(tagOf(principal.tags, key));
     if (requestHeaderKeys.has(key)) return one(context.option(key.slice(3)));
     switch (key) {
       case 'aws:currenttime': return [new Date().toISOString()];

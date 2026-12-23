@@ -4,7 +4,7 @@ import { LocalKeyProvider } from '../crypto/key-provider.js';
 import type { S3ServerOptions } from '../http/options.js';
 import type { EventTarget } from '../services/events.js';
 import type { ReplicationTarget } from '../services/replication.js';
-import { createStaticAuthenticator, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
+import type { StaticAccessKey, StaticAuthenticator, StaticConfiguration } from '../iam/static.js';
 
 export const usage = `Usage
   s3-platform serve [options]     Run the server
@@ -113,18 +113,18 @@ async function privateJson(path: string, name: string, shape: string): Promise<u
   try { return JSON.parse(await readFile(path, 'utf8')); } catch { throw new Error(`The ${name} file must contain ${shape}`); }
 }
 
-export async function loadAuthenticator(options: CommandOptions, environment: NodeJS.ProcessEnv): Promise<StaticAuthenticator> {
+export async function loadCredentials(options: CommandOptions, environment: NodeJS.ProcessEnv): Promise<StaticConfiguration> {
   const path = options.text('credentials-file');
   if (path) {
     const expected = 'a JSON array of keys, or an object with keys and accounts';
     const value = await privateJson(path, 'credentials', expected);
     const shape = value as { readonly keys?: unknown } | null;
     if (!Array.isArray(value) && !Array.isArray(shape?.keys)) throw new Error('The credentials file must contain ' + expected);
-    return createStaticAuthenticator(value as readonly StaticAccessKey[] | StaticConfiguration);
+    return Array.isArray(value) ? { keys: value as StaticAccessKey[] } : value as StaticConfiguration;
   }
   const { S3_ACCESS_KEY_ID: accessKeyId, S3_SECRET_ACCESS_KEY: secretAccessKey } = environment;
   if (!accessKeyId || !secretAccessKey) throw new Error('Configure a credentials file or set the access key environment variables');
-  return createStaticAuthenticator([{ accessKeyId, secretAccessKey }]);
+  return { keys: [{ accessKeyId, secretAccessKey }] };
 }
 
 export interface Listener {
@@ -175,10 +175,8 @@ export async function loadReplicationTargets(
   }));
 }
 
-/** Everything the request handler needs apart from the store. */
-export async function loadServerOptions(
-  options: CommandOptions, { accounts, defaultAccount, resolveCredential, sessions }: StaticAuthenticator,
-): Promise<Omit<S3ServerOptions, 'store'>> {
+/** Everything the request handler needs apart from the store and the identities. */
+export async function loadServerOptions(options: CommandOptions): Promise<Omit<S3ServerOptions, 'store' | 'resolveCredential'>> {
   const region = options.text('region') ?? 'us-east-1';
   if (!/^[a-z0-9-]+$/u.test(region)) throw new Error('Invalid S3 region');
   const bucketDefaults = options.text('bucket-defaults') ?? 'secure';
@@ -189,7 +187,7 @@ export async function loadServerOptions(
   const keys = keysPath === undefined ? undefined : await privateJson(keysPath, 'encryption keys', 'a JSON object');
   if (keys !== undefined && (typeof keys !== 'object' || keys === null || Array.isArray(keys))) throw new Error('The encryption keys file must contain a JSON object');
   return {
-    region, accounts, defaultAccount, resolveCredential, sessions, bucketDefaults, virtualHostSuffix: options.list('virtual-host-suffix'),
+    region, bucketDefaults, virtualHostSuffix: options.list('virtual-host-suffix'),
     websiteHostSuffix: options.list('website-host-suffix'), trustProxy: options.flag('trust-proxy'),
     signatureV2, allowInsecureCustomerKeys: options.flag('allow-insecure-customer-keys'),
     ...(keys ? { keyProvider: new LocalKeyProvider(keys as Record<string, string>) } : {}),

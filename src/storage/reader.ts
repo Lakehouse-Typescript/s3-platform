@@ -4,7 +4,7 @@ import {
   bucketFromRow, idSequence, keyBytes, keyString, noSuchBucket, noSuchKey, noSuchUpload, noSuchVersion, nullVersion, prefixEnd,
   sequenceSlack, uploadFromRow, versionFromRow, versionSequence, type Row,
 } from './records.js';
-import { metadataFile } from './schema.js';
+import { identitiesDocument, metadataFile } from './schema.js';
 import type { Checksums } from '../protocol/checksums.js';
 import type {
   BucketInfo, BucketUsage, ListEntry, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
@@ -152,6 +152,12 @@ export class MetadataReader {
   document(kind: string, name: string): { value: string; revision: number } | undefined {
     const row = this.row('SELECT value,revision FROM documents WHERE kind=? AND name=?', kind, name);
     return row && { value: String(row.value), revision: Number(row.revision) };
+  }
+
+  /** Asked for with each request. SQLite would read all of the document to compare its key, and does not have to with the index. */
+  identitiesRevision(): number {
+    const [kind, name] = identitiesDocument;
+    return Number(this.row(`SELECT revision FROM documents INDEXED BY identities WHERE kind='${kind}' AND name=?`, name)?.revision ?? 0);
   }
 
   documentKinds(prefix: string): string[] {

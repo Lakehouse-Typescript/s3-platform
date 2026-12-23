@@ -29,7 +29,8 @@ export function parseCopySource(value: string): CopySource {
   const versionId = query < 0 ? undefined : value.slice(query + '?versionId='.length);
   if (versionId === '') throw new S3Error('InvalidArgument', 'Version id cannot be the empty string');
   let decoded: string;
-  try { decoded = decodeURIComponent(Buffer.from(path, 'latin1').toString('utf8')); } catch { return invalid(); }
+  // Terraform relies on S3 reading a plus sign as a space here, and other clients escape it for that reason.
+  try { decoded = decodeURIComponent(Buffer.from(path, 'latin1').toString('utf8').replaceAll('+', ' ')); } catch { return invalid(); }
   if (decoded.startsWith('/')) decoded = decoded.slice(1);
   const slash = decoded.indexOf('/');
   if (slash < 1 || slash === decoded.length - 1) return invalid();

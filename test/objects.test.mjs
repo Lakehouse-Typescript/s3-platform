@@ -317,6 +317,27 @@ test('Object Lock keeps versions from being deleted', async () => {
   await s3.run('DeleteObject', { Bucket: plain, Key: 'a', BypassGovernanceRetention: true });
 });
 
+test('refuses what it would otherwise do in a harmful way', async () => {
+  const [Bucket, Key] = [await s3.bucket({ ObjectLockEnabledForBucket: true }), 'log'];
+  await s3.put(Bucket, Key, 'first line', { ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: new Date(Date.now() + 86_400_000) });
+  const refused = fails(501, 'NotImplemented');
+  // An upload that adds to the object must not replace it.
+  await assert.rejects(s3.put(Bucket, Key, ' second', { WriteOffsetBytes: 10 }), refused);
+  const hold = { 'x-amz-object-lock-event-hold': 'ON' };
+  for (const [method, path, headers, body = ''] of [
+    ['PUT', Key, hold], ['PUT', Key, { 'x-amz-object-lock-event-hold-duration-days': '3' }], ['POST', `${Key}?uploads`, hold], ['PUT', 'copy', { ...hold, 'x-amz-copy-source': `/${Bucket}/${Key}` }],
+    // This does not name a retention, and must not remove the one that is there.
+    ['PUT', `${Key}?retention`, { 'x-amz-bypass-governance-retention': 'true' }, '<Retention><EventHold>ON</EventHold><EventHoldDuration><Days>1</Days></EventHoldDuration></Retention>'],
+    ['PUT', '?object-lock', {}, '<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention><DefaultEventHold><Days>1</Days></DefaultEventHold></DefaultRetention></Rule></ObjectLockConfiguration>'],
+  ]) {
+    const { status, text } = await s3.raw(method, `/${Bucket}/${path}`.replace('/?', '?'), { headers, body });
+    assert.deepEqual([status, errorCode(text)], [501, 'NotImplemented'], `${method} ${path}`);
+  }
+  assert.equal((await s3.run('GetObjectRetention', { Bucket, Key })).Retention.Mode, 'GOVERNANCE');
+  assert.equal((await s3.get(Bucket, Key)).bytes.toString(), 'first line');
+  assert.equal((await s3.raw('PUT', `/${Bucket}/other`, { headers: { 'x-amz-object-lock-event-hold': 'OFF' }, body: 'x' })).status, 200);
+});
+
 test('multipart uploads assemble, list and give up parts', async () => {
   const Bucket = await s3.bucket();
   const [first, second] = [randomBytes(5 * mib), randomBytes(1000)];

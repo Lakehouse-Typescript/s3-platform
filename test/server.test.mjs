@@ -66,6 +66,28 @@ test('calls it does not know never end up as the plain call', async () => {
   assert.equal((await s3.raw('PUT', `/${Bucket}/key?x-id=PutObject&unknown=1`, { body: 'new' })).status, 200);
 });
 
+test('refuses documents with anything unknown in them', async () => {
+  const Bucket = await s3.bucket();
+  await s3.put(Bucket, 'key', 'content');
+  const rule = (filter, more = '') => `<LifecycleConfiguration><Rule><Status>Enabled</Status>${filter}<Expiration><Days>1</Days>${more}</Expiration></Rule></LifecycleConfiguration>`;
+  const schema = 'http://www.w3.org/2001/XMLSchema-instance';
+  for (const [method, path, body, code = 'MalformedXML'] of [
+    // Without the check, each of these rules would delete the whole bucket.
+    ...['<Filter><Prefx>logs/</Prefx></Filter>', '<Filter>logs/</Filter>', '<Filter><And><Prefix>a</Prefix><Tags><Key>a</Key><Value>b</Value></Tags></And></Filter>',
+      '<Filter><Prefix><Name>logs/</Name></Prefix></Filter>'].map((filter) => ['PUT', '?lifecycle', rule(filter)]),
+    ['PUT', '?lifecycle', rule('<Filter/>', '<OnlyIf>x</OnlyIf>')],
+    ['POST', '?delete', '<Delete><Object><Key>key</Key><VersionID>x</VersionID></Object></Delete>'], ['POST', '?delete', '<Delete><Object><Key>key</Key></Object><DryRun>true</DryRun></Delete>'],
+    ['PUT', '?publicAccessBlock', '<PublicAccessBlockConfiguration><BlockAll>true</BlockAll></PublicAccessBlockConfiguration>'],
+    ['PUT', '?versioning', '<VersioningConfiguration><Status>Enabled</Status><constructor/></VersioningConfiguration>'], ['PUT', 'key?tagging', '<Tagging><TagSet/><More/></Tagging>'],
+    ['PUT', '-new', '<CreateBucketConfiguration><Region>eu-west-1</Region></CreateBucketConfiguration>'],
+    ['PUT', '?acl', `<AccessControlPolicy><AccessControlList><Grant><Grantee xmlns:xsi="${schema}" xsi:type="Group"><URI>x</URI></Grantee><Permission>READ</Permission><Until>x</Until></Grant></AccessControlList></AccessControlPolicy>`, 'MalformedACLError'],
+  ]) {
+    const { status, text } = await s3.raw(method, `/${Bucket}${/^[?-]/u.test(path) ? path : `/${path}`}`, { body });
+    assert.deepEqual([status, errorCode(text)], [400, code], body);
+  }
+  assert.equal((await s3.get(Bucket, 'key')).bytes.toString(), 'content');
+});
+
 test('finds the bucket in the host name', async () => {
   const Bucket = await s3.bucket();
   for (const suffix of ['s3.example.test', 'other.test', 'S3.Example.test:9000']) {

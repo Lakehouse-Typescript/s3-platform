@@ -112,9 +112,19 @@ export function grantStatements({ bucket, prefix, actions }: AccessGrant): objec
 
 function invalid(message: string): never { throw new TypeError(message); }
 
+/**
+ * Refuses unknown fields. If one with a typing error was ignored, such as "grant", its key could do everything. The AWS SDK
+ * leaves notes in credentials that it is given, such as $source. Those are fine.
+ */
+export function assertFields<T extends object>(value: T, owner: string, known: readonly (keyof T & string)[]): void {
+  const unknown = Object.keys(value).find((name) => !(known as readonly string[]).includes(name) && !name.startsWith('$'));
+  if (unknown !== undefined) invalid(`Unknown field ${JSON.stringify(unknown)} in ${owner}`);
+}
+
 function validGrant(grant: AccessGrant | undefined): AccessGrant {
   if (!grant || typeof grant.bucket !== 'string' || !grant.bucket || grant.prefix !== undefined && typeof grant.prefix !== 'string' ||
     !Array.isArray(grant.actions) || !grant.actions.length) invalid('Invalid access grant configuration');
+  assertFields(grant, `a grant for ${grant.bucket}`, ['bucket', 'prefix', 'actions']);
   for (const action of grant.actions) {
     if (action !== '*' && !s3Actions.has(action)) invalid(`Invalid access grant configuration: unknown action ${String(action)}`);
   }
@@ -131,11 +141,13 @@ export function createStaticAuthenticator(
   const { accounts: configured = [], keys, roles: configuredRoles = [] }: StaticConfiguration = Array.isArray(configuration)
     ? { keys: configuration as readonly StaticAccessKey[] } : configuration as StaticConfiguration;
   if (!Array.isArray(keys) || !keys.length) invalid('At least one access key is required');
+  if (!Array.isArray(configuration)) assertFields(configuration as StaticConfiguration, 'the configuration', ['accounts', 'roles', 'keys']);
   const accounts = new Map<string, Account>();
   for (const account of configured) {
     if (typeof account?.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/u.test(account.id) || accounts.has(account.id)) {
       invalid('Invalid or duplicate account configuration');
     }
+    assertFields(account, `account ${account.id}`, ['id', 'canonicalId', 'displayName', 'email']);
     accounts.set(account.id, createAccount(account));
   }
   const defaultAccount = accounts.get(defaultAccountId) ?? createAccount({ id: defaultAccountId });
@@ -147,6 +159,7 @@ export function createStaticAuthenticator(
       key.sessionToken !== undefined && (typeof key.sessionToken !== 'string' || !key.sessionToken)) {
       invalid('Invalid or duplicate access key configuration');
     }
+    assertFields(key, `access key ${key.accessKeyId}`, ['accessKeyId', 'secretAccessKey', 'sessionToken', 'account', 'user', 'grants', 'policy']);
     const account = key.account === undefined ? defaultAccount : accounts.get(key.account);
     if (!account) return invalid(`Access key ${key.accessKeyId} names an unknown account`);
     entries.set(key.accessKeyId, {
@@ -194,6 +207,7 @@ function validGrants(grants: readonly AccessGrant[] | undefined): AccessGrant[] 
 function staticRole(configuration: RoleConfiguration, account: Account): Role {
   const { name, grants, policy, trust, maxSessionSeconds = 3600 } = configuration ?? {};
   if (typeof name !== 'string' || !/^[\w+=,.@-]{1,64}$/u.test(name)) return invalid('Invalid role name');
+  assertFields(configuration, `role ${name}`, ['name', 'account', 'grants', 'policy', 'trust', 'maxSessionSeconds']);
   if (!Number.isInteger(maxSessionSeconds) || maxSessionSeconds < 3600 || maxSessionSeconds > 43_200) {
     invalid(`maxSessionSeconds of role ${name} must be between 3600 and 43200`);
   }

@@ -140,6 +140,8 @@ export async function putObject(context: RequestContext): Promise<void> {
   const bucket = await context.bucket();
   const key = context.key!;
   validateKey(key);
+  // Taken for an ordinary upload, this would replace the object that the client wants to add to.
+  if (context.option('x-amz-write-offset-bytes') !== undefined) throw new S3Error('NotImplemented', 'Adding data to an object is not supported');
   const access = newObjectAccess(context, bucket);
   const [tags, requested, storageClass, conditions] = [
     requestedTags(context), requestedLock(context, bucket), requestedStorageClass(context), writeConditions(context.headers)];

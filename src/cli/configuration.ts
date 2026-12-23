@@ -5,7 +5,7 @@ import type { S3ServerOptions } from '../http/options.js';
 import { TokenVerifier } from '../iam/web-identity.js';
 import type { EventTarget } from '../services/events.js';
 import type { ReplicationTarget } from '../services/replication.js';
-import type { StaticAccessKey, StaticAuthenticator, StaticConfiguration } from '../iam/static.js';
+import { assertFields, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 
 export const usage = `Usage
   s3-platform serve [options]     Run the server
@@ -147,24 +147,28 @@ export async function loadListener(options: CommandOptions): Promise<Listener> {
   };
 }
 
-/** Reads a file that maps ARNs to objects which have certain texts. */
-async function loadTargets<T>(path: string | undefined, name: string, fields: readonly (keyof T & string)[]): Promise<Readonly<Record<string, T>> | undefined> {
+/** Reads a file that maps ARNs to objects which have certain texts, and maybe other fields. */
+async function loadTargets<T extends object>(
+  path: string | undefined, name: string, fields: readonly (keyof T & string)[], others: readonly (keyof T & string)[],
+): Promise<Readonly<Record<string, T>> | undefined> {
   if (path === undefined) return;
   const value = await privateJson(path, name, 'a JSON object');
   const valid = typeof value === 'object' && value !== null && !Array.isArray(value) &&
     Object.values(value).every((target: unknown) => fields.every((field) => typeof (target as T | null)?.[field] === 'string'));
   if (!valid) throw new Error(`The ${name} file must map ARNs to objects with ${fields.join(', ').replace(/, (?=[^,]*$)/u, ' and ')}`);
+  for (const [arn, target] of Object.entries(value as Readonly<Record<string, T>>)) assertFields(target, `${name} for ${arn}`, [...fields, ...others]);
   return value as Readonly<Record<string, T>>;
 }
 
 export function loadEventTargets(options: CommandOptions): Promise<Readonly<Record<string, EventTarget>> | undefined> {
-  return loadTargets<EventTarget>(options.text('event-targets-file'), 'event targets', ['url']);
+  return loadTargets<EventTarget>(options.text('event-targets-file'), 'event targets', ['url'], ['headers']);
 }
 
 export async function loadReplicationTargets(
   options: CommandOptions, { accounts, accountsInUse }: StaticAuthenticator,
 ): Promise<Readonly<Record<string, ReplicationTarget>> | undefined> {
-  const targets = await loadTargets<ReplicationTarget>(options.text('replication-targets-file'), 'replication targets', ['endpoint', 'accessKeyId', 'secretAccessKey']);
+  const targets = await loadTargets<ReplicationTarget>(
+    options.text('replication-targets-file'), 'replication targets', ['endpoint', 'accessKeyId', 'secretAccessKey'], ['region', 'bucket', 'accounts', 'sessionToken']);
   return targets && Object.fromEntries(Object.entries(targets).map(([arn, target]) => {
     // Otherwise each account could write to the buckets of the others there, with the key in the file.
     if (!target.accounts && accountsInUse.length > 1) throw new Error(`Replication target ${arn} must list the accounts that may use it, since this server has several`);

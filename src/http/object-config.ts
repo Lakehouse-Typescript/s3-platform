@@ -2,7 +2,7 @@ import { aclsNotSupported, aclXml, assertAclAccepted, parseAcl, requestedAcl } f
 import { effectiveOwnership } from './bucket-access.js';
 import type { RequestContext } from './context.js';
 import { assertReadable, encryptionHeaders } from './encryption.js';
-import { archiveClasses, checksumXml, optional, parseRetainUntil, retentionMode, versionHeader, writeConditionKeys } from './object-options.js';
+import { archiveClasses, checksumXml, optional, parseRetainUntil, refuseEventHold, retentionMode, versionHeader, writeConditionKeys } from './object-options.js';
 import { findObject, requestedVersion } from './reading.js';
 import { governanceBypass } from './objects.js';
 import { replicaChange } from './replicas.js';
@@ -11,7 +11,8 @@ import { privateAcl, type Acl } from '../iam/acl.js';
 import type { ObjectAction } from '../iam/actions.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlWrap } from '../protocol/xml.js';
-import { childElement, childElements, childInteger, childText, parseXml, type XmlNode } from '../protocol/xml-input.js';
+import { parseDocument } from '../protocol/xml-documents.js';
+import { childElement, childElements, childInteger, childText, type XmlNode } from '../protocol/xml-input.js';
 import type { BucketInfo, ObjectVersion, Retention } from '../storage/types.js';
 
 interface Found { readonly bucket: BucketInfo; readonly key: string; readonly versionId: string | undefined; readonly info: ObjectVersion }
@@ -47,7 +48,7 @@ export async function putObjectAcl(context: RequestContext): Promise<void> {
     if (!document.length) {
       throw new S3Error('MissingSecurityHeader', 'Your request was missing a required header', { details: { MissingHeaderName: 'x-amz-acl' } });
     }
-    acl = parseAcl(context, parseXml(document, 'AccessControlPolicy'), info.owner);
+    acl = parseAcl(context, parseDocument(document, 'AccessControlPolicy'), info.owner);
   }
   assertAclAccepted(bucket, acl);
   const updated = await context.store.updateObject(address(found), { acl }, context.origin(bucket, 'ObjectAcl:Put'));
@@ -112,6 +113,7 @@ export async function putObjectRetention(context: RequestContext): Promise<void>
   const { bucket, key, info } = found;
   assertLockEnabled(bucket);
   const root = await context.xml('Retention');
+  refuseEventHold(childText(root, 'EventHold'), childElement(root, 'EventHoldDuration'));
   const [mode, until] = [childText(root, 'Mode'), childText(root, 'RetainUntilDate')];
   if ((mode === undefined) !== (until === undefined)) {
     throw new S3Error('MalformedXML', 'The XML you provided was not well-formed or did not validate against our published schema');
@@ -188,7 +190,7 @@ export async function restoreObject(context: RequestContext): Promise<void> {
   const found = await find(context, 's3:RestoreObject');
   const { bucket, info } = found;
   const root = await context.xml('RestoreRequest');
-  if (childElement(root, 'SelectParameters') || childText(root, 'Type') !== undefined) {
+  if (childElement(root, 'SelectParameters') || childElement(root, 'OutputLocation') || childText(root, 'Type') !== undefined) {
     throw new S3Error('NotImplemented', 'Select restore requests are not supported');
   }
   const days = childInteger(root, 'Days');

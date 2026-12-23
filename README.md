@@ -65,6 +65,8 @@ The environment variables above configure one key with full access. For more, pa
 }
 ```
 
+The server does not start if the file has a field that it does not know, so a typing error cannot open more than you meant.
+
 A key without `user` is the root of its account. `grants` are a short form for common policies, and `policy` takes any IAM policy document. Bucket policies and ACLs work across accounts.
 
 New buckets follow the AWS defaults: public access is blocked and ACLs are off. `--bucket-defaults legacy` leaves both open, which some older tools need.

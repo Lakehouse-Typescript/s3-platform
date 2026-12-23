@@ -6,7 +6,8 @@ import { parseTagging } from './object-config.js';
 import { isPublicAcl, privateAcl } from '../iam/acl.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlWrap, xmlOptional } from '../protocol/xml.js';
-import { childElement, childElements, childText, parseXml } from '../protocol/xml-input.js';
+import { parseDocument } from '../protocol/xml-documents.js';
+import { childElement, childElements, childText } from '../protocol/xml-input.js';
 import { validateTags } from './validation.js';
 
 const ownerships: ReadonlySet<string> = new Set<ObjectOwnership>(['BucketOwnerEnforced', 'BucketOwnerPreferred', 'ObjectWriter']);
@@ -44,7 +45,7 @@ export async function createBucket(context: RequestContext): Promise<void> {
   let location: string | undefined;
   let tags: Record<string, string> | undefined;
   if (document.length) {
-    const root = parseXml(document, 'CreateBucketConfiguration');
+    const root = parseDocument(document, 'CreateBucketConfiguration');
     location = childText(root, 'LocationConstraint') || undefined;
     if (childElement(root, 'Bucket') || childElement(root, 'Location')) throw new S3Error('NotImplemented', 'Directory buckets are not supported');
     const tagList = childElement(root, 'Tags');

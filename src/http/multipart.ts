@@ -16,7 +16,8 @@ import { copyRange, quoteEtag, writeConditions } from '../protocol/conditions.js
 import { S3Error } from '../protocol/errors.js';
 import { awsEncode } from '../protocol/request.js';
 import { xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
-import { childElements, childInteger, childText, parseXml } from '../protocol/xml-input.js';
+import { parseDocument } from '../protocol/xml-documents.js';
+import { childElements, childInteger, childText } from '../protocol/xml-input.js';
 import type { CompletedPart, MultipartUploadInfo, ObjectVersion } from '../storage/types.js';
 
 export const maximumPartBytes = 5 * 1024 ** 3;
@@ -134,7 +135,7 @@ const partChecksums = ['crc32', 'crc32c', 'crc64nvme', 'sha1', 'sha256'] as cons
 async function completedParts(context: RequestContext): Promise<CompletedPart[]> {
   // Checksum headers of this request describe the finished object and not the XML document.
   const document = await context.document({ maximumBytes: 8 * 1024 ** 2, verifyDeclared: false });
-  const root = parseXml(document, 'CompleteMultipartUpload');
+  const root = parseDocument(document, 'CompleteMultipartUpload');
   const listed = childElements(root, 'Part').map((node): CompletedPart => {
     const number = childInteger(node, 'PartNumber');
     const etag = childText(node, 'ETag', true).trim().replace(/^"(.*)"$/u, '$1');

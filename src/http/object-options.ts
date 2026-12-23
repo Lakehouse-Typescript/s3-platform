@@ -91,9 +91,16 @@ export function retentionMode(value: string, malformed = false): RetentionMode {
     ? 'The XML you provided was not well-formed or did not validate against our published schema' : 'Unknown wormMode directive.');
 }
 
+/** Refuses event holds. Without an error, the client would take the object for protected. */
+export function refuseEventHold(status: string | undefined, ...durations: unknown[]): void {
+  if (status !== undefined && status !== 'OFF' || durations.some((item) => item !== undefined)) throw new S3Error('NotImplemented', 'Event holds are not supported');
+}
+
 export interface RequestedLock { readonly retention?: Retention; readonly legalHold?: boolean }
 
 export function requestedLock(context: RequestContext, bucket: BucketInfo): RequestedLock {
+  const eventHold = 'x-amz-object-lock-event-hold';
+  refuseEventHold(context.option(eventHold), context.option(eventHold + '-duration-days'), context.option(eventHold + '-duration-years'));
   const mode = context.option('x-amz-object-lock-mode');
   const until = context.option('x-amz-object-lock-retain-until-date');
   const hold = context.option('x-amz-object-lock-legal-hold');

@@ -7,13 +7,13 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Area | Supported | Not supported |
 | --- | --- | --- |
 | Buckets | Create, head, delete, list with paging, location, tags | |
-| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent, annotations, rename, a change of the encryption in place |
+| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent, annotations, rename, adding data to an object, a change of the encryption in place |
 | Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
 | Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
 | Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
-| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, MD5, trailers, signed and unsigned chunks | |
+| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, `Content-MD5`, trailers, signed and unsigned chunks | The newer checksums SHA-512, MD5 and XXHash |
 | Versioning | Versions, delete markers, suspension | MFA delete |
-| Object Lock | Governance, compliance, legal hold, bucket defaults | |
+| Object Lock | Governance, compliance, legal hold, bucket defaults | Event holds |
 | Encryption | SSE-S3, SSE-KMS with local keys, SSE-C, bucket defaults | Two layers for `aws:kms:dsse`. It is accepted, but data is encrypted once |
 | Access | Signature V4 and V2, presigned URLs, bucket and IAM policies, ACLs, ownership controls, public access block, several accounts | |
 | IAM API | Users, groups, roles, access keys, inline and managed policies with versions, tags, paths, paging. Five policies of AWS: `AdministratorAccess`, `AmazonS3FullAccess`, `AmazonS3ReadOnlyAccess`, `IAMFullAccess`, `IAMReadOnlyAccess`. OpenID Connect providers | Permission boundaries, passwords, MFA, instance profiles, SAML, when a key was last used. Calls that ask for them are refused |
@@ -22,7 +22,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Replication | Rules with prefixes, tags and priorities, delete markers, existing objects, changes to replicas, SSE-S3 and SSE-KMS, storage class and key of the replicas | Replication Time Control, change of the owner. It is accepted, but the owner of the destination bucket always owns the replicas |
 | Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Inventory, analytics, metrics, intelligent tiering, acceleration, metadata tables, access control by bucket tags |
 
-A call that the server does not know gets the error `NotImplemented`. It never ends up as the plain call for the same bucket or object.
+What the server cannot do gets an error, such as `NotImplemented`, and is never ignored. That also goes for calls it does not know, which would otherwise end up as the plain call for the object, and for unknown elements in a document. A misspelled filter in a lifecycle rule would otherwise delete the whole bucket.
 
 Storage classes are labels here. A transition changes the class of an object and what a client may do with it, but all data stays in the same directory.
 

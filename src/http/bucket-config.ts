@@ -7,7 +7,7 @@ import { lifecycleXml, parseLifecycle, type LifecycleConfiguration } from './lif
 import { loggingXml, parseLogging, type LoggingConfiguration } from './logging-config.js';
 import { notificationXml, parseNotification } from './notification-config.js';
 import { parseTagging, taggingXml } from './object-config.js';
-import { retentionMode } from './object-options.js';
+import { refuseEventHold, retentionMode } from './object-options.js';
 import { parseReplication, replicationXml } from './replication-config.js';
 import { parseWebsite, websiteXml, type WebsiteConfiguration } from './website.js';
 import { isPublicAcl, privateAcl } from '../iam/acl.js';
@@ -16,7 +16,8 @@ import { isPublicPolicy, parsePolicy } from '../iam/policy.js';
 import { managedKeyId } from '../crypto/key-provider.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
-import { childBoolean, childElement, childElements, childInteger, childText, parseXml, type XmlNode } from '../protocol/xml-input.js';
+import { parseDocument, type DocumentName } from '../protocol/xml-documents.js';
+import { childBoolean, childElement, childElements, childInteger, childText, type XmlNode } from '../protocol/xml-input.js';
 import { replicaHeaders } from '../protocol/replica-headers.js';
 import type { NotificationConfiguration } from '../storage/notifications.js';
 import type { ReplicationConfiguration } from '../storage/replication.js';
@@ -37,7 +38,7 @@ async function admit(context: RequestContext, action: BucketAction, ownerAlways 
 interface Setting<T> {
   /** Name of the entry in the bucket's configuration. */
   readonly name: string;
-  readonly root: string;
+  readonly root: DocumentName;
   readonly read: BucketAction;
   readonly write: BucketAction;
   readonly parse: (root: XmlNode, context: RequestContext, bucket: BucketInfo) => T | null | Promise<T | null>;
@@ -199,7 +200,7 @@ export async function putBucketAcl(context: RequestContext): Promise<void> {
   if (!headerAcl && !document.length) {
     throw new S3Error('MissingSecurityHeader', 'Your request was missing a required header', { details: { MissingHeaderName: 'x-amz-acl' } });
   }
-  const acl = headerAcl?.acl ?? parseAcl(context, parseXml(document, 'AccessControlPolicy'), bucket.owner);
+  const acl = headerAcl?.acl ?? parseAcl(context, parseDocument(document, 'AccessControlPolicy'), bucket.owner);
   if (effectiveOwnership(bucket) === 'BucketOwnerEnforced') throw aclsNotSupported();
   assertAclAccepted(bucket, acl);
   await context.store.updateBucket(bucket.name, { configuration: { acl } });
@@ -278,6 +279,7 @@ function parseObjectLock(root: XmlNode): ObjectLockSettings {
   const rule = childElement(root, 'Rule');
   if (!rule) return {};
   const retention = childElement(rule, 'DefaultRetention');
+  if (retention) refuseEventHold(undefined, childElement(retention, 'DefaultEventHold'));
   const [mode, days, years] = retention ? [childText(retention, 'Mode'), childInteger(retention, 'Days'), childInteger(retention, 'Years')] : [];
   if (mode === undefined || (days === undefined) === (years === undefined)) return malformed();
   if ((days ?? years)! < 1) throw new S3Error('InvalidRetentionPeriod', 'Default retention period must be a positive integer value.');

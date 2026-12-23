@@ -9,7 +9,8 @@ import { S3Error } from '../protocol/errors.js';
 import { queryValue, type RequestHeaders, type RequestTarget } from '../protocol/request.js';
 import { unsignedPayload, type VerifiedSignature } from '../protocol/sigv4.js';
 import { xmlDocument, s3Namespace } from '../protocol/xml.js';
-import { parseXml, type XmlNode } from '../protocol/xml-input.js';
+import { parseDocument, type DocumentName } from '../protocol/xml-documents.js';
+import type { XmlNode } from '../protocol/xml-input.js';
 import { changeOrigin } from '../storage/notifications.js';
 import type { BucketInfo, ChangeOrigin, ObjectStore } from '../storage/types.js';
 
@@ -146,10 +147,10 @@ export class RequestContext {
     return Buffer.concat(chunks);
   }
 
-  async xml(rootNames: string | readonly string[], options: { readonly maximumBytes?: number; readonly verifyDeclared?: boolean } = {}): Promise<XmlNode> {
+  async xml(name: DocumentName, options: { readonly maximumBytes?: number; readonly verifyDeclared?: boolean } = {}): Promise<XmlNode> {
     const bytes = await this.document(options);
     if (!bytes.length) throw new S3Error('MissingRequestBodyError', 'Request Body is empty');
-    return parseXml(bytes, rootNames);
+    return parseDocument(bytes, name);
   }
 
   // Responses

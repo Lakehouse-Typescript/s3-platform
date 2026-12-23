@@ -19,7 +19,7 @@ import { awsEncode, RequestHeaders } from '../protocol/request.js';
 import { equalSignatureV2, signV2 } from '../protocol/sigv2.js';
 import { parseCredentialScope, resolveAccessKey, signingKey, unsignedPayload } from '../protocol/sigv4.js';
 import { xmlDocument, xmlElement } from '../protocol/xml.js';
-import { parseXml } from '../protocol/xml-input.js';
+import { parseDocument } from '../protocol/xml-documents.js';
 
 interface PostPolicy {
   readonly minimum: number;
@@ -192,7 +192,7 @@ export async function postObject(context: RequestContext, principalOf: (credenti
   context.headers = formHeaders(fields, upload.fileType);
   const access = newObjectAccess(context, bucket);
   const tagging = fields.get('tagging');
-  const tags = tagging === undefined ? undefined : parseTagging(parseXml(Buffer.from(tagging), 'Tagging'), 10);
+  const tags = tagging === undefined ? undefined : parseTagging(parseDocument(Buffer.from(tagging), 'Tagging'), 10);
   const [requested, storageClass, conditions] = [requestedLock(context, bucket), requestedStorageClass(context), writeConditions(context.headers)];
   const metadata = requestedMetadata(context);
   await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });

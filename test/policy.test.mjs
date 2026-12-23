@@ -186,6 +186,12 @@ test('static keys become account roots or limited users', () => {
     [{ policy: { Statement: [] } }, /Invalid policy for access key KEY/u],
   ]) assert.throws(() => configure(key), { name: 'TypeError', message }, JSON.stringify(key));
   assert.throws(() => createStaticAuthenticator([]), /At least one/u);
+  // Without its restriction, a key could do everything.
+  const grants = [{ bucket: 'lake', actions: ['s3:GetObject'] }];
+  for (const [key, more, message] of [
+    [{ grant: grants }, {}, /Unknown field "grant" in access key KEY/u], [{ usr: 'ana' }, {}, /Unknown field "usr"/u], [{ grants: [{ ...grants[0], prefx: 'a/' }] }, {}, /Unknown field "prefx" in a grant for lake/u],
+    [{}, { accounts: [{ id: '1', name: 'x' }] }, /Unknown field "name" in account 1/u], [{}, { roles: [{ name: 'r', trusts: {} }] }, /Unknown field "trusts" in role r/u], [{}, { role: [] }, /Unknown field "role" in the configuration/u],
+  ]) assert.throws(() => configure(key, more), message);
   assert.throws(() => configure({}, { accounts: [{ id: '1' }, { id: '1' }] }), /duplicate account/u);
   assert.throws(() => accountDirectory([first, first]), /Duplicate account/u);
 });

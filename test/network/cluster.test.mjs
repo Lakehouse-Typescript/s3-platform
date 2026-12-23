@@ -79,14 +79,15 @@ class Machines {
     }, 60_000);
   }
 
-  /** Waits until all nodes have everything. */
-  settled() {
+  /** Waits until all nodes have everything. While others write, there is always something on its way. */
+  settled({ writing = false } = {}) {
     return eventually(async () => {
       const leader = await this.leader();
       const known = await this.metrics(leader);
       for (const name of this.names) {
         const own = await this.metrics(name);
-        assert.ok(!own.get('s3_cluster_missing_files') && !own.get('s3_cluster_unapplied_entries') && !known.get(`s3_cluster_follower_behind_entries{node="${name}"}`), `${name} is behind`);
+        const behind = Math.max(own.get('s3_cluster_unapplied_entries'), known.get(`s3_cluster_follower_behind_entries{node="${name}"}`) ?? 0);
+        assert.ok(!own.get('s3_cluster_missing_files') && behind <= (writing ? 20 : 0), `${name} is behind`);
       }
     }, 180_000);
   }
@@ -223,7 +224,7 @@ for (const [size, lossPercent] of [[3, 1], [5, 1], [7, 2]]) test(`${size} machin
     const victims = (Math.random() < 0.6 ? [leader, ...others] : others).slice(0, (size - 1) / 2);
     await Promise.all(victims.map((name, index) => failures[kinds[(round + index) % kinds.length]](machines, name)));
     // The next failure may come as soon as a majority of the others has everything.
-    await machines.settled();
+    await machines.settled({ writing: true });
   }
   await clients.stop();
   await machines.settled();

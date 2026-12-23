@@ -111,14 +111,14 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
       if (!found.length) throw new Error('Nobody leads:\n' + cluster.output());
       return found.sort((a, b) => b[0] - a[0])[0][1];
     }, 30_000),
-    /** Waits until all running nodes have everything. */
-    settled: (among = names) => eventually(async () => {
+    /** Waits until all running nodes have everything. While others write, there is always something on its way. */
+    settled: (among = names, { writing = false } = {}) => eventually(async () => {
       const leader = await cluster.leader(among);
       const metrics = await cluster.metrics(leader);
       for (const name of among) {
         const own = await cluster.metrics(name);
-        const behind = name === leader ? 0 : metrics[`s3_cluster_follower_behind_entries{node="${name}"}`];
-        if (own.s3_cluster_missing_files || behind || own.s3_cluster_unapplied_entries) throw new Error(`${name} is behind: ${JSON.stringify([own.s3_cluster_missing_files, behind])}\n${cluster.output()}`);
+        const behind = name === leader ? 0 : metrics[`s3_cluster_follower_behind_entries{node="${name}"}`] ?? 0;
+        if (own.s3_cluster_missing_files || Math.max(behind, own.s3_cluster_unapplied_entries) > (writing ? 20 : 0)) throw new Error(`${name} is behind: ${JSON.stringify([own.s3_cluster_missing_files, behind])}\n${cluster.output()}`);
       }
     }, 60_000),
     output: () => [...nodes.values()].map(({ name, output }) => `--- ${name}\n${output}`).join('\n'),

@@ -150,7 +150,7 @@ for (const [size, usual] of [[3, 8], [5, 5], [7, 4]]) test(`nothing that was ack
     // Several failures at once are of different kinds.
     await Promise.all(victims.map((victim, index) => fail(victim, ['kill', 'cut', 'freeze', 'empty'][(round + index) % 4])));
     // The next failure may come as soon as a majority of the others has everything.
-    await cluster.settled();
+    await cluster.settled(cluster.names, { writing: true });
   }
   stopping = true;
   await Promise.all(writers);

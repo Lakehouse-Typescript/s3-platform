@@ -59,7 +59,7 @@ for (const [title, keep] of [['nothing', () => false], ['some', () => randomInt(
         node.directory = target;
       }
       await power(gone);
-      await cluster.settled();
+      await cluster.settled(cluster.names, { writing: !stopping });
       stopping = true;
       await Promise.all(writers);
       for (const [Key, entry] of state) {

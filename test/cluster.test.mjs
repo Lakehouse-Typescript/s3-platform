@@ -92,11 +92,11 @@ test('a cluster goes on without any one of its nodes, and that catches up', asyn
   await assertSame(cluster);
 });
 
-test('nothing that was acknowledged is lost when nodes are killed, frozen, cut off and emptied', async (t) => {
-  const cluster = await startCluster();
+for (const [size, usual] of [[3, 8], [5, 5]]) test(`nothing that was acknowledged is lost when ${(size - 1) / 2} of ${size} nodes are killed, frozen, cut off and emptied`, async (t) => {
+  const cluster = await startCluster({ size });
   t.after(() => cluster.stop());
   await cluster.run('node1', 'CreateBucket', { Bucket: 'chaos' });
-  const rounds = Number(process.env.S3_TEST_CLUSTER_ROUNDS ?? 8);
+  const rounds = Number(process.env.S3_TEST_CLUSTER_ROUNDS ?? usual);
   /** For each key what its last acknowledged content is, and what else may have become of it since. */
   const state = new Map();
   let [acknowledged, refused, stopping] = [0, 0, false];
@@ -122,12 +122,7 @@ test('nothing that was acknowledged is lost when nodes are killed, frozen, cut o
       } catch { entry.maybe.push(value); refused++; await tick(50); }
     }
   };
-  const writers = Array.from({ length: 6 }, (_, id) => writer(id));
-  for (let round = 0; round < rounds; round++) {
-    await tick(500 + Math.random() * 1500);
-    const leader = await cluster.leader();
-    const victim = Math.random() < 0.6 ? leader : cluster.names.filter((name) => name !== leader)[round % 2];
-    const kind = ['kill', 'cut', 'freeze', 'empty'][round % 4];
+  const fail = async (victim, kind) => {
     if (kind === 'kill' || kind === 'empty') {
       await cluster.kill(victim);
       if (kind === 'empty') await cluster.wipe(victim);
@@ -142,6 +137,15 @@ test('nothing that was acknowledged is lost when nodes are killed, frozen, cut o
       await tick(2000 + Math.random() * 6000);
       cluster.signal(victim, 'SIGCONT');
     }
+  };
+  const writers = Array.from({ length: 6 }, (_, id) => writer(id));
+  for (let round = 0; round < rounds; round++) {
+    await tick(500 + Math.random() * 1500);
+    const leader = await cluster.leader();
+    const others = cluster.names.filter((name) => name !== leader).sort(() => Math.random() - 0.5);
+    const victims = (Math.random() < 0.6 ? [leader, ...others] : others).slice(0, (size - 1) / 2);
+    // Several failures at once are of different kinds.
+    await Promise.all(victims.map((victim, index) => fail(victim, ['kill', 'cut', 'freeze', 'empty'][(round + index) % 4])));
     // The next failure may come as soon as a majority of the others has everything.
     await cluster.settled();
   }

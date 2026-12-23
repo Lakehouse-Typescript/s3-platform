@@ -216,6 +216,7 @@ test('handles stored multipart metadata with missing checksums', async (t) => {
   const part = await store.putPart(bucket, 'key', upload.uploadId, 1, body('data'));
   const sqlite = new DatabaseSync(join(path, 'metadata.sqlite'));
   try {
+    sqlite.exec('PRAGMA busy_timeout=30000');
     const row = sqlite.prepare('SELECT info FROM parts WHERE upload_id=?').get(upload.uploadId);
     const info = JSON.parse(row.info);
     delete info.checksums;

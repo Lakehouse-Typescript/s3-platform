@@ -9,7 +9,7 @@
   },
   "main": "./dist/index.js",
   "bin": {
-    "s3-platform": "./dist/bin.js"
+    "s3-platform": "dist/bin.js"
   },
   "types": "./dist/index.d.ts",
   "exports": {
@@ -30,6 +30,7 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --reporter=text --reporter=json --100 node --test test/*.test.mjs",
     "test:lakehouse": "npm run build && node --test interop/*.test.mjs",
+    "check:package": "node scripts/check-package.mjs",
     "prepack": "npm run build"
   },
   "devDependencies": {

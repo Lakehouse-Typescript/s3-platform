@@ -50,6 +50,22 @@ test('answers carry IDs, and errors say what went wrong', async () => {
   }
 });
 
+test('calls it does not know never end up as the plain call', async () => {
+  const Bucket = await s3.bucket();
+  await s3.put(Bucket, 'key', 'content');
+  for (const [method, path] of [
+    ['PUT', 'key?annotation&annotationName=a'], ['DELETE', 'key?annotation&annotationName=a'], ['GET', 'key?annotation'], ['PUT', 'key?renameObject'], ['PUT', 'key?encryption'],
+    ['PUT', 'key?some-new-call'], ['DELETE', 'key?some-new-call='], ['DELETE', '?some-new-call'], ['DELETE', '?metadataConfiguration'], ['DELETE', '?metadataTable'], ['POST', '?metadataTable'],
+    ['PUT', '?metadataJournalTable'], ['PUT', '?abac'], ['GET', '?abac'], ['GET', '?session'],
+  ]) {
+    const { status, text } = await s3.raw(method, `/${Bucket}/${path}`.replace('/?', '?'), { body: method === 'PUT' ? 'other' : '' });
+    assert.deepEqual([status, errorCode(text)], [501, 'NotImplemented'], `${method} ${path}`);
+  }
+  assert.equal((await s3.get(Bucket, 'key')).bytes.toString(), 'content');
+  assert.equal(errorCode((await s3.raw('DELETE', `/${Bucket}/key?versionId=`)).text), 'InvalidArgument');
+  assert.equal((await s3.raw('PUT', `/${Bucket}/key?x-id=PutObject&unknown=1`, { body: 'new' })).status, 200);
+});
+
 test('finds the bucket in the host name', async () => {
   const Bucket = await s3.bucket();
   for (const suffix of ['s3.example.test', 'other.test', 'S3.Example.test:9000']) {

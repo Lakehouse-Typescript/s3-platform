@@ -8,7 +8,7 @@ import { identityService } from './identity-service.js';
 import type { RequestRecord, S3ServerOptions } from './options.js';
 import { postObject } from './post-object.js';
 import { handleQueryRequest, isQueryRequest } from './query-api.js';
-import { findRoute } from './router.js';
+import { findRoute, isBucketCall } from './router.js';
 import { tokenService } from './token-service.js';
 import { validateBucketName, validateKey } from './validation.js';
 import { serveWebsite } from './website.js';
@@ -85,7 +85,7 @@ async function dispatch(context: RequestContext, principalOf: (credential: Acces
   if (isQueryRequest(context)) return handleQueryRequest(context, [tokenService, identityService], principalOf);
   if (bucketName !== undefined) validateBucketName(bucketName);
   await addCorsHeaders(context);
-  const form = method === 'POST' && bucketName !== undefined && key === undefined && !context.target.query.some(({ name }) => name === 'delete');
+  const form = method === 'POST' && bucketName !== undefined && key === undefined && !context.target.query.some(({ name }) => isBucketCall(name));
   if (form) {
     context.operation = 'PostObject';
     if (!/^multipart\/form-data\s*;/iu.test(context.header('content-type') ?? '')) {

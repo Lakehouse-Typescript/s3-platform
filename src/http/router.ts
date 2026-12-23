@@ -27,11 +27,12 @@ const route = (operation: string, handle: Handler): Route => ({ operation, handl
 const settingRoutes = (name: string, { get, put, remove }: { get: Handler; put: Handler; remove: Handler }, removable = true): Methods => ({
   GET: route('Get' + name, get), PUT: route('Put' + name, put), ...(removable ? { DELETE: route('Delete' + name, remove) } : {}),
 });
-const unsupported = (name: string): Route => route(name, () => Promise.reject(
-  new S3Error('NotImplemented', 'A header or query you provided implies functionality that is not implemented.')));
+const notImplemented = () => new S3Error('NotImplemented', 'A header or query you provided implies functionality that is not implemented.');
+const unsupported = (name: string): Route => route(name, () => Promise.reject(notImplemented()));
 
 /** Calls that a query parameter selects, by its name and the method. */
 const bucketSubresources: Readonly<Record<string, Methods>> = {
+  abac: { GET: unsupported('GetBucketAbac'), PUT: unsupported('PutBucketAbac') },
   accelerate: { GET: route('GetBucketAccelerateConfiguration', getAccelerate), PUT: unsupported('PutBucketAccelerateConfiguration') },
   acl: { GET: route('GetBucketAcl', getBucketAcl), PUT: route('PutBucketAcl', putBucketAcl) },
   analytics: {
@@ -52,6 +53,17 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
   lifecycle: settingRoutes('BucketLifecycleConfiguration', lifecycle),
   location: { GET: route('GetBucketLocation', getBucketLocation) },
   logging: settingRoutes('BucketLogging', logging, false),
+  metadataAnnotationTable: { PUT: unsupported('UpdateBucketMetadataAnnotationTableConfiguration') },
+  metadataConfiguration: {
+    GET: unsupported('GetBucketMetadataConfiguration'), POST: unsupported('CreateBucketMetadataConfiguration'),
+    DELETE: unsupported('DeleteBucketMetadataConfiguration'),
+  },
+  metadataInventoryTable: { PUT: unsupported('UpdateBucketMetadataInventoryTableConfiguration') },
+  metadataJournalTable: { PUT: unsupported('UpdateBucketMetadataJournalTableConfiguration') },
+  metadataTable: {
+    GET: unsupported('GetBucketMetadataTableConfiguration'), POST: unsupported('CreateBucketMetadataTableConfiguration'),
+    DELETE: unsupported('DeleteBucketMetadataTableConfiguration'),
+  },
   metrics: {
     GET: route('ListBucketMetricsConfigurations', emptyConfigurationList('s3:GetMetricsConfiguration', 'ListMetricsConfigurationsResult')),
     PUT: unsupported('PutBucketMetricsConfiguration'), DELETE: unsupported('DeleteBucketMetricsConfiguration'),
@@ -64,6 +76,7 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
   publicAccessBlock: settingRoutes('PublicAccessBlock', publicAccessBlock),
   replication: settingRoutes('BucketReplication', replication),
   requestPayment: settingRoutes('BucketRequestPayment', requestPayment, false),
+  session: { GET: unsupported('CreateSession') },
   tagging: settingRoutes('BucketTagging', tagging),
   uploads: { GET: route('ListMultipartUploads', listMultipartUploads) },
   versioning: { GET: route('GetBucketVersioning', getBucketVersioning), PUT: route('PutBucketVersioning', putBucketVersioning) },
@@ -73,8 +86,11 @@ const bucketSubresources: Readonly<Record<string, Methods>> = {
 
 const objectSubresources: Readonly<Record<string, Methods>> = {
   acl: { GET: route('GetObjectAcl', getObjectAcl), PUT: route('PutObjectAcl', putObjectAcl) },
+  annotation: { GET: unsupported('GetObjectAnnotation'), PUT: unsupported('PutObjectAnnotation'), DELETE: unsupported('DeleteObjectAnnotation') },
   attributes: { GET: route('GetObjectAttributes', getObjectAttributes) },
+  encryption: { PUT: unsupported('UpdateObjectEncryption') },
   'legal-hold': { GET: route('GetObjectLegalHold', getObjectLegalHold), PUT: route('PutObjectLegalHold', putObjectLegalHold) },
+  renameObject: { PUT: unsupported('RenameObject') },
   restore: { POST: route('RestoreObject', restoreObject) },
   retention: { GET: route('GetObjectRetention', getObjectRetention), PUT: route('PutObjectRetention', putObjectRetention) },
   select: { POST: unsupported('SelectObjectContent') },
@@ -89,6 +105,11 @@ const objectSubresources: Readonly<Record<string, Methods>> = {
   uploads: { POST: route('CreateMultipartUpload', createMultipartUpload) },
 };
 
+/** Calls of a bucket that arrive as a POST. Any other POST uploads an object with an HTML form. */
+export const isBucketCall = (name: string): boolean => Object.hasOwn(bucketSubresources, name) && 'POST' in bucketSubresources[name]!;
+/** Parameters of the plain calls, which may be empty by mistake. */
+const plainParameters = /^(?:x-.*|versionid|partnumber)$/iu;
+
 const serviceMethods: Methods = { GET: route('ListBuckets', listBuckets) };
 const bucketMethods: Methods = {
   GET: route('ListObjects', listObjects), HEAD: route('HeadBucket', headBucket), PUT: route('CreateBucket', createBucket), DELETE: route('DeleteBucket', deleteBucket),
@@ -100,7 +121,11 @@ const copy = route('CopyObject', copyObject);
 const copyPart = route('UploadPartCopy', uploadPart);
 const listV2 = route('ListObjectsV2', listObjects);
 
-/** Finds the call that a request makes. Unknown query parameters are ignored, as in S3. */
+/**
+ * Finds the call that a request makes. Unknown query parameters are ignored, as in S3. The exception is a bare name such as
+ * ?rename in a request that changes something: it selects a call that this server does not know, and must not end up as the
+ * plain call, which would overwrite or delete the object.
+ */
 export function findRoute(context: RequestContext): Route {
   const { method, bucketName, key, target } = context;
   const [subresources, methods, type] = bucketName === undefined ? [{}, serviceMethods, 'SERVICE']
@@ -111,6 +136,8 @@ export function findRoute(context: RequestContext): Route {
     selected = (subresources as Readonly<Record<string, Methods>>)[name]!;
     break;
   }
+  if (selected === methods && method !== 'GET' && method !== 'HEAD' &&
+    target.query.some(({ name, value }) => name !== '' && value === '' && !plainParameters.test(name))) throw notImplemented();
   const found = Object.hasOwn(selected, method) ? selected[method] : undefined;
   if (!found) {
     const allow = Object.keys(selected).join(', ');

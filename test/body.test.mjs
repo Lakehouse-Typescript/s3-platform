@@ -1,87 +1,127 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { verifiedRequestBody } from '../dist/protocol/body.js';
-import { parseRequestTarget } from '../dist/protocol/request.js';
+import { crc32 } from 'node:zlib';
+import { objectBody, RequestBody } from '../dist/protocol/body.js';
+import { parseRequestTarget, RequestHeaders } from '../dist/protocol/request.js';
+import { verifySignatureV4 } from '../dist/protocol/sigv4.js';
+import { chunked, sha256, sign } from './support/signer.mjs';
 
-const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const good = 'a'.repeat(64);
-const bad = 'b'.repeat(64);
-const crc = 'NSRBwg=='; // CRC32 of abc
-const signed = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
-const trailer = 'STREAMING-UNSIGNED-PAYLOAD-TRAILER';
-const signedTrailer = signed + '-TRAILER';
-const streaming = { 'content-encoding': 'aws-chunked', 'x-amz-decoded-content-length': '3' };
-const declared = { ...streaming, 'x-amz-trailer': 'x-amz-checksum-crc32' };
-const unsignedWire = `3\r\nabc\r\n0\r\nx-amz-checksum-crc32:${crc}\r\n\r\n`;
-const signedWire = (end = '') => `3;chunk-signature=${good}\r\nabc\r\n0;chunk-signature=${good}\r\n${end}\r\n`;
+const credentials = { accessKeyId: 'TESTKEY', secretAccessKey: 'long-secret-for-body-tests' };
+const unsigned = 'UNSIGNED-PAYLOAD';
+const crc = (value) => { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(crc32(value)); return bytes.toString('base64'); };
+const md5 = (value, encoding = 'base64') => createHash('md5').update(value).digest(encoding);
 
-async function read(payloadHash, wire, headers = {}, target = '/', maximum = 100) {
-  const signature = { payloadHash, seedSignature: good, verifyChunk: (_previous, _hash, value) => value === good,
-    verifyTrailer: (_previous, _hash, value) => value === 'valid' };
-  const bytes = Buffer.from(wire);
-  const source = (async function* () {
-    for (let i = 0; i < bytes.length; i += 7) yield bytes.subarray(i, i + 7);
-  })();
+async function* pieces(bytes, size) { for (let at = 0; at < bytes.length; at += size) yield bytes.subarray(at, at + size); }
+function body(source, headers = {}, { payloadHash = unsigned, signature, size = 7, path = '/', ...options } = {}) {
+  return new RequestBody(pieces(Buffer.from(source), size), signature ?? { payloadHash, seedSignature: '', verifyChunk: () => false, verifyTrailer: () => false },
+    RequestHeaders.from(headers), parseRequestTarget(path), { maximumBytes: 1000, ...options });
+}
+async function read(value) {
   const chunks = [];
-  for await (const chunk of verifiedRequestBody(source, signature, headers, parseRequestTarget(target), maximum)) chunks.push(chunk);
+  for await (const chunk of value) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks).toString();
 }
 
-test('verifies plain bodies, hashes and checksums', async () => {
-  assert.equal(await read(hash('abc'), 'abc', { 'content-length': '3', 'x-amz-checksum-crc32': crc }), 'abc');
-  assert.equal(await read('UNSIGNED-PAYLOAD', 'abc', {}, '/?x-amz-checksum-crc32=' + encodeURIComponent(crc)), 'abc');
-  assert.equal(await read('UNSIGNED-PAYLOAD', '', {}), '');
-  await assert.rejects(read('UNSIGNED-PAYLOAD', '', {}, '/', -1), RangeError);
-  const cases = [
-    ['UNSIGNED-PAYLOAD', '', { 'content-length': '-1' }, '/', 100, 'InvalidArgument'],
-    ['UNSIGNED-PAYLOAD', '', { 'content-length': '101' }, '/', 100, 'EntityTooLarge'],
-    ['UNSIGNED-PAYLOAD', 'abc', { 'content-length': '2' }, '/', 100, 'EntityTooLarge'],
-    ['UNSIGNED-PAYLOAD', 'ab', { 'content-length': '3' }, '/', 100, 'InvalidRequest'],
-    [hash('different'), 'abc', {}, '/', 100, 'XAmzContentSHA256Mismatch'],
-    ['UNSIGNED-PAYLOAD', 'abc', { 'x-amz-checksum-unknown': 'AA==' }, '/', 100, 'NotImplemented'],
-    ['UNSIGNED-PAYLOAD', 'abc', { 'x-amz-checksum-crc32': 'AAAAAA==' }, '/', 100, 'BadDigest'],
-    ['UNSIGNED-PAYLOAD', 'abc', { 'content-md5': 'invalid' }, '/', 100, 'InvalidDigest'],
-    ['UNSIGNED-PAYLOAD', 'abc', { 'x-amz-checksum-crc32': crc }, '/?x-amz-checksum-crc32=AAAAAA%3D%3D', 100, 'InvalidRequest'],
-  ];
-  for (const [payload, wire, headers, target, maximum, code] of cases) {
-    await assert.rejects(read(payload, wire, headers, target, maximum), { code });
+test('computes digests while plain data passes through', async () => {
+  const value = objectBody('hello', ['crc32', 'md5', 'crc32']);
+  assert.equal(value.size, 5);
+  assert.throws(() => value.digests(), /not been read/u);
+  assert.equal(await read(value), 'hello');
+  assert.deepEqual(value.digests(), { md5: md5('hello', 'hex'), checksums: { crc32: crc('hello') } });
+  const stream = objectBody(pieces(Buffer.from('hello'), 2));
+  assert.equal(stream.size, undefined);
+  assert.equal(await read(stream), 'hello');
+  assert.deepEqual(Object.keys(stream.digests().checksums), ['crc64nvme']);
+});
+
+test('verifies size, payload hash, MD5 and checksum headers', async () => {
+  const headers = { 'content-length': '5', 'content-md5': md5('hello'), 'x-amz-checksum-crc32': crc('hello') };
+  const value = body('hello', headers, { payloadHash: sha256('hello').toUpperCase(), etag: true, algorithms: ['sha1'] });
+  assert.throws(() => value.digests(), /not been read/u);
+  assert.equal(await read(value), 'hello');
+  assert.deepEqual(value.digests(), { md5: md5('hello', 'hex'),
+    checksums: { crc32: crc('hello'), sha1: createHash('sha1').update('hello').digest('base64') } });
+  assert.equal(await read(body('hello', {}, { path: `/?x-amz-checksum-crc32=${encodeURIComponent(crc('hello'))}` })), 'hello');
+  const reject = (source, changes, code, options) => assert.rejects(async () => read(body(source, { ...headers, ...changes }, options)), { code });
+  await reject('hallo', {}, 'BadDigest');
+  await reject('hallo', { 'content-md5': undefined }, 'BadDigest');
+  await reject('hell', {}, 'IncompleteBody');
+  await reject('hello!', {}, 'InvalidRequest');
+  await reject('hello', {}, 'XAmzContentSHA256Mismatch', { payloadHash: sha256('other') });
+  await reject('hello', { 'content-md5': 'bad' }, 'InvalidDigest');
+  await reject('hello', { 'x-amz-checksum-crc32': 'bad' }, 'InvalidRequest');
+  await reject('hello', { 'x-amz-checksum-sha1': 'bad' }, 'InvalidRequest');
+  await reject('hello', { 'x-amz-checksum-other': 'bad' }, 'InvalidRequest');
+  await reject('hello', { 'content-length': '-1' }, 'InvalidArgument');
+  await reject('hello', { 'content-length': '1001' }, 'EntityTooLarge');
+  await reject('hello', {}, 'InvalidRequest', { path: '/?x-amz-checksum-crc32=other' });
+  await reject('x'.repeat(1001), { 'content-length': undefined }, 'EntityTooLarge');
+  assert.equal(await read(body('hello', { 'x-amz-checksum-crc32': 'about the whole object', 'x-amz-checksum-type': 'x' }, { verifyDeclared: false })), 'hello');
+});
+
+async function streamed(chunks, { trailers, corrupt, changes = {}, payloadHash, size } = {}) {
+  const decoded = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+  const marker = payloadHash ?? 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' + (trailers ? '-TRAILER' : '');
+  const signed = sign({ method: 'PUT', path: '/b/k', credentials, payloadHash: marker, headers: {
+    host: 'localhost', 'x-amz-decoded-content-length': decoded.length, ...(trailers ? { 'x-amz-trailer': Object.keys(trailers).join(', ') } : {}), ...changes } });
+  const signature = await verifySignatureV4('PUT', parseRequestTarget('/b/k'), RequestHeaders.from(signed.headers),
+    { region: 'us-east-1', resolveCredential: () => credentials });
+  const source = chunked(chunks, { ...(marker.includes('AWS4') ? { signed } : {}), trailers, corrupt });
+  return { source, value: (from = source) => body(from, signed.headers, { signature, size: size ?? 7, etag: true }) };
+}
+
+test('decodes signed chunks however the network splits them', async () => {
+  for (const size of [1, 5, 64, 10_000]) {
+    const { value } = await streamed(['hello ', 'x'.repeat(300), 'world'], { size });
+    const upload = value();
+    assert.equal(await read(upload), 'hello ' + 'x'.repeat(300) + 'world');
+    assert.equal(upload.digests().md5, md5('hello ' + 'x'.repeat(300) + 'world', 'hex'));
   }
+  assert.equal(await read((await streamed([])).value()), '');
 });
 
-test('decodes signed chunks and validates signed and unsigned trailers', async () => {
-  assert.equal(await read(signed, signedWire(), streaming), 'abc');
-  assert.equal(await read(trailer, unsignedWire, declared), 'abc');
-  const end = `x-amz-checksum-crc32:${crc}\r\nx-amz-trailer-signature:valid\r\n`;
-  assert.equal(await read(signedTrailer, signedWire(end), declared), 'abc');
+test('verifies trailers', async () => {
+  const trailers = { 'x-amz-checksum-crc32': crc('hello') };
+  const signed = await streamed(['hel', 'lo'], { trailers });
+  assert.equal(await read(signed.value()), 'hello');
+  // Some clients leave out the last empty line.
+  assert.equal(await read(signed.value(signed.source.subarray(0, -2))), 'hello');
+  const plain = await streamed(['hel', 'lo'], { trailers, payloadHash: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER' });
+  const upload = plain.value();
+  assert.equal(await read(upload), 'hello');
+  assert.deepEqual(upload.digests().checksums, { crc32: crc('hello') });
 });
 
-test('rejects malformed, oversized and unauthenticated chunk streams', async () => {
-  const cases = [
-    [signed, '', {}, 'InvalidRequest'],
-    [signed, '', { ...streaming, 'content-encoding': 'gzip' }, 'InvalidRequest'],
-    [trailer, '', streaming, 'InvalidRequest'],
-    [trailer, '', { ...streaming, 'x-amz-trailer': 'x-amz-checksum-crc32,x-amz-checksum-crc32' }, 'InvalidRequest'],
-    [trailer, '', { ...streaming, 'x-amz-trailer': 'other' }, 'InvalidRequest'],
-    [trailer, '', { ...streaming, 'x-amz-trailer': 'x-amz-checksum-md5' }, 'NotImplemented'],
-    [signed, 'incomplete', streaming, 'InvalidRequest'],
-    [signed, 'a'.repeat(8200), streaming, 'InvalidRequest'],
-    [signed, '3\nabc', streaming, 'InvalidRequest'],
-    [signed, '3\r\nabc\r\n', streaming, 'InvalidRequest'],
-    [signed, `3;chunk-signature=${bad}\r\nabc\r\n`, streaming, 'SignatureDoesNotMatch'],
-    [signed, `5;chunk-signature=${good}\r\nabc`, streaming, 'EntityTooLarge'],
-    [signed, `3;chunk-signature=${good}\r\na`, streaming, 'InvalidRequest'],
-    [signed, `3;chunk-signature=${good}\r\nabcBAD\r\n`, streaming, 'InvalidRequest'],
-    [signed, signedWire('extra\r\n'), streaming, 'InvalidRequest'],
-    [signed, signedWire() + 'extra', streaming, 'InvalidRequest'],
-    [trailer, '3\r\nabc\r\n0\r\nbad\r\n\r\n', declared, 'InvalidRequest'],
-    [trailer, '3\r\nabc\r\n0\r\nother:value\r\n\r\n', declared, 'InvalidRequest'],
-    [trailer, `3\r\nabc\r\n0\r\nx-amz-checksum-crc32:${crc}\r\nx-amz-checksum-crc32:${crc}\r\n\r\n`, declared, 'InvalidRequest'],
-    [trailer, '3\r\nabc\r\n0\r\n\r\n', declared, 'InvalidRequest'],
-    [trailer, unsignedWire, { ...declared, 'x-amz-checksum-crc32': 'AAAAAA==' }, 'InvalidRequest'],
-    [trailer, `3\r\nabc\r\n0\r\nx-amz-checksum-crc32:${crc}\r\nx-amz-trailer-signature:unexpected\r\n\r\n`, declared, 'InvalidRequest'],
-    [signedTrailer, signedWire(`x-amz-checksum-crc32:${crc}\r\n`), declared, 'SignatureDoesNotMatch'],
-    [signedTrailer, signedWire(`x-amz-checksum-crc32:${crc}\r\nx-amz-trailer-signature:bad\r\n`), declared, 'SignatureDoesNotMatch'],
-  ];
-  for (const [payload, wire, headers, code] of cases) await assert.rejects(read(payload, wire, headers), { code });
+test('refuses streams that were changed', async () => {
+  const trailers = { 'x-amz-checksum-crc32': crc('hello') };
+  const unsignedTrailer = { trailers, payloadHash: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER' };
+  const reject = async (options, code, change = (source) => source) => {
+    const { source, value } = await streamed(['hel', 'lo'], options);
+    await assert.rejects(async () => read(value(Buffer.from(change(source.toString('latin1')), 'latin1'))), { code }, change.toString());
+  };
+  await reject({ corrupt: 0 }, 'SignatureDoesNotMatch');
+  await reject({ corrupt: 2 }, 'SignatureDoesNotMatch');
+  await reject({ trailers, corrupt: 'trailer' }, 'SignatureDoesNotMatch');
+  await reject({}, 'SignatureDoesNotMatch', (source) => source.replace('hel', 'hal'));
+  await reject({ trailers: { 'x-amz-checksum-crc32': crc('other') } }, 'BadDigest');
+  await reject({}, 'IncompleteBody', (source) => source.slice(0, 100));
+  await reject({}, 'IncompleteBody', (source) => source.slice(0, 10));
+  await reject({}, 'InvalidRequest', (source) => source + 'more');
+  await reject({ trailers }, 'InvalidRequest', (source) => source + 'more');
+  await reject({}, 'InvalidRequest', (source) => source.replace('\r\n', '\n'));
+  await reject({}, 'InvalidRequest', (source) => source.replace(/^3/u, '6'));
+  await reject({}, 'InvalidRequest', (source) => source.replace(/;chunk-signature=\w+/u, ''));
+  await reject({}, 'InvalidRequest', (source) => source.replace('hel\r\n', 'helxx\r\n'));
+  await reject({}, 'InvalidRequest', () => 'a'.repeat(9000));
+  await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace('x-amz-checksum-crc32', 'x-amz-checksum-crc32c'));
+  await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace(/(x-amz-checksum-crc32:.*\r\n)/u, '$1$1'));
+  await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace(/x-amz-checksum-crc32:.*\r\n/u, ''));
+  await reject(unsignedTrailer, 'InvalidRequest', (source) => source.replace(/x-amz-checksum-crc32:/u, ''));
+  await reject({ changes: { 'x-amz-decoded-content-length': 9 } }, 'IncompleteBody');
+  await reject({ trailers: { 'x-amz-checksum-md5': md5('hello') } }, 'InvalidRequest');
+  await reject({ trailers: { other: 'x' } }, 'InvalidRequest');
+  await reject({ trailers, changes: { 'x-amz-trailer': 'x-amz-checksum-crc32,x-amz-checksum-crc32' } }, 'InvalidRequest');
+  await reject({ trailers, changes: { 'x-amz-checksum-crc32': crc('other') } }, 'InvalidRequest');
+  assert.throws(() => body('', {}, { payloadHash: 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD' }), { code: 'MissingContentLength', status: 411 });
 });

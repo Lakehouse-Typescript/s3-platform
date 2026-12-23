@@ -1,0 +1,100 @@
+import type { ChecksumAlgorithm, Checksums, ChecksumType } from '../protocol/checksums.js';
+import type { WriteConditions } from '../protocol/conditions.js';
+import { isS3ErrorCode, S3Error } from '../protocol/errors.js';
+import type { StagedBlob } from './records.js';
+import type {
+  BucketChange, BucketInfo, ChangeOrigin, CompletedPart, CompleteUploadInput, CreateBucketInput, DeleteObjectInput, DeleteObjectResult,
+  MultipartUploadInfo, ObjectAddress, ObjectAttributes, ObjectChange, ObjectVersion, PartInfo, UpdateObjectOptions, UploadAddress,
+} from './types.js';
+
+export interface PublishInput {
+  readonly bucket: string;
+  readonly key: string;
+  readonly attributes: ObjectAttributes;
+  readonly size: number;
+  readonly etag: string;
+  readonly checksums?: Checksums;
+  readonly checksumType?: ChecksumType;
+  readonly blob: StagedBlob;
+  readonly conditions: WriteConditions;
+  readonly origin?: ChangeOrigin;
+}
+
+export interface PublishPartInput extends UploadAddress {
+  readonly part: Omit<PartInfo, 'lastModified'>;
+  readonly blob: StagedBlob;
+}
+
+interface Commands {
+  createBucket: { args: CreateBucketInput; result: BucketInfo };
+  updateBucket: { args: { bucket: string; change: BucketChange }; result: void };
+  deleteBucket: { args: { bucket: string }; result: void };
+  publishObject: { args: PublishInput; result: ObjectVersion };
+  updateObject: { args: { address: ObjectAddress; change: ObjectChange } & UpdateObjectOptions; result: ObjectVersion };
+  deleteObjects: { args: { inputs: readonly DeleteObjectInput[] }; result: (DeleteObjectResult | SerializedError)[] };
+  createUpload: { args: { bucket: string; upload: MultipartUploadInfo }; result: void };
+  publishPart: { args: PublishPartInput; result: PartInfo };
+  completeUpload: { args: CompleteUploadInput; result: ObjectVersion };
+  abortUpload: { args: UploadAddress; result: void };
+  putDocument: { args: { kind: string; name: string; value: string; revision?: number }; result: number };
+  deleteDocument: { args: { kind: string; name: string }; result: boolean };
+  reserve: { args: { file: string; instance: string }; result: void };
+  release: { args: { file: string }; result: void };
+  lease: { args: { id: string; upload: string; instance: string }; result: void };
+  endLease: { args: { id: string }; result: void };
+  recover: { args: { instance: string }; result: void };
+  garbage: { args: { limit: number }; result: string[] };
+  forget: { args: { files: string[] }; result: void };
+  checkpoint: { args: undefined; result: void };
+  close: { args: undefined; result: void };
+}
+
+export type WriterOperation = keyof Commands;
+export type WriterArgs<K extends WriterOperation> = Commands[K]['args'];
+export type WriterResult<K extends WriterOperation> = Commands[K]['result'];
+export type WriterMessage = {
+  [K in WriterOperation]: { readonly id: number; readonly operation: K; readonly args: WriterArgs<K> }
+}[WriterOperation];
+
+/**
+ * Bookkeeping that may be lost in a power failure without harm, because recovery
+ * or the garbage collector does the same work again. These commits skip the disk flush.
+ */
+export const relaxedOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>([
+  'release', 'lease', 'endLease', 'recover', 'garbage', 'forget',
+]);
+
+export interface SerializedError {
+  readonly failure: true;
+  readonly message: string;
+  readonly code?: string;
+  readonly details?: Readonly<Record<string, string | number>>;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly stack?: string;
+}
+
+export interface WriterReply { readonly id: number; readonly result?: unknown; readonly error?: SerializedError }
+
+export function serializeError(error: unknown): SerializedError {
+  const value = error instanceof Error ? error : new Error('Storage operation failed');
+  if (value instanceof S3Error) {
+    return { failure: true, message: value.message, code: value.code, details: value.details, headers: value.headers };
+  }
+  if (/database is (?:locked|busy)/iu.test(value.message)) {
+    return { failure: true, message: 'Please reduce your request rate.', code: 'SlowDown' };
+  }
+  return { failure: true, message: value.message, ...(value.stack === undefined ? {} : { stack: value.stack }) };
+}
+
+export function restoreError(value: SerializedError): Error {
+  if (value.code !== undefined && isS3ErrorCode(value.code)) {
+    return new S3Error(value.code, value.message, {
+      ...(value.details ? { details: value.details } : {}), ...(value.headers ? { headers: value.headers } : {}),
+    });
+  }
+  const error = new Error(value.message);
+  if (value.stack) error.stack = value.stack;
+  return error;
+}
+
+export type { ChecksumAlgorithm, CompletedPart };

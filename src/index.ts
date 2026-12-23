@@ -1,12 +1,25 @@
-export { createS3RequestHandler, createS3Server, type S3RequestHandler, type S3ServerOptions } from './http/server.js';
-export type { S3Action, S3AuthorizationRequest } from './http/context.js';
-export { createStaticAuthenticator, type AccessGrant, type StaticAccessKey, type StaticAuthenticator } from './auth/static.js';
-export { S3Error, type S3ErrorCode } from './protocol/errors.js';
+export { attachS3Handler, createS3RequestHandler, createS3Server, type S3RequestHandler } from './http/server.js';
+export type { ObjectEvent, RelatedObject, RequestRecord, S3AuthorizationRequest, S3ServerOptions } from './http/options.js';
+export type { S3Action } from './iam/actions.js';
+export {
+  createAccount, createStaticAuthenticator, type AccessCredential, type AccessGrant, type AccountConfiguration, type RoleConfiguration,
+  type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration,
+} from './iam/static.js';
+export { accountDirectory, anonymous, rootPrincipal, type Account, type AccountDirectory, type Principal } from './iam/principal.js';
+export { parsePolicy, type Policy } from './iam/policy.js';
+export { SessionIssuer, type Role, type SessionRequest, type TemporaryCredentials } from './iam/sessions.js';
+export type { Acl, AclPermission, Grant, Grantee } from './iam/acl.js';
+export { LocalKeyProvider, type GeneratedKey, type KeyProvider } from './crypto/key-provider.js';
+export { LifecycleWorker, type LifecycleReport, type LifecycleWorkerOptions } from './services/lifecycle.js';
+export { EventDispatcher, type EventDispatcherOptions, type EventTarget } from './services/events.js';
+export type { DocumentStore } from './services/documents.js';
+export { AccessLogWriter, accessLogLine, type AccessLogWriterOptions } from './services/access-logs.js';
+export { Metrics, type MetricsSnapshot } from './services/metrics.js';
+export { S3Error, type S3ErrorCode, type S3ErrorOptions } from './protocol/errors.js';
 export { assertWriteConditions } from './protocol/conditions.js';
-export type { S3Credential, SignatureOptions } from './protocol/sigv4.js';
-export type { ChecksumAlgorithm } from './protocol/checksums.js';
-export { FileObjectStore, type FileObjectStoreOptions } from './storage/file-store.js';
-export type {
-  BucketInfo, ByteRange, CompletedPart, MultipartUploadInfo, ObjectInfo, ObjectMetadata,
-  ObjectStore, OpenObject, PartInfo, WriteConditions,
-} from './storage/types.js';
+export type { CredentialResolver, S3Credential, SignatureOptions } from './protocol/sigv4.js';
+export type { ChecksumAlgorithm, Checksums, ChecksumType } from './protocol/checksums.js';
+export { objectBody, type BodyDigests, type ObjectBody } from './protocol/body.js';
+export { FileObjectStore, type FileObjectStoreOptions, type VerificationReport } from './storage/file-store.js';
+export type { EventTargets } from './storage/notifications.js';
+export type * from './storage/types.js';

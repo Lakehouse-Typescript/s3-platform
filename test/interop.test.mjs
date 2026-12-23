@@ -192,11 +192,11 @@ test('validates checksums and multipart checksum types before publishing', async
   assert.deepEqual(bytes, data);
 });
 
-test('reports unsupported storage options explicitly', async () => {
+test('reports options that the server cannot fulfil', async () => {
   const Bucket = 'options-bucket';
   await createBucket(Bucket);
-  await assert.rejects(put(Bucket, 'encrypted', Buffer.from('data'), { ServerSideEncryption: 'AES256' }), status(501));
-  await assert.rejects(send(new HeadObjectCommand({ Bucket, Key: 'missing', ExpectedBucketOwner: '123456789012' })), status(501));
+  await assert.rejects(put(Bucket, 'encrypted', Buffer.from('data'), { ServerSideEncryption: 'AES256' }), status(400));
+  await assert.rejects(send(new HeadObjectCommand({ Bucket, Key: 'missing', ExpectedBucketOwner: '123456789012' })), status(403));
 });
 
 test('serves virtual-hosted presigned requests', async () => {

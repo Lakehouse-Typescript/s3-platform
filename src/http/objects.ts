@@ -1,152 +1,192 @@
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { validateHeaderValue } from 'node:http';
-import { byteRange, quoteEtag, readConditions, writeConditions } from '../protocol/conditions.js';
-import { S3Error } from '../protocol/errors.js';
-import { objectLocation, parseRequestTarget, queryValue, requestHeader } from '../protocol/request.js';
-import { xmlElement } from '../protocol/xml.js';
-import type { ObjectInfo, ObjectMetadata } from '../storage/types.js';
+import { newObjectAccess, writerId } from './acls.js';
+import type { RequestContext } from './context.js';
+import { createWriteKey, encryptionHeaders, openKey, requestedEncryption } from './encryption.js';
+import { expirationHeader } from './lifecycle-rules.js';
 import {
-  body, checksumResponse, checkUnsupportedObjectOptions, headerOrQuery, objectMetadata, requestedChecksum, requirePermission, smallBody, xmlResponse,
-  type RequestContext,
-} from './context.js';
-import { validateBucket, validateKey } from './validation.js';
+  assertSized, authorizeWrite, checksumHeaders, effectiveLock, metadataHeaders, optional, requestedChecksum, requestedLock, requestedMetadata,
+  requestedStorageClass, requestedTags, validatorHeaders, versionHeader, writtenVersion,
+} from './object-options.js';
+import { assertNotArchived, findObject, openForReading, requestedVersion, sendData } from './reading.js';
+import { validateKey } from './validation.js';
+import type { ChecksumAlgorithm } from '../protocol/checksums.js';
+import { byteRange, deleteConditions, quoteEtag, readConditions, writeConditions, type ByteRange } from '../protocol/conditions.js';
+import { S3Error } from '../protocol/errors.js';
+import type { BucketInfo, ObjectPart, ObjectVersion, OpenObject } from '../storage/types.js';
 
-export const maxSinglePutBytes = 5 * 1024 ** 3;
+const overrides: Readonly<Record<string, string>> = {
+  'response-content-type': 'content-type', 'response-content-encoding': 'content-encoding',
+  'response-content-disposition': 'content-disposition', 'response-content-language': 'content-language',
+  'response-cache-control': 'cache-control', 'response-expires': 'expires',
+};
 
-function safeHeader(name: string, value: string): string {
-  try {
-    validateHeaderValue(name, value);
-    return value;
-  } catch {
-    throw new S3Error('InvalidArgument', 'Invalid response header value');
-  }
-}
+export const objectReadQueries = ['versionId', 'partNumber', ...Object.keys(overrides)];
 
-function objectHeaders(context: RequestContext, info: ObjectInfo, overrides: boolean): Record<string, string> {
-  const result: Record<string, string> = {
-    etag: quoteEtag(info.etag), 'last-modified': new Date(info.lastModified).toUTCString(),
-    'accept-ranges': 'bytes', 'content-type': info.contentType ?? 'application/octet-stream',
-  };
-  const values = {
-    'content-encoding': info.contentEncoding, 'content-disposition': info.contentDisposition,
-    'content-language': info.contentLanguage, 'cache-control': info.cacheControl, expires: info.expires,
-  };
-  for (const [name, value] of Object.entries(values)) {
-    if (value !== undefined) result[name] = safeHeader(name, value);
-  }
-  for (const [name, value] of Object.entries(info.userMetadata)) {
-    result['x-amz-meta-' + name] = safeHeader('x-amz-meta-' + name, value);
-  }
-  if (overrides) {
-    for (const name of ['content-type', 'content-encoding', 'content-disposition', 'content-language', 'cache-control', 'expires']) {
-      const value = queryValue(context.target, 'response-' + name);
-      if (value !== undefined) result[name] = safeHeader(name, value);
+function overriddenHeaders(context: RequestContext): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [parameter, header] of Object.entries(overrides)) {
+    const value = context.query(parameter);
+    if (value === undefined) continue;
+    if (context.principal.type === 'anonymous') {
+      throw new S3Error('InvalidRequest', 'Request specific response headers cannot be used for anonymous GET requests.');
     }
+    if (/[\r\n\0]/u.test(value)) throw new S3Error('InvalidArgument', `Invalid ${parameter}`);
+    result[header] = Buffer.from(value, 'utf8').toString('latin1');
   }
-  if (headerOrQuery(context, 'x-amz-checksum-mode') === 'ENABLED' && info.checksums) {
-    Object.assign(result, checksumResponse(info));
-  }
-  if (info.partCount !== undefined) result['x-amz-mp-parts-count'] = String(info.partCount);
   return result;
 }
 
-export async function readObject(context: RequestContext, bucket: string, key: string): Promise<void> {
-  await requirePermission(context, 's3:GetObject', bucket, key);
-  checkUnsupportedObjectOptions(context);
-  await smallBody(context, 0);
-  const opened = await context.store.openObject(bucket, key);
+/** Headers that describe an object, as GET and HEAD return them. */
+export async function objectHeaders(context: RequestContext, bucket: BucketInfo, info: ObjectVersion): Promise<Record<string, string | number | undefined>> {
+  const key = info.key;
+  const lockAction = async (action: 's3:GetObjectRetention' | 's3:GetObjectLegalHold') => context.isAllowed({ action, bucket, key, object: info });
+  const tagCount = Object.keys(info.tags ?? {}).length;
+  return {
+    ...validatorHeaders(info), 'accept-ranges': 'bytes', ...metadataHeaders(info.metadata), ...encryptionHeaders(context, info.encryption),
+    ...versionHeader(bucket, info.versionId), ...expirationHeader(bucket, info),
+    ...(info.storageClass === 'STANDARD' ? {} : { 'x-amz-storage-class': info.storageClass }),
+    ...(info.restore && info.restore.expires > Date.now() ? { 'x-amz-restore': `ongoing-request="false", expiry-date="${new Date(info.restore.expires).toUTCString()}"` } : {}),
+    ...(tagCount && await context.isAllowed({ action: 's3:GetObjectTagging', bucket, key, object: info }) ? { 'x-amz-tagging-count': tagCount } : {}),
+    ...(info.retention && await lockAction('s3:GetObjectRetention') ? {
+      'x-amz-object-lock-mode': info.retention.mode, 'x-amz-object-lock-retain-until-date': new Date(info.retention.until).toISOString(),
+    } : {}),
+    ...(info.legalHold !== undefined && await lockAction('s3:GetObjectLegalHold') ? { 'x-amz-object-lock-legal-hold': info.legalHold ? 'ON' : 'OFF' } : {}),
+  };
+}
+
+interface Selection { readonly range?: ByteRange; readonly part?: ObjectPart; readonly partCount?: number }
+
+/** Whether a client that resumes a download has the beginning of this very object. */
+function currentCopy(info: ObjectVersion, condition: string | undefined): boolean {
+  if (condition === undefined || condition === quoteEtag(info.etag)) return true;
+  return Date.parse(condition) === Math.floor(info.lastModified / 1000) * 1000;
+}
+
+async function select(context: RequestContext, bucket: BucketInfo, info: ObjectVersion): Promise<Selection> {
+  const number = context.query('partNumber');
+  const rangeHeader = currentCopy(info, context.header('if-range')) ? context.header('range') : undefined;
+  if (number === undefined) {
+    const range = rangeHeader === undefined ? undefined : byteRange(rangeHeader, info.size);
+    return range ? { range } : {};
+  }
+  if (rangeHeader !== undefined) throw new S3Error('InvalidRequest', 'Cannot specify both Range header and partNumber query parameter');
+  if (!/^\d{1,5}$/u.test(number) || Number(number) < 1 || Number(number) > 10_000) {
+    throw new S3Error('InvalidArgument', 'Part number must be an integer between 1 and 10000, inclusive', {
+      details: { ArgumentName: 'partNumber', ArgumentValue: number },
+    });
+  }
+  const parts = info.partCount === undefined ? [] : await context.store.objectParts({ bucket: bucket.name, key: info.key, versionId: info.versionId });
+  const unsatisfiable = () => new S3Error('InvalidPartNumber', 'The requested partnumber is not satisfiable', {
+    details: { PartNumberRequested: Number(number), ActualPartCount: Math.max(1, parts.length) },
+  });
+  if (!parts.length) {
+    if (Number(number) !== 1) throw unsatisfiable();
+    return info.size > 0 ? { range: { start: 0, end: info.size } } : {};
+  }
+  const part = parts.find(({ partNumber }) => partNumber === Number(number));
+  if (!part) throw unsatisfiable();
+  return { range: { start: part.offset, end: part.offset + part.size }, part, partCount: parts.length };
+}
+
+function selectedChecksums(context: RequestContext, info: ObjectVersion, { range, part }: Selection): Record<string, string> {
+  if (context.option('x-amz-checksum-mode')?.toUpperCase() !== 'ENABLED') return {};
+  if (part) return checksumHeaders({ ...(part.checksums ? { checksums: part.checksums } : {}), ...(info.checksumType ? { checksumType: info.checksumType } : {}) });
+  // The checksum of the whole object says nothing about a range of it.
+  return range && (range.start > 0 || range.end < info.size) ? {} : checksumHeaders(info);
+}
+
+/** GetObject and HeadObject. */
+export async function readObject(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  const key = context.key!;
+  const versionId = requestedVersion(context);
+  const changed = overriddenHeaders(context);
+  if (context.option('x-amz-server-side-encryption') !== undefined) {
+    throw new S3Error('InvalidArgument', 'x-amz-server-side-encryption header is not supported for this operation.', {
+      details: { ArgumentName: 'x-amz-server-side-encryption', ArgumentValue: context.option('x-amz-server-side-encryption')! },
+    });
+  }
+  const target = { bucket, key, versionId, actions: ['s3:GetObject', 's3:GetObjectVersion'] as const };
+  let opened: OpenObject | undefined;
+  let info: ObjectVersion;
+  if (context.method === 'HEAD') info = await findObject(context, target);
+  else ({ info } = opened = await openForReading(context, target));
   try {
-    const info = opened.info;
-    const headers = objectHeaders(context, info, true);
+    const dataKey = await openKey(context, info.encryption, bucket.name, key);
     if (readConditions(info, context.headers)) {
-      context.response.writeHead(304, { etag: headers.etag!, 'last-modified': headers['last-modified']! });
-      context.response.end();
+      context.respond(304, { ...validatorHeaders(info), ...versionHeader(bucket, info.versionId), 'cache-control': info.metadata.cacheControl });
       return;
     }
-    const rangeHeader = requestHeader(context.headers, 'range');
-    const range = rangeHeader === undefined ? undefined : byteRange(rangeHeader, info.size);
-    headers['content-length'] = String(range ? range.end - range.start : info.size);
-    if (range && context.request.method !== 'HEAD') {
-      headers['content-range'] = `bytes ${range.start}-${range.end - 1}/${info.size}`;
-      for (const name of Object.keys(headers)) {
-        if (name.startsWith('x-amz-checksum-')) delete headers[name];
-      }
-    }
-    context.response.writeHead(range && context.request.method !== 'HEAD' ? 206 : 200, headers);
-    if (context.request.method === 'HEAD') {
-      context.response.end();
-    } else {
-      await pipeline(Readable.from(opened.read(range)), context.response);
-    }
-  } finally {
-    await opened.close();
-  }
+    if (opened) assertNotArchived(info);
+    const selection = await select(context, bucket, info);
+    const { range = { start: 0, end: info.size }, partCount } = selection;
+    const headers = {
+      ...await objectHeaders(context, bucket, info), ...selectedChecksums(context, info, selection), ...changed,
+      'content-length': range.end - range.start,
+      ...(selection.range ? { 'content-range': `bytes ${range.start}-${range.end - 1}/${info.size}` } : {}),
+      ...(partCount === undefined ? {} : { 'x-amz-mp-parts-count': partCount }),
+    };
+    const status = selection.range ? 206 : 200;
+    if (!opened) { context.respond(status, headers); return; }
+    context.begin(status, headers);
+    await sendData(context.response, opened, range, dataKey);
+  } finally { await opened?.close(); }
 }
 
-export async function copySource(context: RequestContext) {
-  const source = requestHeader(context.headers, 'x-amz-copy-source');
-  if (!source) throw new S3Error('InvalidArgument', 'A copy source is required');
-  const target = parseRequestTarget(source.startsWith('/') ? source : '/' + source);
-  if (target.query.length) throw new S3Error('NotImplemented', 'Versioned copy sources are not supported');
-  const location = objectLocation(target, '');
-  if (!location.bucket || !location.key) throw new S3Error('InvalidArgument', 'Invalid copy source');
-  validateBucket(location.bucket);
-  validateKey(location.key);
-  await requirePermission(context, 's3:GetObject', location.bucket, location.key);
-  const opened = await context.store.openObject(location.bucket, location.key);
-  try {
-    if (readConditions(opened.info, context.headers, 'x-amz-copy-source-')) {
-      throw new S3Error('PreconditionFailed', 'The copy source precondition failed');
-    }
-    return opened;
-  } catch (error) {
-    await opened.close();
-    throw error;
-  }
+export async function putObject(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  const key = context.key!;
+  validateKey(key);
+  const access = newObjectAccess(context, bucket);
+  const [tags, requested, storageClass, conditions] = [
+    requestedTags(context), requestedLock(context, bucket), requestedStorageClass(context), writeConditions(context.headers)];
+  const metadata = requestedMetadata(context);
+  await authorizeWrite(context, bucket, key, { tags, lock: requested, access, replaces: conditions.ifMatch !== undefined });
+  const algorithm: ChecksumAlgorithm = requestedChecksum(context) ?? 'crc64nvme';
+  const writeKey = await createWriteKey(context, requestedEncryption(context, bucket), bucket.name, key);
+  const body = context.body({ algorithms: [algorithm], etag: true });
+  assertSized(context, body);
+  const stored = await context.store.putObject({
+    bucket: bucket.name, key, metadata, owner: access.owner, ...optional('acl', access.acl), ...optional('storageClass', storageClass),
+    ...optional('tags', tags), ...effectiveLock(bucket, requested), conditions, ...writeKey, checksum: algorithm,
+    ...context.origin(bucket, 'ObjectCreated:Put'),
+  }, body);
+  context.logged.versionId = stored.versionId;
+  context.logged.objectSize = stored.size;
+  context.respond(200, {
+    etag: validatorHeaders(stored).etag, ...writtenVersion(bucket, stored.versionId), ...checksumHeaders(stored),
+    ...encryptionHeaders(context, stored.encryption), ...expirationHeader(bucket, stored),
+  });
+  context.emit({ name: 'ObjectCreated:Put', versionId: stored.versionId, size: stored.size, etag: stored.etag });
 }
 
-export async function putObject(context: RequestContext, bucket: string, key: string): Promise<void> {
-  await requirePermission(context, 's3:PutObject', bucket, key);
-  checkUnsupportedObjectOptions(context);
-  const conditions = writeConditions(context.headers);
-  if (conditions.ifMatch !== undefined) await requirePermission(context, 's3:GetObject', bucket, key);
-  const source = requestHeader(context.headers, 'x-amz-copy-source');
-  let info: ObjectInfo;
-  if (source !== undefined) {
-    await smallBody(context, 0);
-    const directive = requestHeader(context.headers, 'x-amz-metadata-directive') ?? 'COPY';
-    if (directive !== 'COPY' && directive !== 'REPLACE') {
-      throw new S3Error('InvalidArgument', 'Invalid metadata directive');
-    }
-    const opened = await copySource(context);
-    try {
-      const metadata: ObjectMetadata = directive === 'COPY' ? opened.info : objectMetadata(context);
-      const checksum = requestedChecksum(context) ?? Object.keys(opened.info.checksums ?? {})[0] as
-        Parameters<typeof context.store.putObject>[5];
-      info = await context.store.putObject(bucket, key, opened.read(), metadata, conditions, checksum);
-    } finally {
-      await opened.close();
-    }
-    context.response.setHeader('etag', quoteEtag(info.etag));
-    xmlResponse(context, 'CopyObjectResult',
-      xmlElement('LastModified', new Date(info.lastModified).toISOString()) + xmlElement('ETag', quoteEtag(info.etag)));
-  } else {
-    info = await context.store.putObject(bucket, key, body(context, maxSinglePutBytes), objectMetadata(context), conditions,
-      requestedChecksum(context));
-    context.response.writeHead(200, { etag: quoteEtag(info.etag), ...checksumResponse(info) });
-    context.response.end();
-  }
+export async function deleteObject(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  const key = context.key!;
+  validateKey(key);
+  const versionId = requestedVersion(context);
+  await context.authorize({ action: versionId === undefined ? 's3:DeleteObject' : 's3:DeleteObjectVersion', bucket, key });
+  const conditions = deleteConditions(context.headers);
+  if (conditions.ifMatch !== undefined) await context.authorize({ action: 's3:GetObject', bucket, key });
+  const result = await context.store.deleteObject({
+    bucket: bucket.name, key, versionId, owner: writerId(context, bucket), conditions, bypassGovernance: await governanceBypass(context, bucket, key),
+    ...context.origin(bucket, 'ObjectRemoved'),
+  });
+  context.logged.versionId = result.versionId!;
+  context.respond(204, {
+    ...versionHeader(bucket, result.versionId), ...(result.deleteMarker ? { 'x-amz-delete-marker': 'true' } : {}),
+  });
+  if (result.changed) emitDeletion(context, key, versionId, result.versionId);
 }
 
-export async function deleteObject(context: RequestContext, bucket: string, key: string): Promise<void> {
-  await requirePermission(context, 's3:DeleteObject', bucket, key);
-  const conditions = writeConditions(context.headers, true);
-  if (conditions.ifMatch !== undefined && conditions.ifMatch !== '*') {
-    await requirePermission(context, 's3:GetObject', bucket, key);
-  }
-  await smallBody(context, 0);
-  await context.store.deleteObject(bucket, key, conditions);
-  context.response.writeHead(204);
-  context.response.end();
+/** Whether the request may override governance retention. Asking for it without the permission is refused. */
+export async function governanceBypass(context: RequestContext, bucket: BucketInfo, key: string): Promise<boolean> {
+  // Without Object Lock there is nothing to override. Cleanup tools send the header to every bucket.
+  if (!bucket.objectLock || context.option('x-amz-bypass-governance-retention')?.toLowerCase() !== 'true') return false;
+  await context.authorize({ action: 's3:BypassGovernanceRetention', bucket, key });
+  return true;
+}
+
+export function emitDeletion(context: RequestContext, key: string, requested: string | undefined, versionId: string | undefined): void {
+  const marker = requested === undefined && versionId !== undefined;
+  context.emit({ name: marker ? 'ObjectRemoved:DeleteMarkerCreated' : 'ObjectRemoved:Delete', key, ...optional('versionId', versionId) });
 }

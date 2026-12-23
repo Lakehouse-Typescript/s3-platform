@@ -1,126 +1,255 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac } from 'node:crypto';
-import { Readable, Writable } from 'node:stream';
-import { test } from 'node:test';
-import { createS3RequestHandler } from '../dist/http/server.js';
-import { canonicalQuery, parseRequestTarget } from '../dist/protocol/request.js';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, Agent, request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
+import { after, before, test } from 'node:test';
+import { createS3RequestHandler, FileObjectStore } from '../dist/index.js';
+import { errorCode, eventually, startServer, users } from './support/server.mjs';
+import { chunked, sign } from './support/signer.mjs';
 
-const date = '20240101T000000Z';
-const secret = 'server-test-secret-key';
-const scope = '20240101/us-east-1/s3/aws4_request';
-const names = ['host', 'x-amz-content-sha256', 'x-amz-date'];
-const hash = (value) => createHash('sha256').update(value).digest('hex');
-const mac = (key, value) => createHmac('sha256', key).update(value).digest();
-const signingKey = mac(mac(mac(mac('AWS4' + secret, '20240101'), 'us-east-1'), 's3'), 'aws4_request');
+const mib = 1024 ** 2;
+let s3;
+before(async () => { s3 = await startServer({ virtualHostSuffix: ['s3.example.test', '.other.test'], trustProxy: true, maximumObjectBytes: 2 * mib, bucketDefaults: 'legacy' }); });
+after(async () => { await s3.stop(); assert.deepEqual(s3.errors, []); });
 
-class Response extends Writable {
-  headers = new Map();
-  chunks = [];
-  headersSent = false;
-  setHeader(name, value) { this.headers.set(name, value); return this; }
-  getHeaderNames() { return [...this.headers.keys()]; }
-  removeHeader(name) { this.headers.delete(name); }
-  writeHead(status, headers = {}) {
-    this.status = status;
-    this.headersSent = true;
-    for (const [name, value] of Object.entries(headers)) this.setHeader(name, value);
-    return this;
-  }
-  _write(chunk, _encoding, done) { this.chunks.push(Buffer.from(chunk)); done(); }
-  get text() { return Buffer.concat(this.chunks).toString(); }
+/** Sends bytes as they are and returns everything that comes back. */
+function exchange(...chunks) {
+  return new Promise((resolve, reject) => {
+    const socket = connect(s3.port, '127.0.0.1');
+    let text = '';
+    socket.setTimeout(5000, () => { socket.destroy(); resolve(text); });
+    socket.on('data', (chunk) => { text += chunk.toString('latin1'); }).on('error', reject).on('close', () => resolve(text));
+    for (const chunk of chunks) socket.write(chunk);
+  });
 }
 
-function request(method, path) {
-  const target = path ?? '/';
-  const headers = { host: 'localhost', 'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'x-amz-date': date };
-  const canonical = [method ?? '', parseRequestTarget(target).path, canonicalQuery(parseRequestTarget(target)),
-    names.map((name) => name + ':' + headers[name] + '\n').join(''), names.join(';'), headers['x-amz-content-sha256']].join('\n');
-  const signature = mac(signingKey, ['AWS4-HMAC-SHA256', date, scope, hash(canonical)].join('\n')).toString('hex');
-  headers.authorization = `AWS4-HMAC-SHA256 Credential=TESTKEY/${scope},SignedHeaders=${names.join(';')},Signature=${signature}`;
-  const req = Readable.from([]);
-  req.url = path;
-  req.method = method;
-  req.headersDistinct = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, [value]]));
-  req.socket = {};
-  req.complete = true;
-  return req;
-}
+const signedHead = (method, path, headers = {}, more = {}) => {
+  const { headers: all } = sign({ method, path, headers: { host: 'localhost', ...headers }, credentials: users.owner, ...more });
+  return `${method} ${path} HTTP/1.1\r\n${Object.entries(all).map(([name, value]) => `${name}: ${value}\r\n`).join('')}`;
+};
 
-const options = (store = {}, extra = {}) => ({
-  region: 'us-east-1', now: () => Date.parse('2024-01-01T00:00:00Z'),
-  resolveCredential: () => ({ secretAccessKey: secret }), authorize: () => true, store, ...extra,
-});
-
-async function invoke(handler, method, path, configure = () => {}) {
-  const req = request(method, path);
-  const res = new Response();
-  configure(req, res);
-  handler(req, res);
-  await handler.waitForIdle();
-  return res;
-}
-
-test('dispatches bucket routes and rejects unsupported requests', async () => {
-  assert.throws(() => createS3RequestHandler(options({}, { region: 'INVALID' })), /region/u);
-  const calls = [];
-  const store = {
-    listBuckets: async () => [{ name: 'my-bucket', createdAt: 0 }],
-    headBucket: async (bucket) => calls.push('head:' + bucket),
-    deleteBucket: async (bucket) => calls.push('delete:' + bucket),
-  };
-  const handler = createS3RequestHandler(options(store, { ownerId: 'custom-owner' }));
-  await handler.waitForIdle();
-  const listing = await invoke(handler, 'GET', '/');
-  assert.match(listing.text, /custom-owner/u);
-  assert.match((await invoke(handler, 'GET', '/my-bucket?location')).text, /LocationConstraint/u);
-  assert.equal((await invoke(handler, 'HEAD', '/my-bucket')).status, 200);
-  assert.equal((await invoke(handler, 'DELETE', '/my-bucket')).status, 204);
-  assert.deepEqual(calls, ['head:my-bucket', 'head:my-bucket', 'delete:my-bucket']);
+test('answers carry IDs, and errors say what went wrong', async () => {
+  const Bucket = await s3.bucket();
+  const result = await s3.raw('GET', `/${Bucket}/a%26b`);
+  assert.equal(result.status, 404);
+  assert.match(result.headers['x-amz-request-id'], /^[0-9A-F]{16}$/u);
+  assert.ok(result.headers['x-amz-id-2']);
+  assert.equal(result.headers['content-type'], 'application/xml');
+  assert.match(result.text, new RegExp(`^<\\?xml version="1.0" encoding="UTF-8"\\?>\n?<Error><Code>NoSuchKey</Code><Message>[^<]+</Message><Key>a&amp;b</Key><Resource>/${Bucket}/a&amp;b</Resource><RequestId>${result.headers['x-amz-request-id']}</RequestId>`, 'u'));
+  const head = await s3.raw('HEAD', `/${Bucket}/missing`);
+  assert.deepEqual([head.status, head.bytes.length, head.headers['content-type']], [404, 0, 'application/xml']);
   for (const [method, path, status, code] of [
-    ['POST', '/', 405, 'MethodNotAllowed'],
-    ['POST', '/my-bucket', 405, 'MethodNotAllowed'],
-    ['PATCH', '/my-bucket/key?uploadId=id', 405, 'MethodNotAllowed'],
-    ['PATCH', '/my-bucket/key', 405, 'MethodNotAllowed'],
-    ['GET', '/my-bucket?tagging', 501, 'NotImplemented'],
-    ['GET', '/my-bucket/key?tagging', 501, 'NotImplemented'],
-    [undefined, undefined, 405, 'MethodNotAllowed'],
+    ['PATCH', `/${Bucket}/key`, 405, 'MethodNotAllowed'], ['PATCH', `/${Bucket}/key?uploadId=id`, 405, 'MethodNotAllowed'], ['PUT', '/', 405, 'MethodNotAllowed'],
+    ['GET', `/${Bucket}/key?torrent`, 501, 'NotImplemented'], ['POST', `/${Bucket}/key?select&select-type=2`, 501, 'NotImplemented'], ['GET', '/no%20name', 400, 'InvalidBucketName'],
+    ['GET', `/${Bucket}/%ff`, 400, 'InvalidURI'], ['GET', `/${Bucket}/%zz`, 400, 'InvalidURI'], ['GET', `/${Bucket}/a%00b`, 404, 'NoSuchKey'], ['POST', `/${Bucket}`, 412, 'PreconditionFailed'],
   ]) {
-    const response = await invoke(handler, method, path);
-    assert.equal(response.status, status, method + ' ' + path);
-    assert.match(response.text, new RegExp(code, 'u'));
+    const { status: actual, text } = path.includes('%zz') || path.includes('%ff') ? await s3.raw(method, path, { user: null }) : await s3.raw(method, path);
+    assert.equal(actual, status, `${method} ${path} ${text}`);
+    if (code) assert.equal(errorCode(text), code, `${method} ${path}`);
   }
-  const head = await invoke(handler, 'HEAD', '/my-bucket?tagging');
-  assert.equal(head.status, 501);
-  assert.equal(head.text, '');
 });
 
-test('finishes active requests and handles errors after response headers', async () => {
-  let release;
-  let entered;
-  const started = new Promise((resolve) => { entered = resolve; });
-  const blocked = new Promise((resolve) => { release = resolve; });
-  const reports = [];
-  const handler = createS3RequestHandler(options({
-    headBucket: async () => { entered(); await blocked; },
-  }, { onError: (error) => { reports.push(error); throw new Error('report failed'); } }));
-  const res = new Response();
-  handler(request('HEAD', '/my-bucket'), res);
-  await started;
-  let idle = false;
-  const idlePromise = handler.waitForIdle().then(() => { idle = true; });
-  await Promise.resolve();
-  assert.equal(idle, false);
-  release();
-  await idlePromise;
-  assert.equal(res.status, 200);
-  const failing = createS3RequestHandler(options({ headBucket: async () => { throw new Error('disk failure'); } },
-    { onError: (error) => { reports.push(error); throw new Error('report failed'); } }));
-  const error = await invoke(failing, 'HEAD', '/my-bucket', (req) => { req.complete = false; });
-  assert.equal(error.status, 500);
-  assert.equal(error.shouldKeepAlive, false);
-  assert.equal(reports.at(-1).message, 'disk failure');
-  for (const flag of ['headersSent', 'destroyed']) {
-    const result = await invoke(failing, 'HEAD', '/my-bucket', (_req, response) => { response[flag] = true; });
-    assert.equal(result.destroyed, true);
+test('finds the bucket in the host name', async () => {
+  const Bucket = await s3.bucket();
+  for (const suffix of ['s3.example.test', 'other.test', 'S3.Example.test:9000']) {
+    assert.equal((await s3.raw('PUT', '/dir/key', { host: `${Bucket}.${suffix}`, body: suffix })).status, 200, suffix);
+    assert.equal((await s3.get(Bucket, 'dir/key')).bytes.toString(), suffix);
   }
+  assert.equal((await s3.raw('GET', `/${Bucket}/dir/key`, { host: 's3.example.test' })).status, 200);
+  assert.match((await s3.raw('GET', '/?list-type=2', { host: `${Bucket}.s3.example.test` })).text, /<Key>dir\/key<\/Key>/u);
+});
+
+test('reports each finished request', async () => {
+  const Bucket = await s3.bucket();
+  await s3.raw('PUT', `/${Bucket}/a`, { body: 'four', headers: { 'user-agent': 'tester', referer: 'here', 'x-forwarded-for': '203.0.113.9, 10.0.0.1', 'x-forwarded-proto': 'https' } });
+  const record = s3.records.at(-1);
+  assert.deepEqual(
+    [record.operation, record.method, record.target, record.status, record.completed, record.bytesReceived, record.objectSize, record.userAgent, record.referer, record.remoteAddress, record.bucket, record.key, record.accessKeyId, record.signatureVersion, record.authenticationType],
+    ['PutObject', 'PUT', `/${Bucket}/a`, 200, true, 4, 4, 'tester', 'here', '10.0.0.1', Bucket, 'a', 'OWNERKEY', 'AWS4-HMAC-SHA256', 'REST-HEADER']);
+  assert.ok(record.durationMs >= record.turnaroundMs && record.turnaroundMs > 0 && record.principal.type === 'root');
+  assert.deepEqual(s3.events.at(-1).name + s3.events.at(-1).key, 'ObjectCreated:Puta');
+  await s3.raw('GET', `/${Bucket}/a?X-Amz-Security-Token=secret&prefix=1`);
+  assert.match(s3.records.at(-1).target, /X-Amz-Security-Token=REDACTED&prefix=1$/u);
+});
+
+test('a client that asks first learns of a refusal before it sends the body', async () => {
+  const Bucket = await s3.bucket();
+  const send = (user, body = 'x'.repeat(1000)) => new Promise((resolve, reject) => {
+    const path = `/${Bucket}/a`;
+    const { headers } = sign({ method: 'PUT', path, headers: { host: `127.0.0.1:${s3.port}`, expect: '100-continue' }, credentials: users[user], body });
+    const request = httpRequest({ port: s3.port, host: '127.0.0.1', method: 'PUT', path, headers: { ...headers, 'content-length': body.length } });
+    let continued = false;
+    request.on('continue', () => { continued = true; request.end(body); });
+    request.on('response', (response) => { response.resume(); response.on('end', () => { request.destroy(); resolve([response.statusCode, continued]); }); });
+    request.on('error', reject);
+    request.flushHeaders();
+  });
+  assert.deepEqual(await send('owner'), [200, true]);
+  assert.deepEqual(await send('nobody'), [403, false]);
+});
+
+test('reads the rest of a refused upload, so the connection can go on', async () => {
+  const Bucket = await s3.bucket();
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  let connections = 0;
+  const count = () => { connections += 1; };
+  s3.server.on('connection', count);
+  const send = (method, path, body, user) => new Promise((resolve, reject) => {
+    const { headers } = sign({ method, path, headers: { host: 'localhost' }, credentials: users[user], payloadHash: 'UNSIGNED-PAYLOAD' });
+    const request = httpRequest({ port: s3.port, host: '127.0.0.1', agent, method, path, headers: { ...headers, 'content-length': body.length } }, (response) => {
+      response.resume();
+      response.on('end', () => resolve([response.statusCode, connections]));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+  const body = Buffer.alloc(5 * mib);
+  assert.deepEqual(await send('PUT', `/${Bucket}/a`, body, 'nobody'), [403, 1]);
+  assert.deepEqual(await send('GET', `/${Bucket}`, '', 'owner'), [200, 1]);
+  assert.deepEqual(await send('PUT', `/${Bucket}/a`, body, 'owner'), [400, 1]);
+  assert.deepEqual(await send('GET', `/${Bucket}`, '', 'owner'), [200, 1]);
+  s3.server.off('connection', count);
+  agent.destroy();
+});
+
+test('limits the size of uploads', async () => {
+  const Bucket = await s3.bucket();
+  const large = await s3.raw('PUT', `/${Bucket}/a`, { body: Buffer.alloc(2 * mib + 1) });
+  assert.deepEqual([large.status, errorCode(large.text)], [400, 'EntityTooLarge']);
+  assert.equal((await s3.raw('PUT', `/${Bucket}/a`, { body: Buffer.alloc(2 * mib) })).status, 200);
+  // Without a length up front, the limit applies to what arrives.
+  const path = `/${Bucket}/b`;
+  const announce = signedHead('PUT', path, { 'transfer-encoding': 'chunked' }, { payloadHash: 'UNSIGNED-PAYLOAD' });
+  const chunk = Buffer.concat([Buffer.from((mib).toString(16) + '\r\n'), Buffer.alloc(mib), Buffer.from('\r\n')]);
+  assert.match(await exchange(announce + 'connection: close\r\n\r\n', chunk, chunk, chunk, '0\r\n\r\n'), /<Code>(?:EntityTooLarge|MissingContentLength)<\/Code>/u);
+  assert.deepEqual((await s3.run('ListObjectsV2', { Bucket })).Contents.map(({ Key }) => Key), ['a']);
+});
+
+test('accepts bodies in signed and unsigned chunks', async () => {
+  const started = performance.now();
+  const Bucket = await s3.bucket();
+  const send = async (key, body, headers, payloadHash, options) => {
+    const path = `/${Bucket}/${key}`;
+    const size = body.reduce((total, item) => total + item.length, 0);
+    const signed = sign({ method: 'PUT', path, headers: { host: 'localhost', 'content-encoding': 'aws-chunked', 'x-amz-decoded-content-length': size, ...headers }, credentials: users.owner, payloadHash });
+    const encoded = chunked(body, { ...(payloadHash.startsWith('STREAMING-UNSIGNED') ? {} : { signed }), ...options });
+    return exchange(`PUT ${path} HTTP/1.1\r\n${Object.entries({ ...signed.headers, 'content-length': encoded.length, connection: 'close' }).map(([name, value]) => `${name}: ${value}\r\n`).join('')}\r\n`, encoded);
+  };
+  const body = [Buffer.alloc(8192, 1), Buffer.alloc(100, 2)];
+  const checksum = createHash('sha256').update(Buffer.concat(body)).digest('base64');
+  const trailers = { 'x-amz-checksum-sha256': checksum };
+  assert.match(await send('signed', body, {}, 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD'), /^HTTP\/1\.1 200/u);
+  assert.match(await send('trailer', body, { 'x-amz-trailer': 'x-amz-checksum-sha256' }, 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER', { trailers }), /^HTTP\/1\.1 200/u);
+  assert.match(await send('unsigned', body, { 'x-amz-trailer': 'x-amz-checksum-sha256' }, 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', { trailers }), /^HTTP\/1\.1 200/u);
+  for (const key of ['signed', 'trailer', 'unsigned']) {
+    const stored = await s3.get(Bucket, key);
+    assert.ok(stored.bytes.equals(Buffer.concat(body)), key);
+    assert.equal(stored.ContentEncoding, undefined);
+  }
+  assert.match(await send('bad', body, {}, 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD', { corrupt: 1 }), /SignatureDoesNotMatch/u);
+  assert.match(await send('bad', body, { 'x-amz-trailer': 'x-amz-checksum-sha256' }, 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER', { trailers, corrupt: 'trailer' }), /SignatureDoesNotMatch/u);
+  assert.match(await send('bad', body, { 'x-amz-trailer': 'x-amz-checksum-sha256' }, 'STREAMING-UNSIGNED-PAYLOAD-TRAILER', { trailers: { 'x-amz-checksum-sha256': createHash('sha256').digest('base64') } }), /BadDigest/u);
+  assert.equal((await s3.raw('GET', `/${Bucket}/bad`)).status, 404);
+  assert.ok(performance.now() - started < 4000, 'a refused upload has to end its connection right away');
+});
+
+test('an upload that breaks off leaves nothing behind', async () => {
+  const Bucket = await s3.bucket();
+  const socket = connect(s3.port, '127.0.0.1');
+  socket.on('error', () => {});
+  socket.write(signedHead('PUT', `/${Bucket}/broken`, {}, { payloadHash: 'UNSIGNED-PAYLOAD' }) + `content-length: ${2 * mib}\r\n\r\n`);
+  socket.write(Buffer.alloc(mib));
+  await new Promise((resolve) => { setTimeout(resolve, 100); });
+  socket.destroy();
+  await eventually(() => {
+    const record = s3.records.findLast(({ key }) => key === 'broken');
+    assert.deepEqual([record?.completed, record?.errorCode], [false, 'RequestTimeout']);
+  });
+  assert.equal((await s3.raw('GET', `/${Bucket}/broken`)).status, 404);
+  await eventually(async () => assert.deepEqual((await s3.store.verify()).orphans, []));
+});
+
+test('a download that breaks off is no error', async () => {
+  const Bucket = await s3.bucket();
+  await s3.raw('PUT', `/${Bucket}/big`, { body: Buffer.alloc(2 * mib) });
+  const socket = connect(s3.port, '127.0.0.1');
+  socket.on('error', () => {});
+  socket.write(Array(8).fill(signedHead('GET', `/${Bucket}/big`) + '\r\n').join(''));
+  await once(socket, 'data');
+  socket.destroy();
+  await eventually(() => assert.equal(s3.records.findLast(({ key }) => key === 'big').completed, false));
+});
+
+test('refuses what is not HTTP', async () => {
+  for (const [text, status, code] of [
+    ['nonsense\r\n\r\n', 400, 'BadRequest'], ['GET / HTTP/1.1\r\nhost: x\r\nbad header\r\n\r\n', 400, 'BadRequest'],
+    [`GET / HTTP/1.1\r\nhost: x\r\nx-long: ${'x'.repeat(70_000)}\r\n\r\n`, 400, 'RequestHeaderSectionTooLarge'],
+    ['PUT /b/a HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n', 400, 'BadRequest'],
+  ]) {
+    const answer = await exchange(text);
+    assert.ok(answer.startsWith(`HTTP/1.1 ${status} `), answer);
+    assert.equal(errorCode(answer), code);
+  }
+});
+
+test('requests in a pipeline are answered in order', async () => {
+  const Bucket = await s3.bucket();
+  await s3.put(Bucket, 'a', 'first');
+  await s3.put(Bucket, 'b', 'second');
+  const text = await exchange(['a', 'b', 'a'].map((key) => signedHead('GET', `/${Bucket}/${key}`) + '\r\n').join('') + signedHead('HEAD', `/${Bucket}`) + 'connection: close\r\n\r\n');
+  assert.deepEqual(text.match(/first|second/gu), ['first', 'second', 'first']);
+});
+
+test('requester pays only applies to others', async () => {
+  const Bucket = await s3.bucket();
+  await s3.put(Bucket, 'a', 'x', { ACL: 'public-read' });
+  await s3.run('PutBucketRequestPayment', { Bucket, RequestPaymentConfiguration: { Payer: 'Requester' } });
+  await s3.get(Bucket, 'a');
+  assert.equal((await s3.raw('GET', `/${Bucket}/a`, { user: 'other' })).status, 403);
+  assert.equal((await s3.raw('GET', `/${Bucket}/a`, { user: null })).status, 403);
+  assert.equal((await s3.get(Bucket, 'a', { RequestPayer: 'requester' }, 'other')).RequestCharged, 'requester');
+});
+
+test('failures of the store and of callbacks do not reach the client', async (t) => {
+  const seen = [];
+  const boom = () => { throw new Error('callback failed'); };
+  const own = await startServer({ onError: (error) => { seen.push(error.message); boom(); }, onRequest: boom, onEvent: boom });
+  t.after(() => own.stop());
+  const Bucket = await own.bucket();
+  await own.put(Bucket, 'a');
+  const { getObject } = own.store;
+  own.store.getObject = own.store.openObject = async () => { throw new Error('disk /secret/path failed'); };
+  const failed = await own.raw('GET', `/${Bucket}/a`);
+  assert.deepEqual([failed.status, errorCode(failed.text), failed.text.includes('secret')], [500, 'InternalError', false]);
+  assert.ok(seen.includes('disk /secret/path failed') && seen.includes('callback failed'));
+  own.store.getObject = getObject;
+  assert.equal((await own.raw('GET', '/')).status, 200);
+});
+
+test('a handler can run in any server and waits for its requests', async (t) => {
+  const store = await FileObjectStore.open({ directory: s3.directory + '/handler' });
+  t.after(() => store.close());
+  assert.throws(() => createS3RequestHandler({ store, region: 'INVALID', resolveCredential: () => undefined }), /region/u);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const handler = createS3RequestHandler({
+    store, region: 'us-east-1', resolveCredential: () => users.owner, authorize: async () => { entered.resolve(); await release.promise; return true; },
+  });
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await handler.waitForIdle();
+  const { headers } = sign({ method: 'GET', path: '/', headers: { host: 'localhost' }, credentials: users.owner });
+  const answer = new Promise((resolve) => { httpRequest({ port: server.address().port, host: '127.0.0.1', headers }, (response) => { response.resume(); resolve(response.statusCode); }).end(); });
+  await entered.promise;
+  let idle = false;
+  const waiting = handler.waitForIdle().then(() => { idle = true; });
+  await new Promise(setImmediate);
+  assert.equal(idle, false);
+  release.resolve();
+  await waiting;
+  assert.equal(await answer, 200);
+  server.closeAllConnections();
+  server.close();
 });

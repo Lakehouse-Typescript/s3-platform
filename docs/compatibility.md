@@ -1,0 +1,76 @@
+# S3 compatibility
+
+What the server supports, how that was checked, and where it knowingly differs from AWS.
+
+## Operations
+
+| Area | Supported | Not supported |
+| --- | --- | --- |
+| Buckets | Create, head, delete, list with paging, location, tags | |
+| Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Select, torrent |
+| Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
+| Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
+| Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
+| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, MD5, trailers, signed and unsigned chunks | |
+| Versioning | Versions, delete markers, suspension | MFA delete |
+| Object Lock | Governance, compliance, legal hold, bucket defaults | |
+| Encryption | SSE-S3, SSE-KMS with local keys, SSE-C, bucket defaults | Two layers for `aws:kms:dsse`. It is accepted, but data is encrypted once |
+| Access | Signature V4 and V2, presigned URLs, bucket and IAM policies, ACLs, ownership controls, public access block, several accounts | IAM API |
+| Temporary credentials | AssumeRole, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs | SAML and web identities, session tags, MFA. Requests that ask for them are refused |
+| Lifecycle | Expiration, transitions between storage classes, noncurrent versions, abandoned uploads, restore | |
+| Bucket settings | CORS, static websites, logging, notifications to webhooks, request payment | Replication, inventory, analytics, metrics, intelligent tiering, acceleration |
+
+Storage classes are labels here. A transition changes the class of an object and what a client may do with it, but all data stays in the same directory.
+
+## Ceph s3-tests
+
+The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough public test of S3 servers. Its file `test_s3.py` gives 1,278 passed, 134 failed and 89 skipped tests. Each failure was looked at one by one. In all of them, the test and the behaviour that AWS documents disagree, the test uses something only Ceph has, or the feature is listed as not supported above.
+
+| Tests | Number | Why they fail |
+| --- | --- | --- |
+| Bucket logging | 39 | Ceph's own logging extension, or policies and error codes that AWS does not have |
+| `copy_part_enc` with a customer key and 8 MiB | 36 | Demands the key on completion although no checksum algorithm was chosen |
+| `lifecycle_transition_encrypted` to a warmer class | 12 | AWS refuses transitions to STANDARD, and from ONEZONE_IA to STANDARD_IA |
+| `lifecycle_expiration_*` with several conditions | 6 | AWS refuses several conditions outside `And` |
+| Usage, unordered listings, tenants, anonymous ListBuckets | 8 | Only in Ceph |
+| `*_get_part` | 5 | AWS answers 416 InvalidPartNumber, the tests want 400 InvalidPart |
+| `delete_object*_if_match` | 3 | AWS answers 404 for a missing object, the tests want 204 |
+| `object_raw_*` with a wrong expiry | 3 | AWS answers 400 AuthorizationQueryParametersError, the tests want 403 |
+| `put_excess_tags`, `sse_kms_no_key`, `encryption_sse_c_other_key`, `object_checksum_*` | 6 | Other error codes than those of AWS, or an error where AWS uses its default key |
+| `bucket_policy_*` | 3 | A policy that AWS refuses, a request without the tags it should send, and a denial that the owner is not subject to |
+| `bucket_recreate_*_acl`, `bucket_listv2_continuationtoken_empty` | 3 | Creating a bucket that you own succeeds in us-east-1, and AWS refuses an empty token |
+| `delete_marker_*` | 2 | Expect `x-amz-delete-marker: false`, a header that AWS only sends when it is true |
+| `object_set_get_unicode_metadata`, `object_read_unreadable`, `bucket_list_prefix_unreadable` | 3 | The client library decodes the answer differently, or the key is valid after all |
+| `post_object_tags_anonymous_request` | 1 | Would let anonymous visitors set tags |
+| `get_object_torrent` | 1 | Not supported |
+| `list_buckets_paginated`, `atomic_*` | 3 | Pass alone on an empty server and over HTTPS. The suite runs them in parallel with others and over HTTP |
+
+In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed tests, where the client library repairs the header that the test had broken. `test_iam.py` and `test_sts.py` create users and roles with the IAM API, which this server does not have.
+
+## Clients
+
+These were run against the server over HTTP and over HTTPS, with transfers in both directions compared byte by byte.
+
+| Client | Checked with |
+| --- | --- |
+| AWS CLI 1.46, boto3 1.45 | `sync`, `cp`, `mv`, streams, presigned URLs, multipart, attributes, paging, `sts assume-role` |
+| AWS SDK for JavaScript v3 | The test suite of this repository |
+| rclone, s5cmd, s3cmd 2.4 | Copy, sync, check, server side copy, purge |
+| MinIO `mc`, minio-py | Mirror, versions, undo, retention, legal hold, lifecycle, tags, compose |
+| Credentials per table of iceberg-typescript | Assumes a role with a policy for one table, then reads and writes with it |
+| Delta Lake (delta-rs 1.7) | 40 concurrent commits with conditional writes, compaction |
+| PyIceberg 0.12, PyArrow 27, DuckDB 2.0, obstore 0.12, s3fs | Tables and partitioned Parquet, conditional writes, ranges |
+
+- `s3cmd cp` and `s3cmd modify` set an ACL after each copy. Buckets with default settings refuse that, like at AWS. Use `--acl-private`.
+- rclone with `provider = AWS` cannot upload over plain HTTP, because its SDK needs HTTPS for streams. `provider = Other` works with both.
+
+## Differences from AWS
+
+- Bucket names are unique per server, and creating a bucket that you own already succeeds, as in us-east-1.
+- `If-None-Match` on a write also accepts entity tags. AWS accepts only `*`.
+- DeleteObjects works without `Content-MD5` or a checksum.
+- Lifecycle rules move small objects to other classes too, unless the configuration asks for `all_storage_classes_128K`. AWS has not done that by default since September 2024.
+- Metadata outside ASCII comes back as the UTF-8 bytes that were sent, not in the encoding of RFC 2047.
+- Notifications go to webhooks in place of SQS, SNS and Lambda. The JSON is the same.
+- The root of an account may assume roles. AWS allows that only to users and other roles.
+- GetSessionToken allows sessions of up to 36 hours to the root of an account too, not just one hour.

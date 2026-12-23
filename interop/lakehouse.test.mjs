@@ -3,16 +3,18 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { CreateBucketCommand, S3Client } from '@aws-sdk/client-s3';
-import { createS3Server, FileObjectStore } from '../dist/index.js';
+import { CreateBucketCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { createS3Server, createStaticAuthenticator, FileObjectStore } from '../dist/index.js';
 
 const root = resolve(process.env.S3_PLATFORM_LAKEHOUSE_ROOT ?? fileURLToPath(new URL('../../', import.meta.url)));
 const load = (path) => import(pathToFileURL(join(root, path)).href);
 const credentials = { accessKeyId: 'LAKEHOUSE', secretAccessKey: 'lakehouse-test-secret' };
 const region = 'us-east-1';
+const account = '111111111111';
+const roleArn = `arn:aws:iam::${account}:role/tables`;
 let directory;
 let store;
 let server;
@@ -23,8 +25,11 @@ const errors = [];
 before(async () => {
   directory = await mkdtemp(join(tmpdir(), 's3-platform-lakehouse-'));
   store = await FileObjectStore.open({ directory, onError: (error) => errors.push(error) });
-  server = createS3Server({ store, region, resolveCredential: (id) => id === credentials.accessKeyId ? credentials : undefined,
-    authorize: () => true, onError: (error) => errors.push(error) });
+  const authenticator = createStaticAuthenticator({
+    accounts: [{ id: account }], keys: [{ ...credentials, account }],
+    roles: [{ name: 'tables', account, grants: [{ bucket: 'lakehouse', actions: ['*'] }] }],
+  });
+  server = createS3Server({ store, region, ...authenticator, onError: (error) => errors.push(error) });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   endpoint = `http://127.0.0.1:${server.address().port}`;
@@ -38,6 +43,38 @@ after(async () => {
   await store?.close();
   if (directory) await rm(directory, { recursive: true, force: true });
   assert.deepEqual(errors, []);
+});
+
+test('Iceberg hands out credentials that reach one table', async () => {
+  const { createS3StorageCredentialVendor } = await load('iceberg-typescript/dist/entrypoints/server.js');
+  const files = ['s3://lakehouse/vended/one/data', 's3://lakehouse/vended/two/data'];
+  for (const file of files) await client.send(new PutObjectCommand({ Bucket: 'lakehouse', Key: file.slice(15), Body: 'rows' }));
+  process.env.AWS_ACCESS_KEY_ID = credentials.accessKeyId;
+  process.env.AWS_SECRET_ACCESS_KEY = credentials.secretAccessKey;
+  const vend = createS3StorageCredentialVendor({ roleArn, region, endpoint });
+  try {
+    const context = (access) => ({
+      request: new Request('http://catalog.test/', { headers: { 'x-iceberg-access-delegation': 'vended-credentials' } }),
+      identifier: { namespace: ['vended'], name: 'one' }, metadata: { location: 's3://lakehouse/vended/one', properties: {} }, access,
+    });
+    for (const access of ['read-only', 'read-write']) {
+      const [{ prefix, config }] = await vend(context(access));
+      assert.match(prefix, /^s3:\/\/lakehouse\/vended\/one/u);
+      const table = new S3Client({ endpoint, region, forcePathStyle: true, credentials: {
+        accessKeyId: config['s3.access-key-id'], secretAccessKey: config['s3.secret-access-key'], sessionToken: config['s3.session-token'],
+      } });
+      const get = (Key) => table.send(new GetObjectCommand({ Bucket: 'lakehouse', Key })).then(({ Body }) => Body.transformToString());
+      assert.equal(await get('vended/one/data'), 'rows');
+      await assert.rejects(get('vended/two/data'), { name: 'AccessDenied' });
+      const write = table.send(new PutObjectCommand({ Bucket: 'lakehouse', Key: 'vended/one/more', Body: 'x' }));
+      await (access === 'read-write' ? write : assert.rejects(write, { name: 'AccessDenied' }));
+      table.destroy();
+    }
+  } finally {
+    vend.close();
+    delete process.env.AWS_ACCESS_KEY_ID;
+    delete process.env.AWS_SECRET_ACCESS_KEY;
+  }
 });
 
 test('Iceberg file IO creates immutable files and streams multipart writes', async () => {
@@ -66,7 +103,7 @@ test('Iceberg file IO creates immutable files and streams multipart writes', asy
 
 test('Iceberg catalog creates, appends and scans Parquet tables in object storage', async () => {
   const { createS3FileIO } = await load('iceberg-typescript/dist/entrypoints/s3.js');
-  const { RestCatalog } = await load('iceberg-typescript/dist/catalog/rest/catalog.js');
+  const { RestCatalog } = await load('iceberg-typescript/dist/entrypoints/rest.js');
   const { bearerToken, createSQLiteCatalogServer } = await load('iceberg-catalog/dist/index.js');
   const token = 'lakehouse-catalog-token-0123456789abcdef';
   const io = createS3FileIO({ endpoint, region, credentials, pathStyle: true, multipart: true });
@@ -110,7 +147,7 @@ test('Lance writes, appends and scans a dataset through S3', async () => {
   const { createLanceDataset, appendLanceDataset, LanceDataset } = await load('lance-typescript/dist/index.js');
   const require = createRequire(join(root, 'lance-typescript/package.json'));
   const { S3Client: LanceS3Client } = require('@aws-sdk/client-s3');
-  const { Int32, tableFromArrays, vectorFromArray } = await load('lance-typescript/node_modules/apache-arrow/Arrow.node.mjs');
+  const { Int32, tableFromArrays, vectorFromArray } = await import(pathToFileURL(join(dirname(require.resolve('apache-arrow')), 'Arrow.node.mjs')).href);
   const lanceClient = new LanceS3Client({ endpoint, region, credentials, forcePathStyle: true });
   const storage = new S3LanceStorage({ client: lanceClient, bucket: 'lakehouse', prefix: 'lance' });
   const table = (ids) => tableFromArrays({ id: vectorFromArray(ids, new Int32()) });

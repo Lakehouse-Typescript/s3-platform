@@ -1,0 +1,92 @@
+/** Wildcard patterns of IAM policies: * for any run of characters, ? for one, and ${variables}. */
+
+const any = Symbol('*');
+const one = Symbol('?');
+interface Variable { readonly name: string; readonly fallback?: string }
+type Token = string | typeof any | typeof one | Variable;
+
+export type VariableResolver = (name: string) => string | undefined;
+
+export interface Pattern {
+  readonly source: string;
+  readonly tokens: readonly Token[];
+  readonly hasVariables: boolean;
+}
+
+const variable = /^\$\{([^{}]*)\}/u;
+
+/** Text from a variable is always literal, so a tag value of "*" does not become a wildcard. */
+export function compilePattern(source: string, options: { readonly variables?: boolean; readonly wildcards?: boolean } = {}): Pattern {
+  const { variables = false, wildcards = true } = options;
+  const tokens: Token[] = [];
+  let hasVariables = false;
+  for (let index = 0; index < source.length;) {
+    const match = variables && source[index] === '$' ? variable.exec(source.slice(index)) : null;
+    if (match) {
+      index += match[0].length;
+      const text = match[1]!;
+      if (text === '*' || text === '?' || text === '$') { tokens.push(text); continue; }
+      const parts = /^([^,]*?)\s*(?:,\s*'([^']*)'\s*)?$/u.exec(text);
+      hasVariables = true;
+      tokens.push({ name: (parts?.[1] ?? text).trim(), ...(parts?.[2] === undefined ? {} : { fallback: parts[2] }) });
+      continue;
+    }
+    const character = source[index++]!;
+    if (wildcards && character === '*') { if (tokens.at(-1) !== any) tokens.push(any); }
+    else tokens.push(wildcards && character === '?' ? one : character);
+  }
+  return { source, tokens, hasVariables };
+}
+
+function resolved(pattern: Pattern, resolve: VariableResolver | undefined): readonly Token[] | undefined {
+  if (!pattern.hasVariables) return pattern.tokens;
+  const result: Token[] = [];
+  for (const token of pattern.tokens) {
+    if (typeof token !== 'object') { result.push(token); continue; }
+    const value = resolve?.(token.name) ?? token.fallback;
+    // A pattern with an unknown variable matches nothing.
+    if (value === undefined) return;
+    result.push(...value.split(''));
+  }
+  return result;
+}
+
+/** Matches in linear time for ordinary patterns and never backtracks further than the latest wildcard. */
+export function matchesPattern(pattern: Pattern, value: string, resolve?: VariableResolver): boolean {
+  const tokens = resolved(pattern, resolve);
+  if (!tokens) return false;
+  let token = 0;
+  let index = 0;
+  let star = -1;
+  let restart = 0;
+  while (index < value.length) {
+    const current = tokens[token];
+    if (current === any) { star = token++; restart = index; }
+    else if (current === one || current === value[index]) { token++; index++; }
+    else if (star >= 0) { token = star + 1; index = ++restart; }
+    else return false;
+  }
+  while (tokens[token] === any) token++;
+  return token === tokens.length;
+}
+
+/** The pattern as plain text, or undefined when a variable has no value. Wildcards stay as they are written. */
+export function expandPattern(pattern: Pattern, resolve?: VariableResolver): string | undefined {
+  if (!pattern.hasVariables && !pattern.source.includes('${')) return pattern.source;
+  return resolved(pattern, resolve)?.map((token) => token === any ? '*' : token === one ? '?' : token as string).join('');
+}
+
+/** Whether some string could match both patterns, used to find actions that no resource in a statement supports. */
+export function overlaps(left: string, right: string): boolean {
+  const seen = new Set<number>();
+  const visit = (a: number, b: number): boolean => {
+    const id = a * (right.length + 1) + b;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    if (a === left.length && b === right.length) return true;
+    if (left[a] === '*') return visit(a + 1, b) || b < right.length && visit(a, b + 1);
+    if (right[b] === '*') return visit(a, b + 1) || a < left.length && visit(a + 1, b);
+    return a < left.length && b < right.length && (left[a] === right[b] || left[a] === '?' || right[b] === '?') && visit(a + 1, b + 1);
+  };
+  return visit(0, 0);
+}

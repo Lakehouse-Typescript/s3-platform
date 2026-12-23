@@ -1,0 +1,168 @@
+import { readFile, stat } from 'node:fs/promises';
+import { parseArgs, type ParseArgsConfig } from 'node:util';
+import { LocalKeyProvider } from '../crypto/key-provider.js';
+import type { S3ServerOptions } from '../http/options.js';
+import type { EventTarget } from '../services/events.js';
+import { createStaticAuthenticator, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
+
+export const usage = `Usage
+  s3-platform serve [options]     Run the server
+  s3-platform verify [options]    Read every object and check it against its checksum
+  s3-platform generate-key        Print a new encryption keys file
+
+Storage
+  --data-dir <path>               Storage directory (default ./data)
+
+Network
+  --host <address>                Listen address (default 127.0.0.1)
+  --port <number>                 Listen port (default 9000)
+  --tls-cert <path>               TLS certificate
+  --tls-key <path>                TLS private key
+  --virtual-host-suffix <name>    Host suffix for bucket hosts, such as s3.example.com. Repeatable
+  --website-host-suffix <name>    Host suffix that serves static websites. Repeatable
+  --trust-proxy                   Take client address and protocol from X-Forwarded headers
+  --workers <number>              Processes that answer requests (default 1). More of them
+                                  use more cores. Start with half the number of cores
+
+Access
+  --region <name>                 Signing region (default us-east-1)
+  --credentials-file <path>       JSON file with access keys, or with accounts, keys and roles
+  --encryption-keys-file <path>   JSON file that maps key IDs to 32 byte keys in base64
+  --bucket-defaults <mode>        secure (default) blocks public access and turns off
+                                  access control lists on new buckets. legacy does not
+  --signature-v2 <mode>           links (default) accepts AWS Signature Version 2 in presigned
+                                  URLs and upload forms, all also in headers, none nowhere
+  --allow-insecure-customer-keys  Accept customer encryption keys without TLS
+
+Services
+  --event-targets-file <path>     JSON file that maps ARNs to webhooks for bucket notifications
+  --lifecycle-interval <seconds>  Time between lifecycle runs (default 3600)
+  --lifecycle-day <seconds>       Shorten a lifecycle day, to test rules
+  --access-log-interval <seconds> Time between deliveries of bucket access logs (default 300)
+  --admin-port <number>           Serve /health and /metrics on this port of the listen address
+  --request-log                   Write every request to standard output as a line of JSON
+
+  --help                          Show this help
+  --version                       Show the package version
+
+Without a credentials file, set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY.
+Every option can also come from the environment: --data-dir from S3_DATA_DIR,
+--trust-proxy from S3_TRUST_PROXY=true, and so on. Options win over the environment.
+`;
+
+const optionTypes = {
+  'data-dir': { type: 'string' }, host: { type: 'string' }, port: { type: 'string' }, 'tls-cert': { type: 'string' }, 'tls-key': { type: 'string' },
+  'virtual-host-suffix': { type: 'string', multiple: true }, 'website-host-suffix': { type: 'string', multiple: true }, 'trust-proxy': { type: 'boolean' },
+  region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
+  'signature-v2': { type: 'string' }, 'allow-insecure-customer-keys': { type: 'boolean' },
+  'event-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
+  'admin-port': { type: 'string' }, workers: { type: 'string' }, 'request-log': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+} as const satisfies NonNullable<ParseArgsConfig['options']>;
+
+type OptionName = keyof typeof optionTypes;
+
+/** Reads options from the command line, and the ones that are missing there from the environment. */
+export class CommandOptions {
+  private readonly values: Partial<Record<OptionName, string | boolean | string[]>>;
+  readonly help: boolean;
+
+  constructor(args: readonly string[], private readonly environment: NodeJS.ProcessEnv) {
+    this.values = parseArgs({ args: [...args], strict: true, allowPositionals: false, options: optionTypes }).values;
+    this.help = this.values.help === true;
+  }
+
+  private variable(name: OptionName): string | undefined {
+    return this.environment['S3_' + name.toUpperCase().replaceAll('-', '_')] || undefined;
+  }
+
+  text(name: OptionName): string | undefined { return this.values[name] as string | undefined ?? this.variable(name); }
+
+  list(name: OptionName): string[] {
+    return this.values[name] as string[] | undefined ?? this.variable(name)?.split(',').map((value) => value.trim()).filter(Boolean) ?? [];
+  }
+
+  number(name: OptionName, minimum: number, maximum: number): number | undefined {
+    const value = this.text(name);
+    if (value === undefined) return;
+    if (!/^\d+(?:\.\d+)?$/u.test(value) || Number(value) < minimum || Number(value) > maximum) throw new Error(`--${name} must be between ${minimum} and ${maximum}`);
+    return Number(value);
+  }
+
+  flag(name: OptionName): boolean {
+    if (this.values[name] !== undefined) return this.values[name] === true;
+    const value = this.variable(name)?.toLowerCase();
+    if (value === undefined || value === 'false' || value === '0') return false;
+    if (value === 'true' || value === '1') return true;
+    throw new Error(`S3_${name.toUpperCase().replaceAll('-', '_')} must be true or false`);
+  }
+}
+
+/** Reads a JSON file that holds secrets. Other users of the machine must not be able to read it. */
+async function privateJson(path: string, name: string, shape: string): Promise<unknown> {
+  const details = await stat(path);
+  if (!details.isFile() || process.platform !== 'win32' && (details.mode & 0o077) !== 0) {
+    throw new Error(`The ${name} file must be a private regular file. Run chmod 600 ${path}`);
+  }
+  try { return JSON.parse(await readFile(path, 'utf8')); } catch { throw new Error(`The ${name} file must contain ${shape}`); }
+}
+
+export async function loadAuthenticator(options: CommandOptions, environment: NodeJS.ProcessEnv): Promise<StaticAuthenticator> {
+  const path = options.text('credentials-file');
+  if (path) {
+    const expected = 'a JSON array of keys, or an object with keys and accounts';
+    const value = await privateJson(path, 'credentials', expected);
+    const shape = value as { readonly keys?: unknown } | null;
+    if (!Array.isArray(value) && !Array.isArray(shape?.keys)) throw new Error('The credentials file must contain ' + expected);
+    return createStaticAuthenticator(value as readonly StaticAccessKey[] | StaticConfiguration);
+  }
+  const { S3_ACCESS_KEY_ID: accessKeyId, S3_SECRET_ACCESS_KEY: secretAccessKey } = environment;
+  if (!accessKeyId || !secretAccessKey) throw new Error('Configure a credentials file or set the access key environment variables');
+  return createStaticAuthenticator([{ accessKeyId, secretAccessKey }]);
+}
+
+export interface Listener {
+  readonly host: string;
+  readonly port: number;
+  readonly tls?: { readonly cert: Buffer; readonly key: Buffer };
+}
+
+export async function loadListener(options: CommandOptions): Promise<Listener> {
+  const port = options.text('port') ?? '9000';
+  if (!/^\d+$/u.test(port) || Number(port) > 65_535) throw new Error('Invalid listen port');
+  const [cert, key] = [options.text('tls-cert'), options.text('tls-key')];
+  if (Boolean(cert) !== Boolean(key)) throw new Error('Provide both TLS certificate and key');
+  return {
+    host: options.text('host') ?? '127.0.0.1', port: Number(port),
+    ...(cert && key ? { tls: { cert: await readFile(cert), key: await readFile(key) } } : {}),
+  };
+}
+
+export async function loadEventTargets(options: CommandOptions): Promise<Readonly<Record<string, EventTarget>> | undefined> {
+  const path = options.text('event-targets-file');
+  if (path === undefined) return;
+  const value = await privateJson(path, 'event targets', 'a JSON object');
+  const valid = typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    Object.values(value).every((target: unknown) => typeof (target as EventTarget | null)?.url === 'string');
+  if (!valid) throw new Error('The event targets file must map ARNs to objects with a url');
+  return value as Readonly<Record<string, EventTarget>>;
+}
+
+/** Everything the request handler needs apart from the store. */
+export async function loadServerOptions(options: CommandOptions, environment: NodeJS.ProcessEnv): Promise<Omit<S3ServerOptions, 'store'>> {
+  const region = options.text('region') ?? 'us-east-1';
+  if (!/^[a-z0-9-]+$/u.test(region)) throw new Error('Invalid S3 region');
+  const bucketDefaults = options.text('bucket-defaults') ?? 'secure';
+  if (bucketDefaults !== 'secure' && bucketDefaults !== 'legacy') throw new Error('Bucket defaults must be secure or legacy');
+  const signatureV2 = options.text('signature-v2') ?? 'links';
+  if (signatureV2 !== 'links' && signatureV2 !== 'all' && signatureV2 !== 'none') throw new Error('Signature V2 must be links, all or none');
+  const { accounts, defaultAccount, resolveCredential, sessions } = await loadAuthenticator(options, environment);
+  const keysPath = options.text('encryption-keys-file');
+  const keys = keysPath === undefined ? undefined : await privateJson(keysPath, 'encryption keys', 'a JSON object');
+  if (keys !== undefined && (typeof keys !== 'object' || keys === null || Array.isArray(keys))) throw new Error('The encryption keys file must contain a JSON object');
+  return {
+    region, accounts, defaultAccount, resolveCredential, sessions, bucketDefaults, virtualHostSuffix: options.list('virtual-host-suffix'),
+    websiteHostSuffix: options.list('website-host-suffix'), trustProxy: options.flag('trust-proxy'),
+    signatureV2, allowInsecureCustomerKeys: options.flag('allow-insecure-customer-keys'),
+    ...(keys ? { keyProvider: new LocalKeyProvider(keys as Record<string, string>) } : {}),
+  };
+}

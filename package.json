@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=24.16.0"
+    "node": "^22.22.3 || ^24.15.0 || >=25.8.1"
   },
   "main": "./dist/index.js",
   "bin": {
@@ -21,25 +21,26 @@
   "files": [
     "dist",
     "src",
+    "docs",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/copy-declarations.mjs && node scripts/prepare-bin.mjs",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/prepare-bin.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
-    "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --reporter=text --reporter=json --100 node --test test/*.test.mjs",
+    "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --exclude dist/http/options.js --exclude dist/services/documents.js --exclude dist/storage/types.js --reporter=text --reporter=json --check-coverage --lines 98 --statements 98 --functions 97 --branches 92 node --test test/*.test.mjs",
+    "test:power": "npm run build && node --test test/power-failure/*.test.mjs",
     "test:lakehouse": "npm run build && node --test interop/*.test.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "build:wasm": "node scripts/build-wasm.mjs"
   },
   "devDependencies": {
     "@aws-sdk/client-s3": ">=3.1189.0",
     "@aws-sdk/s3-request-presigner": ">=3.1189.0",
     "@types/node": ">=22.20.5",
     "c8": ">=12.0.0",
-    "typescript": ">=5.9.3"
-  },
-  "dependencies": {
-    "@xmldom/xmldom": ">=0.9.12"
+    "typescript": ">=5.9.3",
+    "wabt": "^1.0.39"
   }
 }

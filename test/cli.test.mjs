@@ -1,27 +1,33 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import {
-  CreateBucketCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client,
+  CreateBucketCommand, GetObjectCommand, ListObjectsV2Command, PutBucketLifecycleConfigurationCommand, PutBucketLoggingCommand,
+  PutBucketNotificationConfigurationCommand, PutBucketPolicyCommand, PutObjectCommand, S3Client,
 } from '@aws-sdk/client-s3';
+import { FileObjectStore, objectBody } from '../dist/index.js';
+import { eventually } from './support/server.mjs';
 
 const executable = new URL('../dist/bin.js', import.meta.url).pathname;
 const admin = { accessKeyId: 'ADMINKEY', secretAccessKey: 'admin-test-secret-1234' };
 const writer = { accessKeyId: 'WRITERKEY', secretAccessKey: 'writer-test-secret-1234' };
 const status = (code) => (error) => error.$metadata?.httpStatusCode === code;
 
-async function start(directory, credentialsFile) {
+async function start(directory, credentialsFile, options = []) {
   const child = spawn(process.execPath, [executable, 'serve', '--port', '0', '--data-dir', directory,
-    '--credentials-file', credentialsFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+    '--credentials-file', credentialsFile, ...options], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (data) => { stderr += data; });
   const lines = createInterface({ input: child.stdout });
+  const output = [];
+  lines.on('line', (line) => output.push(line));
   let timeout;
   try {
     const endpoint = await new Promise((resolve, reject) => {
@@ -34,7 +40,8 @@ async function start(directory, credentialsFile) {
       });
     });
     return {
-      endpoint,
+      endpoint, output, pid: child.pid, // Node.js 22 calls its SQLite module experimental.
+      get stderr() { return stderr.replace(/^\(node:\d+\) ExperimentalWarning: SQLite .*\n\(Use .*\n/gmu, ''); },
       async stop() {
         if (child.exitCode !== null || child.signalCode !== null) return;
         const exited = once(child, 'exit');
@@ -47,7 +54,7 @@ async function start(directory, credentialsFile) {
   } catch (error) {
     child.kill('SIGKILL');
     throw error;
-  } finally { clearTimeout(timeout); lines.close(); }
+  } finally { clearTimeout(timeout); }
 }
 
 test('CLI serves scoped keys and retains objects after a graceful restart', async (t) => {
@@ -116,4 +123,127 @@ test('CLI exits cleanly when startup configuration fails', async () => {
     await assert.rejects(exec(process.execPath, [...args, '--tls-cert', tls, '--tls-key', tls], { timeout: 5000 }),
       (error) => error.code === 1 && !error.killed);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('CLI runs every service', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-services-'));
+  const file = async (name, value) => {
+    const path = join(directory, name);
+    await writeFile(path, typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+    return path;
+  };
+  const events = [];
+  const hook = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; }).on('end', () => { events.push(...JSON.parse(body).Records); response.end(); });
+  }).listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  const exec = promisify(execFile);
+  const queue = 'arn:aws:sqs:us-east-1:111111111111:queue';
+  const running = await start(join(directory, 'data'), await file('keys.json', { accounts: [{ id: '111111111111', displayName: 'First' }], keys: [{ ...admin, account: '111111111111' }] }), [
+    '--admin-port', '0', '--request-log', '--lifecycle-interval', '0.1', '--lifecycle-day', '0.1', '--access-log-interval', '0.2',
+    '--event-targets-file', await file('targets.json', { [queue]: { url: `http://127.0.0.1:${hook.address().port}/` } }),
+    '--encryption-keys-file', await file('enc.json', (await exec(process.execPath, [executable, 'generate-key'])).stdout),
+  ]);
+  const client = new S3Client({ endpoint: running.endpoint, region: 'us-east-1', forcePathStyle: true, credentials: admin });
+  t.after(async () => { client.destroy(); hook.closeAllConnections(); hook.close(); await running.stop(); await rm(directory, { recursive: true, force: true }); });
+  const run = (Command, input) => client.send(new Command({ Bucket: 'services', ...input }));
+  await run(CreateBucketCommand);
+  await run(CreateBucketCommand, { Bucket: 'services-logs' });
+  await run(PutBucketNotificationConfigurationCommand, { NotificationConfiguration: { QueueConfigurations: [{ QueueArn: queue, Events: ['s3:ObjectCreated:*', 's3:LifecycleExpiration:*'] }] } });
+  await run(PutBucketPolicyCommand, { Bucket: 'services-logs', Policy: JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { Service: 'logging.s3.amazonaws.com' }, Action: 's3:PutObject', Resource: 'arn:aws:s3:::services-logs/*' }] }) });
+  await run(PutBucketLoggingCommand, { BucketLoggingStatus: { LoggingEnabled: { TargetBucket: 'services-logs', TargetPrefix: '' } } });
+  assert.equal((await run(PutObjectCommand, { Key: 'a', Body: 'x', ServerSideEncryption: 'AES256' })).ServerSideEncryption, 'AES256');
+  await run(PutBucketLifecycleConfigurationCommand, { LifecycleConfiguration: { Rules: [{ ID: 'x', Status: 'Enabled', Filter: { Prefix: '' }, Expiration: { Days: 1 } }] } });
+  await eventually(() => assert.deepEqual(events.map(({ eventName }) => eventName), ['ObjectCreated:Put', 'LifecycleExpiration:Delete']));
+  await eventually(async () => assert.ok((await run(ListObjectsV2Command, { Bucket: 'services-logs' })).KeyCount > 0));
+  const [, address] = /^Health and metrics on (http:\/\/\S+)$/u.exec(running.output[0]);
+  assert.equal(await (await fetch(address + '/health')).text(), 'ok\n');
+  assert.match(await (await fetch(address + '/metrics')).text(), /^s3_requests_total\{operation="PutObject",status="200"\} 1$/mu);
+  assert.equal((await fetch(address + '/other')).status, 404);
+  const logged = running.output.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)).find(({ operation }) => operation === 'PutObject');
+  assert.deepEqual([logged.key, logged.status, logged.principal], ['a', 200, 'arn:aws:iam::111111111111:root']);
+  assert.equal(running.stderr, '');
+});
+
+test('CLI shares the work between processes', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-workers-'));
+  const events = [];
+  const hook = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; }).on('end', () => { events.push(...JSON.parse(body).Records); response.end(); });
+  }).listen(0, '127.0.0.1');
+  await once(hook, 'listening');
+  const queue = 'arn:aws:sqs:us-east-1:111111111111:queue';
+  const [keys, targets] = [join(directory, 'keys.json'), join(directory, 'targets.json')];
+  await writeFile(keys, JSON.stringify([admin]), { mode: 0o600 });
+  await writeFile(targets, JSON.stringify({ [queue]: { url: `http://127.0.0.1:${hook.address().port}/` } }), { mode: 0o600 });
+  const running = await start(join(directory, 'data'), keys, ['--workers', '3', '--admin-port', '0', '--request-log', '--event-targets-file', targets]);
+  const client = new S3Client({ endpoint: running.endpoint, region: 'us-east-1', forcePathStyle: true, credentials: admin });
+  t.after(async () => { client.destroy(); hook.closeAllConnections(); hook.close(); await running.stop(); await rm(directory, { recursive: true, force: true }); });
+  const run = (Command, input) => client.send(new Command({ Bucket: 'workers', ...input }));
+  await run(CreateBucketCommand);
+  await run(PutBucketNotificationConfigurationCommand, { NotificationConfiguration: { QueueConfigurations: [{ QueueArn: queue, Events: ['s3:ObjectCreated:*'] }] } });
+  await Promise.all(Array.from({ length: 60 }, (_, index) => run(PutObjectCommand, { Key: String(index), Body: Buffer.alloc(index % 3 ? 1000 : 300_000, 'x') })));
+  assert.equal((await run(ListObjectsV2Command)).KeyCount, 60);
+  await eventually(() => assert.equal(events.length, 60));
+  const [, address] = /^Health and metrics on (http:\/\/\S+)$/u.exec(running.output[0]);
+  const health = async () => (await fetch(address + '/health')).status;
+  assert.equal(await health(), 200);
+  await eventually(async () => assert.match(await (await fetch(address + '/metrics')).text(), /^s3_requests_total\{operation="PutObject",status="200"\} 60$/mu));
+
+  // A worker that dies is replaced, and requests go on.
+  const children = async () => (await promisify(execFile)('ps', ['-o', 'pid=', '--ppid', String(running.pid)])).stdout.split('\n').map(Number).filter(Boolean);
+  const before = await children();
+  assert.ok(before.length >= 3);
+  process.kill(before[0], 'SIGKILL');
+  await eventually(async () => {
+    const now = await children();
+    assert.ok(!now.includes(before[0]) && now.length === before.length);
+    assert.equal(await health(), 200);
+  });
+  assert.match(running.stderr, /A worker stopped \(SIGKILL\), starting another one/u);
+  assert.equal((await run(ListObjectsV2Command)).KeyCount, 60);
+});
+
+test('CLI verifies a data directory', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-verify-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const data = join(directory, 'data');
+  const store = await FileObjectStore.open({ directory: data });
+  await store.createBucket({ name: 'verify', owner: 'owner' });
+  for (const key of ['good', 'bad']) await store.putObject({ bucket: 'verify', key, owner: 'owner', metadata: { userMetadata: {} } }, objectBody(Buffer.alloc(100_000, key)));
+  await store.close();
+  const verify = () => promisify(execFile)(process.execPath, [executable, 'verify', '--data-dir', data]);
+  assert.equal((await verify()).stdout, '2 object versions, 200000 bytes, 0 damaged, 0 orphan files\n');
+  for (const folder of await readdir(join(data, 'blobs'))) for (const name of await readdir(join(data, 'blobs', folder))) {
+    const path = join(data, 'blobs', folder, name);
+    if ((await readFile(path))[0] === 'b'.charCodeAt(0)) await truncate(path, 10);
+  }
+  await assert.rejects(verify(), (error) => error.code === 2 && /^damaged \{"bucket":"verify","key":"bad",/u.test(error.stdout) && /1 damaged/u.test(error.stdout));
+});
+
+test('CLI refuses configurations it cannot use', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 's3-platform-refused-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'file.json');
+  const run = async (args, extra = {}) => {
+    try { await promisify(execFile)(process.execPath, [executable, 'serve', '--data-dir', join(directory, 'data'), ...args], { timeout: 5000, env: { ...process.env, S3_ACCESS_KEY_ID: admin.accessKeyId, S3_SECRET_ACCESS_KEY: admin.secretAccessKey, ...extra } }); }
+    catch (error) { assert.equal(error.code, 1); return error.stderr; }
+    return assert.fail('The server started');
+  };
+  for (const [option, contents, message] of [
+    ['--event-targets-file', '[]', /must map ARNs/u], ['--event-targets-file', '{"arn:aws:sqs:us-east-1:1:x":{}}', /must map ARNs/u], ['--event-targets-file', '{', /JSON object/u],
+    ['--encryption-keys-file', '[]', /JSON object/u], ['--encryption-keys-file', '{"aws/s3":"short"}', /32 byte/iu],
+  ]) {
+    await writeFile(path, contents, { mode: 0o600 });
+    assert.match(await run([option, path]), message, contents);
+  }
+  assert.match(await run(['--bucket-defaults', 'open']), /secure or legacy/u);
+  assert.match(await run(['--lifecycle-interval', '0']), /must be between/u);
+  for (const workers of ['0', '1.5']) assert.match(await run(['--workers', workers]), /--workers must be/u);
+  const taken = createServer().listen(0, '127.0.0.1');
+  await once(taken, 'listening');
+  try { for (const workers of ['1', '2']) assert.match(await run(['--workers', workers, '--port', String(taken.address().port)]), /EADDRINUSE/u); } finally { taken.close(); }
+  assert.match(await run([], { S3_TRUST_PROXY: 'maybe' }), /S3_TRUST_PROXY must be true or false/u);
 });

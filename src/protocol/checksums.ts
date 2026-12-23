@@ -1,76 +1,65 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { crc32 as nativeCrc32 } from 'node:zlib';
+import { crcModule } from './crc-wasm.js';
 import { S3Error } from './errors.js';
 
+/** The checksums that S3 knows, and MD5. */
 export type ChecksumAlgorithm = 'crc32' | 'crc32c' | 'crc64nvme' | 'sha1' | 'sha256' | 'md5';
+/** Whether a checksum covers the whole object or the checksums of its parts. */
+export type ChecksumType = 'FULL_OBJECT' | 'COMPOSITE';
+/** Checksums in Base64, by algorithm. */
+export type Checksums = Readonly<Partial<Record<ChecksumAlgorithm, string>>>;
 
 export interface Checksum {
   update(bytes: Uint8Array): void;
   digest(): Buffer;
 }
 
-function crcTable(polynomial: number): Uint32Array {
-  const table = new Uint32Array(256);
-  for (let index = 0; index < table.length; index++) {
-    let value = index;
-    for (let bit = 0; bit < 8; bit++) {
-      value = (value >>> 1) ^ ((value & 1) ? polynomial : 0);
-    }
-    table[index] = value >>> 0;
-  }
-  return table;
+interface CrcKernels {
+  readonly memory: { readonly buffer: ArrayBuffer };
+  crc64(state: bigint, pointer: number, length: number): bigint;
+  crc32(table: number, state: number, pointer: number, length: number): number;
+  multiply(a: bigint, b: bigint, polynomial: bigint, one: bigint): bigint;
 }
 
-const crc32Table = crcTable(0xedb88320);
-const crc32cTable = crcTable(0x82f63b78);
+const windowStart = 65_536;
+const windowSize = 262_144;
+const crc32cTable = 49_152;
+// The type library for Node.js has no WebAssembly declarations, and this is all that is needed of them.
+const { WebAssembly } = globalThis as unknown as {
+  readonly WebAssembly: { Module: new (bytes: Uint8Array) => object; Instance: new (module: object) => { readonly exports: unknown } };
+};
+const kernels = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(crcModule, 'base64'))).exports as CrcKernels;
+const memory = new Uint8Array(kernels.memory.buffer, windowStart, windowSize);
 
-function crc64Table(): { high: Uint32Array; low: Uint32Array } {
-  const high = new Uint32Array(256);
-  const low = new Uint32Array(256);
-  for (let index = 0; index < 256; index++) {
-    let value = BigInt(index);
-    for (let bit = 0; bit < 8; bit++) {
-      value = (value >> 1n) ^ ((value & 1n) ? 0x9a6c9329ac4bc9b5n : 0n);
-    }
-    high[index] = Number(value >> 32n);
-    low[index] = Number(value & 0xffffffffn);
+function windows(bytes: Uint8Array, visit: (length: number) => void): void {
+  for (let offset = 0; offset < bytes.byteLength; offset += windowSize) {
+    const part = bytes.byteLength - offset <= windowSize && offset === 0 ? bytes : bytes.subarray(offset, offset + windowSize);
+    memory.set(part);
+    visit(part.byteLength);
   }
-  return { high, low };
 }
-
-const crc64 = crc64Table();
 
 export function createChecksum(algorithm: ChecksumAlgorithm): Checksum {
-  if (algorithm === 'crc32' || algorithm === 'crc32c') {
-    const table = algorithm === 'crc32' ? crc32Table : crc32cTable;
-    let value = 0xffffffff;
+  if (algorithm === 'crc32') {
+    let value = 0;
     return {
-      update(bytes) {
-        for (const byte of bytes) value = (value >>> 8) ^ table[(value ^ byte) & 0xff]!;
-      },
-      digest() {
-        const result = Buffer.allocUnsafe(4);
-        result.writeUInt32BE((value ^ 0xffffffff) >>> 0);
-        return result;
-      },
+      update(bytes) { value = nativeCrc32(bytes, value); },
+      digest() { return uint32(value); },
+    };
+  }
+  if (algorithm === 'crc32c') {
+    let value = -1;
+    return {
+      update(bytes) { windows(bytes, (length) => { value = kernels.crc32(crc32cTable, value, windowStart, length); }); },
+      digest() { return uint32(~value); },
     };
   }
   if (algorithm === 'crc64nvme') {
-    let high = 0xffffffff;
-    let low = 0xffffffff;
+    let value = -1n;
     return {
-      update(bytes) {
-        for (const byte of bytes) {
-          const index = (low ^ byte) & 0xff;
-          low = ((low >>> 8) | (high << 24)) ^ crc64.low[index]!;
-          high = (high >>> 8) ^ crc64.high[index]!;
-        }
-      },
-      digest() {
-        const result = Buffer.allocUnsafe(8);
-        result.writeUInt32BE((high ^ 0xffffffff) >>> 0, 0);
-        result.writeUInt32BE((low ^ 0xffffffff) >>> 0, 4);
-        return result;
-      },
+      update(bytes) { windows(bytes, (length) => { value = kernels.crc64(value, windowStart, length); }); },
+      digest() { return uint64(~value); },
     };
   }
   const hash = createHash(algorithm);
@@ -78,6 +67,64 @@ export function createChecksum(algorithm: ChecksumAlgorithm): Checksum {
     update(bytes) { hash.update(bytes); },
     digest() { return hash.digest(); },
   };
+}
+
+function uint32(value: number): Buffer {
+  const result = Buffer.allocUnsafe(4);
+  result.writeUInt32BE(value >>> 0);
+  return result;
+}
+
+function uint64(value: bigint): Buffer {
+  const result = Buffer.allocUnsafe(8);
+  result.writeBigUInt64BE(BigInt.asUintN(64, value));
+  return result;
+}
+
+const crcParameters = {
+  crc32: { bits: 32, polynomial: 0xedb88320n },
+  crc32c: { bits: 32, polynomial: 0x82f63b78n },
+  crc64nvme: { bits: 64, polynomial: 0x9a6c9329ac4bc9b5n },
+} as const;
+
+export type CombinableAlgorithm = keyof typeof crcParameters;
+
+export function isCombinable(algorithm: ChecksumAlgorithm): algorithm is CombinableAlgorithm {
+  return Object.hasOwn(crcParameters, algorithm);
+}
+
+/**
+ * Computes the checksum of concatenated parts from the checksum and length of
+ * each part. The data itself is not needed: appending n bytes multiplies the
+ * earlier checksum by x^8n modulo the polynomial.
+ */
+export function combineChecksums(
+  algorithm: CombinableAlgorithm, parts: Iterable<{ readonly checksum: string; readonly size: number }>,
+): string {
+  const { bits, polynomial } = crcParameters[algorithm];
+  const one = 1n << BigInt(bits - 1);
+  const multiply = (a: bigint, b: bigint) => BigInt.asUintN(64, kernels.multiply(a, b, polynomial, one));
+  const shifts = new Map<number, bigint>();
+  const shift = (length: number): bigint => {
+    const cached = shifts.get(length);
+    if (cached !== undefined) return cached;
+    let result = one;
+    // x^8: one byte. Squaring it walks through the powers of two of the length.
+    let power = one >> 8n;
+    for (let rest = length; rest > 0; rest = Math.floor(rest / 2)) {
+      if (rest % 2 === 1) result = multiply(result, power);
+      power = multiply(power, power);
+    }
+    shifts.set(length, result);
+    return result;
+  };
+  let combined = 0n;
+  for (const { checksum, size } of parts) {
+    const bytes = Buffer.from(checksum, 'base64');
+    const value = bits === 32 ? BigInt(bytes.readUInt32BE()) : bytes.readBigUInt64BE();
+    combined = (combined === 0n ? 0n : multiply(combined, shift(size))) ^ value;
+  }
+  return (bits === 32 ? uint32(Number(combined)) : uint64(combined)).toString('base64');
 }
 
 export function checksumAlgorithm(name: string): ChecksumAlgorithm | undefined {
@@ -88,12 +135,30 @@ export function checksumAlgorithm(name: string): ChecksumAlgorithm | undefined {
   }
 }
 
-export function verifyChecksum(actual: Buffer, encoded: string): void {
-  const expected = Buffer.from(encoded, 'base64');
-  if (expected.length !== actual.length || expected.toString('base64') !== encoded) {
-    throw new S3Error('InvalidDigest', 'The checksum is not a valid base64 digest');
+const digestBytes: Readonly<Record<ChecksumAlgorithm, number>> = {
+  crc32: 4, crc32c: 4, crc64nvme: 8, sha1: 20, sha256: 32, md5: 16,
+};
+
+export function assertChecksumFormat(algorithm: ChecksumAlgorithm, encoded: string): void {
+  const decoded = Buffer.from(encoded, 'base64');
+  if (decoded.length === digestBytes[algorithm] && decoded.toString('base64') === encoded) return;
+  if (algorithm === 'md5') throw new S3Error('InvalidDigest', 'The Content-MD5 you specified was invalid');
+  throw new S3Error('InvalidRequest', `Value for x-amz-checksum-${algorithm} header is invalid`);
+}
+
+export function verifyChecksum(algorithm: ChecksumAlgorithm, actual: Buffer, encoded: string): void {
+  assertChecksumFormat(algorithm, encoded);
+  if (timingSafeEqual(actual, Buffer.from(encoded, 'base64'))) return;
+  throw new S3Error('BadDigest', algorithm === 'md5'
+    ? 'The Content-MD5 you specified did not match what we received'
+    : `The ${algorithm.toUpperCase()} you specified did not match the calculated checksum`);
+}
+
+/** The checksum type S3 uses for a multipart upload, after checking that the algorithm supports it. */
+export function multipartChecksumType(algorithm: ChecksumAlgorithm, requested?: ChecksumType): ChecksumType {
+  const type = requested ?? (algorithm === 'crc64nvme' ? 'FULL_OBJECT' : 'COMPOSITE');
+  if (type === 'FULL_OBJECT' && !isCombinable(algorithm) || type === 'COMPOSITE' && algorithm === 'crc64nvme') {
+    throw new S3Error('InvalidRequest', `The ${type} checksum type cannot be used with the ${algorithm} checksum algorithm`);
   }
-  if (!timingSafeEqual(actual, expected)) {
-    throw new S3Error('BadDigest', 'The checksum does not match the received data');
-  }
+  return type;
 }

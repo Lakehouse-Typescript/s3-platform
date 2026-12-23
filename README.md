@@ -1,154 +1,198 @@
 # s3-platform
 
-A self-hosted S3-compatible object storage server written in TypeScript. It provides a durable, single-host storage layer for Iceberg, Delta Lake, Lance and other S3 clients.
+A self-hosted object storage server that speaks the S3 API, written in TypeScript. It runs on one machine, needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure.
+
+- **Compatible.** Versioning, Object Lock, policies, ACLs, temporary credentials, encryption, lifecycle rules, notifications, websites and conditional writes. See [what is supported and how it was checked](docs/compatibility.md).
+- **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
+- **Light.** No runtime dependencies. SQLite comes with Node.js.
+- **Embeddable.** The server, the store and the policy engine are a typed library too.
 
 ## Quick start
 
-Use Node.js 24.16 or newer with a patched SQLite build. The server checks the SQLite version when opening a store.
+You need Node.js 22.22.3, 24.15.0, 25.8.1 or newer. Earlier releases contain an SQLite version with a bug that can damage a shared database, and the server refuses to run on them.
 
 ```sh
-npm ci
-npm run build
+npm install --global s3-platform
 export S3_ACCESS_KEY_ID=localadmin
 export S3_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
-node dist/bin.js serve --data-dir ./data
+s3-platform serve --data-dir ./data
 ```
 
-The endpoint listens on `http://127.0.0.1:9000`. Set `--host`, `--port` and `--region` to customize it. Run `node dist/bin.js serve --help` for all options.
-
-Create a bucket with the AWS CLI.
+The endpoint is `http://127.0.0.1:9000`. Any S3 client works with it, such as the AWS CLI:
 
 ```sh
-export AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY_ID"
-export AWS_SECRET_ACCESS_KEY="$S3_SECRET_ACCESS_KEY"
-export AWS_DEFAULT_REGION=us-east-1
-aws --endpoint-url http://127.0.0.1:9000 s3api create-bucket --bucket lakehouse
-aws --endpoint-url http://127.0.0.1:9000 s3 cp ./data.parquet s3://lakehouse/data.parquet
+export AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$S3_SECRET_ACCESS_KEY"
+export AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_DEFAULT_REGION=us-east-1
+aws s3 mb s3://lakehouse
+aws s3 cp ./data.parquet s3://lakehouse/data.parquet
 ```
 
-An AWS SDK v3 client can use the same endpoint.
+Or the AWS SDK:
 
 ```ts
-import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const client = new S3Client({
   endpoint: 'http://127.0.0.1:9000',
   region: 'us-east-1',
   forcePathStyle: true,
-  credentials: {
-    accessKeyId: process.env.S3_ACCESS_KEY_ID!,
-    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY!,
-  },
+  credentials: { accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! },
 });
-
-const response = await client.send(new GetObjectCommand({
-  Bucket: 'lakehouse', Key: 'data.parquet', Range: 'bytes=0-3',
-}));
-console.log(await response.Body?.transformToByteArray());
-client.destroy();
+const { Body } = await client.send(new GetObjectCommand({ Bucket: 'lakehouse', Key: 'data.parquet', Range: 'bytes=0-3' }));
+console.log(await Body?.transformToByteArray());
 ```
 
-## Access keys and TLS
+`s3-platform --help` lists all options. Each one can also come from the environment, such as `S3_DATA_DIR` for `--data-dir`.
 
-The environment variables above configure an administrator key. For scoped access, supply a private JSON file with `--credentials-file` or `S3_CREDENTIALS_FILE`.
+## Access keys
+
+The environment variables above configure one key with full access. For more, pass a file with `--credentials-file` that only you can read (`chmod 600`).
 
 ```json
-[
-  {
-    "accessKeyId": "ADMINKEY",
-    "secretAccessKey": "replace-with-a-random-secret",
-    "grants": [{ "bucket": "*", "actions": ["*"] }]
-  },
-  {
-    "accessKeyId": "ANALYTICSKEY",
-    "secretAccessKey": "replace-with-another-random-secret",
-    "grants": [{
-      "bucket": "lakehouse",
-      "prefix": "analytics/",
-      "actions": ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
-    }]
-  }
-]
+{
+  "accounts": [{ "id": "111111111111", "displayName": "Analytics" }],
+  "keys": [
+    { "accessKeyId": "ADMINKEY", "secretAccessKey": "a-long-random-secret", "account": "111111111111" },
+    {
+      "accessKeyId": "READERKEY", "secretAccessKey": "another-long-random-secret", "account": "111111111111", "user": "reader",
+      "grants": [{ "bucket": "lakehouse", "prefix": "public/", "actions": ["s3:GetObject", "s3:ListBucket"] }]
+    },
+    {
+      "accessKeyId": "WRITERKEY", "secretAccessKey": "a-third-long-random-secret", "account": "111111111111", "user": "writer",
+      "policy": { "Statement": [{ "Effect": "Allow", "Action": "s3:*", "Resource": "arn:aws:s3:::lakehouse/*" }] }
+    }
+  ]
+}
+```
+
+A key without `user` is the root of its account. `grants` are a short form for common policies, and `policy` takes any IAM policy document. Bucket policies and ACLs work across accounts.
+
+New buckets follow the AWS defaults: public access is blocked and ACLs are off. `--bucket-defaults legacy` leaves both open, which some older tools need.
+
+### Temporary credentials
+
+The endpoint also answers `AssumeRole`, `GetSessionToken`, `GetFederationToken` and `GetCallerIdentity` of the AWS Security Token Service. A catalog can use that to give each reader a key for one table that ends after an hour. Add a role to the credentials file:
+
+```json
+{
+  "keys": [{ "accessKeyId": "CATALOGKEY", "secretAccessKey": "a-long-random-secret" }],
+  "roles": [{ "name": "tables", "grants": [{ "bucket": "lakehouse", "actions": ["*"] }] }]
+}
 ```
 
 ```sh
-chmod 600 ./keys.json
-node dist/bin.js serve --data-dir ./data --credentials-file ./keys.json \
-  --tls-cert ./server.crt --tls-key ./server.key
+aws sts assume-role --role-arn arn:aws:iam::000000000000:role/tables --role-session-name reader \
+  --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::lakehouse/sales/*"}]}'
 ```
 
-Secrets must contain at least 16 characters. A prefix grant limits object access and requires listings to use a matching prefix. Conditional replacement with `If-Match` requires both `s3:PutObject` and `s3:GetObject`. Use HTTPS for network deployments. A reverse proxy can terminate TLS when it preserves the signed host and request target.
+The session may do what both the role and the policy allow. A role trusts its own account, unless `trust` holds a trust policy that says otherwise. Users need the permission `sts:AssumeRole`. Sessions are not stored. They end early when the access key that asked for them, or the role, is removed from the file and the server restarts.
 
-The CLI also accepts `S3_DATA_DIR`, `S3_HOST`, `S3_PORT` and `S3_REGION`. For virtual-hosted bucket requests, set `--virtual-host-suffix s3.example.com` and configure DNS and TLS for the bucket hosts.
+## Encryption
 
-## S3 compatibility
+```sh
+s3-platform generate-key > keys.json && chmod 600 keys.json
+s3-platform serve --encryption-keys-file keys.json
+```
 
-| Area | Operations |
-| --- | --- |
-| Buckets | Create, head, delete, list and location |
-| Objects | Put, get, head, copy, delete and batch delete |
-| Listings | ListObjects v1 and v2, prefixes, delimiters and pagination |
-| Reads | Byte ranges, metadata, conditional reads and response header overrides |
-| Writes | `If-None-Match: *` and `If-Match` with atomic publication |
-| Multipart | Initiate, upload or copy parts, list, complete and abort |
-| Authentication | AWS Signature V4, presigned URLs and scoped access keys |
-| Integrity | CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, MD5 and AWS chunked uploads |
+Clients can now ask for `AES256` or `aws:kms`, per object or as the default of a bucket. Each object gets its own key, and the keys in the file wrap those. Keep the file apart from your backups, because encrypted objects cannot be read without it. Keys that clients send themselves (SSE-C) work without the file, but only over TLS.
 
-The current release targets lakehouse data access. Versioning, lifecycle rules, replication, the AWS IAM policy language and server-side encryption are extension areas. Configure encryption on the underlying volume for data at rest.
-
-## Storage and recovery
-
-The data directory contains a SQLite metadata database and immutable object files. Writes stream into staging files, sync their contents, and publish metadata in a SQLite transaction. Conditional writes are evaluated in that same transaction. Reads retain a stable file snapshot while replacements and deletions proceed.
-
-Multiple server processes can share one data directory on the same host. Use a local POSIX filesystem with durable file and directory synchronization, a shared PID namespace and a common hostname. SQLite WAL coordinates processes on the host. Distributed storage and network filesystems are outside the current deployment scope.
-
-Startup and periodic recovery reclaim staging files and read pins left by stopped processes. Multipart uploads remain available until completion or explicit abort. For an offline backup, stop every process using the directory and copy the entire directory together with your separately managed credentials. Restore the complete directory on a compatible local filesystem.
-
-## Library API
+## Library
 
 ```ts
-import { createServer } from 'node:http';
-import { createS3RequestHandler, createStaticAuthenticator, FileObjectStore } from 's3-platform';
+import { createS3Server, createStaticAuthenticator, FileObjectStore } from 's3-platform';
 
 const store = await FileObjectStore.open({ directory: './data' });
-const auth = createStaticAuthenticator([{
-  accessKeyId: process.env.S3_ACCESS_KEY_ID!,
-  secretAccessKey: process.env.S3_SECRET_ACCESS_KEY!,
-  grants: [{ bucket: '*', actions: ['*'] }],
-}]);
-const handler = createS3RequestHandler({
+const server = createS3Server({
   store,
   region: 'us-east-1',
-  resolveCredential: auth.resolveCredential,
-  authorize: auth.authorize,
+  ...createStaticAuthenticator([{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! }]),
+  onError: (error, requestId) => console.error(requestId, error),
 });
-const server = createServer(handler).listen(9000, '127.0.0.1');
+server.listen(9000, '127.0.0.1');
 
-async function close() {
-  await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-  await handler.waitForIdle();
-  await store.close();
-}
-process.once('SIGTERM', () => { void close(); });
+process.once('SIGTERM', () => server.close(() => void store.close()));
 ```
 
-`createS3Server` also creates an HTTP server directly. The `ObjectStore` interface allows alternative storage implementations, with atomic conditional publication as part of its contract.
+- To look up keys elsewhere, pass your own `resolveCredential`. It may be asynchronous. `authorize` adds a last check to every S3 request.
+- `createS3RequestHandler` gives a handler for a server that you already have, and `attachS3Handler` connects it.
+- `onRequest` and `onEvent` report requests and changes. `Metrics`, `AccessLogWriter`, `EventDispatcher` and `LifecycleWorker` are the services that the command line starts. To deliver notifications, pass the dispatcher as `eventTargets` too, so that each change is stored together with its event.
+- `ObjectStore` is the interface to implement for another kind of storage.
+
+The store also works without HTTP. Failures are `S3Error` objects with the S3 error code in `code`.
+
+```ts
+import { FileObjectStore, objectBody, S3Error } from 's3-platform';
+
+await using store = await FileObjectStore.open({ directory: './data' });
+await store.createBucket({ name: 'reports', owner: 'me' });
+try {
+  await store.putObject({
+    bucket: 'reports', key: 'today.txt', owner: 'me', metadata: { contentType: 'text/plain' }, conditions: { ifNoneMatch: '*' },
+  }, objectBody('hello'));
+} catch (error) {
+  if (error instanceof S3Error && error.code === 'PreconditionFailed') console.log('It was already there');
+  else throw error;
+}
+```
+
+## Running it
+
+**Network.** The server listens on localhost until you set `--host`. Use `--tls-cert` and `--tls-key`, or a proxy that keeps the `Host` header and the path as they are. With a proxy, `--trust-proxy` takes the client address from `X-Forwarded-For`. `--virtual-host-suffix s3.example.com` enables bucket hosts such as `lakehouse.s3.example.com`.
+
+**Processes.** `--workers 4` answers requests in four processes. Hashing, file access and the database run on other threads in any case, so one process goes a long way.
+
+**Monitoring.** `--admin-port` serves `/health` and Prometheus `/metrics`. `--request-log` writes a line of JSON per request. Buckets can also collect the access logs that S3 knows.
+
+**Notifications.** `--event-targets-file` maps ARNs to webhooks: `{ "arn:aws:sqs:us-east-1:111111111111:queue": { "url": "https://example.com/hook" } }`. Buckets name the ARN in their notification configuration. An event is stored in the same transaction as the change it reports, so neither exists without the other. It is kept until the webhook accepts it, for a day at most, and may arrive twice after a crash.
+
+**Backup.** Stop the server and copy the data directory, or take a snapshot of the volume, which may happen while the server runs. `s3-platform verify --data-dir ./copy` reads everything and compares it with the checksums.
+
+## How it stores data
+
+Metadata is in a SQLite database. Objects up to 64 KiB are stored in it too, larger ones in files that never change. A write goes to a new file, is flushed, and becomes visible in one database transaction that also checks conditions such as `If-None-Match`. Concurrent requests share a flush. Reads keep the version they started with while it is replaced or deleted.
+
+`npm run test:power` checks this against power failures. It records what the server flushes, stops it at a random moment, and starts it again from a copy of the disk that holds only the flushed data, or that and a random part of the rest. Every acknowledged change has to be there, and no other file may be left over. Disks that report a flush before it is done are outside what software can check.
+
+Several server processes on one machine can share a directory. It has to be on a local file system. Network file systems such as NFS are not supported.
+
+## Performance
+
+Compared with MinIO on the same machine, one server at a time, with [warp](https://github.com/minio/warp) and 32 requests in parallel. Averages of two rounds of 8 seconds per test. Bold marks the fastest.
+
+| | One process | Two processes | MinIO |
+| --- | ---: | ---: | ---: |
+| Upload 1 KiB | **6,380/s** | 6,190/s | 3,240/s |
+| Download 1 KiB | 9,090/s | **17,640/s** | 11,210/s |
+| Upload 64 KiB | **167 MiB/s** | 162 MiB/s | 142 MiB/s |
+| Download 64 KiB | 372 MiB/s | **661 MiB/s** | 531 MiB/s |
+| Upload 1 MiB | 499 MiB/s | 508 MiB/s | **615 MiB/s** |
+| Download 1 MiB | 2,420 MiB/s | **3,570 MiB/s** | 2,620 MiB/s |
+| Upload 16 MiB | 637 MiB/s | 652 MiB/s | **869 MiB/s** |
+| Download 16 MiB | 3,630 MiB/s | **5,500 MiB/s** | 4,490 MiB/s |
+| Mixed, 128 KiB | 3,900/s | 4,960/s | **5,060/s** |
+| List | 119,000 objects/s | **121,000 objects/s** | 89,000 objects/s |
+| Metadata (HEAD) | 11,600/s | **21,460/s** | 14,260/s |
+| Peak memory | **0.8 GB** | 1.3 GB | 1.2 GB |
+
+Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
+
+## Limits
+
+- One machine. There is no replication and no erasure coding. Use redundant disks and backups.
+- Accounts, keys and roles come from a file or from your code. There is no IAM API to change them.
+- No S3 Select. [More details](docs/compatibility.md).
 
 ## Development
 
 ```sh
 npm ci
-npm run typecheck
 npm test
 npm run coverage
+npm run test:power
 npm run test:lakehouse
 ```
 
-The local coverage command measures production TypeScript across statements, branches, functions and lines, with a 100% threshold.
-
-The lakehouse suite uses built sibling checkouts of `iceberg-typescript`, `iceberg-catalog`, `delta typescript` and `lance-typescript`. Set `S3_PLATFORM_LAKEHOUSE_ROOT` to their parent directory when they live elsewhere. It creates, appends and reads real table data through the S3 endpoint.
-
-The main suite covers signed requests, presigned URLs, multipart uploads, checksums, scoped access, CLI restart, concurrent publication and crash recovery.
+`npm run test:power` needs Linux and a C compiler. `npm run test:lakehouse` needs built checkouts of `iceberg-typescript`, `iceberg-catalog`, `delta-typescript` and `lance-typescript` next to this one, or in `S3_PLATFORM_LAKEHOUSE_ROOT`.
 
 ## License
 

@@ -1,179 +1,194 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ObjectMetadata, ObjectStore } from '../storage/types.js';
-import { verifiedRequestBody } from '../protocol/body.js';
-import { checksumAlgorithm, type ChecksumAlgorithm } from '../protocol/checksums.js';
+import type { TLSSocket } from 'node:tls';
+import { authorize, isAllowed, type AccessRequest } from './authorization.js';
+import type { ObjectEvent, RelatedObject, S3ServerOptions } from './options.js';
+import { anonymous, type Account, type Principal } from '../iam/principal.js';
+import { normalizeAddress } from '../iam/policy.js';
+import { RequestBody, type RequestBodyOptions } from '../protocol/body.js';
 import { S3Error } from '../protocol/errors.js';
-import { requestHeader, type RequestTarget } from '../protocol/request.js';
-import type { RequestHeaders, VerifiedSignature } from '../protocol/sigv4.js';
-import { xmlDocument, xmlElement } from '../protocol/xml.js';
+import { queryValue, type RequestHeaders, type RequestTarget } from '../protocol/request.js';
+import { unsignedPayload, type VerifiedSignature } from '../protocol/sigv4.js';
+import { xmlDocument, s3Namespace } from '../protocol/xml.js';
+import { parseXml, type XmlNode } from '../protocol/xml-input.js';
+import { changeOrigin } from '../storage/notifications.js';
+import type { BucketInfo, ChangeOrigin, ObjectStore } from '../storage/types.js';
 
-export type S3Action =
-  | 's3:ListAllMyBuckets' | 's3:CreateBucket' | 's3:DeleteBucket' | 's3:ListBucket'
-  | 's3:GetObject' | 's3:PutObject' | 's3:DeleteObject'
-  | 's3:ListBucketMultipartUploads' | 's3:ListMultipartUploadParts' | 's3:AbortMultipartUpload';
-
-export interface S3AuthorizationRequest {
-  readonly accessKeyId: string;
-  readonly action: S3Action;
-  readonly bucket?: string;
-  readonly key?: string;
-  readonly prefix?: string;
+export interface ServerSettings extends S3ServerOptions {
+  readonly account: Account;
+  readonly virtualHosts: readonly string[];
+  readonly websiteHosts: readonly string[];
 }
 
-export interface RequestContext {
-  readonly request: IncomingMessage;
-  readonly response: ServerResponse;
-  readonly headers: RequestHeaders;
-  readonly target: RequestTarget;
-  readonly signature: VerifiedSignature;
-  readonly store: ObjectStore;
-  readonly region: string;
-  readonly ownerId: string;
-  readonly authorize: (request: S3AuthorizationRequest) => boolean | Promise<boolean>;
+const maximumDocumentBytes = 2 * 1024 ** 2;
+
+/** Checks that the server accepts the older signature version where a request uses it. */
+export function assertSignatureV2({ signatureV2 = 'links' }: ServerSettings, place: 'links' | 'all'): void {
+  if (signatureV2 === 'all' || signatureV2 === place) return;
+  throw new S3Error('InvalidRequest', 'The authorization mechanism you have provided is not supported. Please use AWS4-HMAC-SHA256.');
 }
 
-export async function requirePermission(
-  context: RequestContext, action: S3Action, bucket?: string, key?: string, prefix?: string,
-): Promise<void> {
-  const allowed = await context.authorize({
-    accessKeyId: context.signature.accessKeyId, action,
-    ...(bucket === undefined ? {} : { bucket }),
-    ...(key === undefined ? {} : { key }),
-    ...(prefix === undefined ? {} : { prefix }),
-  });
-  if (!allowed) throw new S3Error('AccessDenied', 'Access denied');
-}
+/** One request and everything the operations need to answer it. */
+export class RequestContext {
+  principal: Principal = anonymous;
+  /** Writes errors in the format of another service than S3. */
+  describeError?: (error: S3Error, requestId: string) => { readonly status: number; readonly body: string };
+  signature: VerifiedSignature | undefined;
+  operation = 'Unknown';
+  bucketName: string | undefined;
+  key: string | undefined;
+  /** Whether the host named the bucket. */
+  virtualHost = false;
+  /** Filled in once the bucket has been looked up. */
+  bucketInfo: BucketInfo | undefined;
+  /** Details for the access log. */
+  readonly logged: { versionId?: string; objectSize?: number; aclRequired?: boolean; related?: RelatedObject[] } = {};
+  /** The options of the operation: the request's headers, or the fields of an uploaded form. */
+  headers: RequestHeaders;
+  /** When the first byte of the response was sent. */
+  answeredAt: number | undefined;
+  private readonly forwarded: boolean;
+  private bodyStarted = false;
 
-export function body(context: RequestContext, maximumBytes: number, includeObjectChecksums = true): AsyncGenerator<Buffer> {
-  return verifiedRequestBody(context.request.iterator({ destroyOnReturn: false }) as AsyncIterable<Uint8Array>,
-    context.signature, context.headers, context.target, maximumBytes, includeObjectChecksums);
-}
-
-export async function smallBody(context: RequestContext, maximumBytes: number, includeObjectChecksums = true): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of body(context, maximumBytes, includeObjectChecksums)) chunks.push(chunk);
-  return Buffer.concat(chunks);
-}
-
-export function headerOrQuery(context: RequestContext, name: string): string | undefined {
-  const header = requestHeader(context.headers, name);
-  const values = context.target.query.filter((item) => item.name.toLowerCase() === name).map((item) => item.value);
-  if (values.length > 1 || header !== undefined && values[0] !== undefined && header !== values[0]) {
-    throw new S3Error('InvalidRequest', 'Conflicting checksum parameters');
+  constructor(
+    readonly request: IncomingMessage,
+    readonly response: ServerResponse,
+    readonly target: RequestTarget,
+    /** The headers as they were sent. */
+    readonly sentHeaders: RequestHeaders,
+    readonly settings: ServerSettings,
+    readonly requestId: string,
+    private readonly expectsContinue: boolean,
+  ) {
+    this.headers = sentHeaders;
+    this.forwarded = settings.trustProxy === true;
   }
-  return header ?? values[0];
-}
 
-export function requestedChecksum(context: RequestContext): ChecksumAlgorithm | undefined {
-  const names = ['crc32', 'crc32c', 'crc64nvme', 'sha1', 'sha256', 'md5'] as const;
-  const supplied = names.filter((name) => headerOrQuery(context, 'x-amz-checksum-' + name) !== undefined);
-  const requested = headerOrQuery(context, 'x-amz-sdk-checksum-algorithm') ??
-    headerOrQuery(context, 'x-amz-checksum-algorithm');
-  const algorithm = requested === undefined ? supplied[0] : checksumAlgorithm(requested);
-  if (requested !== undefined && algorithm === undefined) {
-    throw new S3Error('NotImplemented', 'The checksum algorithm is not supported');
+  get method(): string { return this.request.method ?? ''; }
+  get store(): ObjectStore { return this.settings.store; }
+
+  get remoteAddress(): string {
+    const forwarded = this.forwarded ? this.sentHeaders.all('x-forwarded-for')?.join(',').split(',').at(-1)?.trim() : undefined;
+    return normalizeAddress(forwarded || (this.request.socket.remoteAddress ?? ''));
   }
-  if (supplied.length > 1 || algorithm !== undefined && supplied[0] !== undefined && supplied[0] !== algorithm) {
-    throw new S3Error('InvalidRequest', 'Conflicting checksum algorithms');
+
+  get tls(): TLSSocket | undefined {
+    const socket = this.request.socket as TLSSocket;
+    return socket.encrypted ? socket : undefined;
   }
-  return algorithm;
-}
 
-export function requestedChecksumType(context: RequestContext): 'FULL_OBJECT' | 'COMPOSITE' | undefined {
-  const value = headerOrQuery(context, 'x-amz-checksum-type');
-  if (value !== undefined && value !== 'FULL_OBJECT' && value !== 'COMPOSITE') {
-    throw new S3Error('InvalidArgument', 'Invalid checksum type');
+  get secure(): boolean {
+    return this.tls !== undefined || this.forwarded && this.sentHeaders.all('x-forwarded-proto')?.at(-1)?.split(',').at(-1)?.trim().toLowerCase() === 'https';
   }
-  return value;
-}
 
-export function suppliedChecksum(context: RequestContext): { algorithm: ChecksumAlgorithm; value: string } | undefined {
-  const algorithm = requestedChecksum(context);
-  if (!algorithm) return;
-  const value = headerOrQuery(context, 'x-amz-checksum-' + algorithm);
-  return value === undefined ? undefined : { algorithm, value };
-}
+  header(name: string): string | undefined { return this.headers.get(name); }
+  query(name: string): string | undefined { return queryValue(this.target, name); }
 
-export function checksumResponse(info: { readonly checksums?: Readonly<Partial<Record<ChecksumAlgorithm, string>>>; readonly checksumType?: string }): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [algorithm, value] of Object.entries(info.checksums ?? {})) result['x-amz-checksum-' + algorithm] = value;
-  if (info.checksumType) result['x-amz-checksum-type'] = info.checksumType;
-  return result;
-}
-
-export function xmlResponse(context: RequestContext, root: string, contents: string, status = 200): void {
-  const value = xmlDocument(root, contents, true);
-  context.response.writeHead(status, { 'content-type': 'application/xml', 'content-length': Buffer.byteLength(value) });
-  context.response.end(value);
-}
-
-export function emptyResponse(context: RequestContext, status = 200): void {
-  context.response.writeHead(status);
-  context.response.end();
-}
-
-export function ownerXml(context: RequestContext): string {
-  return '<Owner>' + xmlElement('ID', context.ownerId) + xmlElement('DisplayName', 'owner') + '</Owner>';
-}
-
-export function objectMetadata(context: RequestContext): ObjectMetadata {
-  const header = (name: string) => requestHeader(context.headers, name);
-  const metadata: Record<string, string> = Object.create(null) as Record<string, string>;
-  const add = (name: string, value: string) => {
-    const key = name.slice('x-amz-meta-'.length).toLowerCase();
-    if (!key || !/^[a-z0-9_-]+$/u.test(key) || /[\r\n\0]/u.test(value)) {
-      throw new S3Error('InvalidArgument', 'Invalid object metadata');
+  /** A value that presigned URLs may carry as a query parameter instead of a header. */
+  option(name: string): string | undefined {
+    const header = this.headers.get(name);
+    let found: string | undefined;
+    if (this.signature?.type === 'REST-QUERY-STRING') {
+      for (const item of this.target.query) {
+        if (item.name.toLowerCase() !== name) continue;
+        if (found !== undefined && found !== item.value) throw new S3Error('InvalidRequest', `Conflicting values for ${name}`);
+        found = item.value;
+      }
     }
-    if (metadata[key] !== undefined && metadata[key] !== value) {
-      throw new S3Error('InvalidRequest', 'Conflicting object metadata');
-    }
-    metadata[key] = value;
-  };
-  for (const name of Object.keys(context.headers)) {
-    if (name.toLowerCase().startsWith('x-amz-meta-')) {
-      const value = header(name.toLowerCase());
-      if (value !== undefined) add(name.toLowerCase(), value);
-    }
+    if (header !== undefined && found !== undefined && header !== found) throw new S3Error('InvalidRequest', `Conflicting values for ${name}`);
+    return header ?? found;
   }
-  for (const { name, value } of context.target.query) {
-    if (name.toLowerCase().startsWith('x-amz-meta-')) add(name.toLowerCase(), value);
-  }
-  if (Object.entries(metadata).reduce((size, [key, value]) => size + Buffer.byteLength(key + value), 0) > 2048) {
-    throw new S3Error('InvalidArgument', 'Object metadata exceeds 2 KiB');
-  }
-  const encoding = header('content-encoding')?.split(',')
-    .map((value) => value.trim()).filter((value) => value.toLowerCase() !== 'aws-chunked').join(',');
-  const values = {
-    contentType: header('content-type'), contentEncoding: encoding || undefined,
-    contentDisposition: header('content-disposition'), contentLanguage: header('content-language'),
-    cacheControl: header('cache-control'), expires: header('expires'),
-  };
-  return { userMetadata: metadata, ...Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined)) };
-}
 
-export function checkUnsupportedObjectOptions(context: RequestContext): void {
-  const header = (name: string) => requestHeader(context.headers, name);
-  const unsupported = [
-    'x-amz-server-side-encryption', 'x-amz-server-side-encryption-aws-kms-key-id',
-    'x-amz-server-side-encryption-context', 'x-amz-server-side-encryption-bucket-key-enabled',
-    'x-amz-server-side-encryption-customer-algorithm', 'x-amz-server-side-encryption-customer-key',
-    'x-amz-server-side-encryption-customer-key-md5', 'x-amz-copy-source-server-side-encryption-customer-algorithm',
-    'x-amz-copy-source-server-side-encryption-customer-key', 'x-amz-copy-source-server-side-encryption-customer-key-md5',
-    'x-amz-tagging', 'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date',
-    'x-amz-object-lock-legal-hold', 'x-amz-website-redirect-location',
-    'x-amz-grant-read', 'x-amz-grant-write-acp', 'x-amz-grant-read-acp', 'x-amz-grant-full-control',
-  ];
-  if (unsupported.some((name) => headerOrQuery(context, name) !== undefined) ||
-    header('x-amz-acl') !== undefined && header('x-amz-acl') !== 'private' ||
-    header('x-amz-storage-class') !== undefined && header('x-amz-storage-class') !== 'STANDARD') {
-    throw new S3Error('NotImplemented', 'The requested object option is not supported');
+  /** Finds an account by its canonical ID. */
+  accountOf(canonicalId: string): Account | undefined {
+    const { accounts, account } = this.settings;
+    return accounts?.byCanonicalId(canonicalId) ?? (canonicalId === account.canonicalId ? account : undefined);
   }
-}
 
-export function checkUnsupportedRequestOptions(context: RequestContext): void {
-  for (const name of ['x-amz-expected-bucket-owner', 'x-amz-source-expected-bucket-owner', 'x-amz-request-payer']) {
-    if (headerOrQuery(context, name) !== undefined) {
-      throw new S3Error('NotImplemented', 'The requested account option is not supported');
+  async bucket(): Promise<BucketInfo> { return this.bucketInfo ??= await this.store.getBucket(this.bucketName!); }
+
+  // Permissions
+
+  /** Fails with AccessDenied unless policies and access control lists allow the action. */
+  authorize(request: AccessRequest): Promise<void> { return authorize(this, request); }
+  isAllowed(request: AccessRequest): Promise<boolean> { return isAllowed(this, request); }
+
+  // Request body
+
+  /** The bytes of the request body as they arrive. Clients that wait for permission to send them get it now. */
+  rawBody(): AsyncIterable<Uint8Array> {
+    if (!this.bodyStarted && this.expectsContinue) this.response.writeContinue();
+    this.bodyStarted = true;
+    return this.request.iterator({ destroyOnReturn: false }) as AsyncIterable<Uint8Array>;
+  }
+
+  body(options: Omit<RequestBodyOptions, 'maximumBytes'> & { readonly maximumBytes?: number }): RequestBody {
+    const source: AsyncIterable<Uint8Array> = { [Symbol.asyncIterator]: () => this.rawBody()[Symbol.asyncIterator]() };
+    const signature = this.signature ?? {
+      payloadHash: this.headers.get('x-amz-content-sha256') ?? unsignedPayload, seedSignature: '',
+      verifyChunk: () => false, verifyTrailer: () => false,
+    };
+    return new RequestBody(source, signature, this.headers, this.target, {
+      ...options, maximumBytes: options.maximumBytes ?? this.settings.maximumObjectBytes ?? 5 * 1024 ** 4,
+    });
+  }
+
+  async document(options: { readonly maximumBytes?: number; readonly verifyDeclared?: boolean } = {}): Promise<Buffer> {
+    const chunks: Uint8Array[] = [];
+    try {
+      const body = this.body({ maximumBytes: options.maximumBytes ?? maximumDocumentBytes, verifyDeclared: options.verifyDeclared ?? true });
+      for await (const chunk of body) chunks.push(chunk);
+    } catch (error) {
+      if (error instanceof S3Error && error.code === 'EntityTooLarge') {
+        throw new S3Error('MaxMessageLengthExceeded', 'Your request was too big.', { details: { MaxMessageLengthBytes: options.maximumBytes ?? maximumDocumentBytes } });
+      }
+      throw error;
     }
+    return Buffer.concat(chunks);
+  }
+
+  async xml(rootNames: string | readonly string[], options: { readonly maximumBytes?: number; readonly verifyDeclared?: boolean } = {}): Promise<XmlNode> {
+    const bytes = await this.document(options);
+    if (!bytes.length) throw new S3Error('MissingRequestBodyError', 'Request Body is empty');
+    return parseXml(bytes, rootNames);
+  }
+
+  // Responses
+
+  /** Sends the status and headers. The body follows separately. */
+  begin(status: number, headers: Readonly<Record<string, string | number | undefined>> = {}): void {
+    for (const [name, value] of Object.entries(headers)) if (value !== undefined) this.response.setHeader(name, value);
+    this.answeredAt = performance.now();
+    this.response.writeHead(status);
+  }
+
+  respond(status: number, headers: Readonly<Record<string, string | number | undefined>> = {}, body?: string | Uint8Array): void {
+    const { response } = this;
+    for (const [name, value] of Object.entries(headers)) if (value !== undefined) response.setHeader(name, value);
+    if (body !== undefined) response.setHeader('content-length', Buffer.byteLength(body));
+    else if (status !== 204 && status !== 304 && !response.hasHeader('content-length')) response.setHeader('content-length', 0);
+    this.begin(status);
+    response.end(this.method === 'HEAD' ? undefined : body);
+  }
+
+  respondXml(root: string, contents: string, headers: Readonly<Record<string, string | number | undefined>> = {}, status = 200): void {
+    this.respond(status, { 'content-type': 'application/xml', ...headers }, xmlDocument(root, contents, s3Namespace));
+  }
+
+  /** What the store has to record with a change if the bucket has notifications. */
+  origin(bucket: BucketInfo, ...events: string[]): { origin?: ChangeOrigin } {
+    return changeOrigin(bucket, this.settings.eventTargets, events, {
+      requestId: this.requestId, principalId: this.principal.userId, remoteAddress: this.remoteAddress,
+    });
+  }
+
+  /** Tells event subscribers about a finished change. */
+  emit(event: Omit<ObjectEvent, 'at' | 'bucket' | 'key'> & { readonly key?: string }): void {
+    if (!this.settings.onEvent) return;
+    try {
+      this.settings.onEvent({
+        at: Date.now(), bucket: this.bucketName!, key: this.key!, requestId: this.requestId, principal: this.principal,
+        remoteAddress: this.remoteAddress, ...event,
+      });
+    } catch (error) { this.settings.onError?.(error, this.requestId); }
   }
 }

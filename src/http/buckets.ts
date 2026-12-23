@@ -1,156 +1,119 @@
+import { aclsNotSupported, assertAclAccepted, displayName, requestedAcl } from './acls.js';
+import type { ObjectOwnership, PublicAccessBlock } from './bucket-access.js';
+import type { RequestContext } from './context.js';
+import { limitParameter, validateNewBucketName } from './validation.js';
+import { parseTagging } from './object-config.js';
+import { isPublicAcl, privateAcl } from '../iam/acl.js';
 import { S3Error } from '../protocol/errors.js';
-import { awsEncode, queryValue } from '../protocol/request.js';
-import { childText, parseXml } from '../protocol/xml-input.js';
-import { xmlElement } from '../protocol/xml.js';
-import type { ObjectInfo } from '../storage/types.js';
-import { emptyResponse, ownerXml, requirePermission, smallBody, xmlResponse, type RequestContext } from './context.js';
-import { compareKeys, integerQuery } from './validation.js';
+import { xmlElement, xmlWrap, xmlOptional } from '../protocol/xml.js';
+import { childElement, childElements, childText, parseXml } from '../protocol/xml-input.js';
+import { validateTags } from './validation.js';
+
+const ownerships: ReadonlySet<string> = new Set<ObjectOwnership>(['BucketOwnerEnforced', 'BucketOwnerPreferred', 'ObjectWriter']);
+export const blockedPublicAccess: PublicAccessBlock = {
+  blockPublicAcls: true, ignorePublicAcls: true, blockPublicPolicy: true, restrictPublicBuckets: true,
+};
 
 export async function listBuckets(context: RequestContext): Promise<void> {
-  await requirePermission(context, 's3:ListAllMyBuckets');
-  await smallBody(context, 0);
-  const buckets = await context.store.listBuckets();
-  const contents = buckets.map(({ name, createdAt }) => '<Bucket>' +
-    xmlElement('Name', name) + xmlElement('CreationDate', new Date(createdAt).toISOString()) + '</Bucket>').join('');
-  xmlResponse(context, 'ListAllMyBucketsResult', ownerXml(context) + '<Buckets>' + contents + '</Buckets>');
+  const { principal } = context;
+  if (principal.type === 'anonymous') throw new S3Error('AccessDenied', 'Access Denied');
+  await context.authorize({ action: 's3:ListAllMyBuckets' });
+  const paged = context.query('max-buckets');
+  const limit = paged === undefined ? undefined : limitParameter(paged, 'max-buckets', 10_000);
+  if (limit === 0) throw new S3Error('InvalidArgument', 'Argument max-buckets must be an integer between 1 and 10000');
+  const [prefix, token, region] = [context.query('prefix'), context.query('continuation-token'), context.query('bucket-region')];
+  const owner = principal.account!.canonicalId;
+  const found = region !== undefined && region !== context.settings.region ? [] : await context.store.listBuckets({
+    owner, ...(prefix === undefined ? {} : { prefix }), ...(token ? { after: Buffer.from(token, 'base64url').toString() } : {}),
+    ...(limit === undefined ? {} : { limit: limit + 1 }),
+  });
+  const page = limit === undefined ? found : found.slice(0, limit);
+  const name = displayName(context, owner);
+  context.respondXml('ListAllMyBucketsResult', xmlWrap('Owner', xmlElement('ID', owner) + (name ? xmlElement('DisplayName', name) : '')) +
+    xmlWrap('Buckets', page.map((bucket) => xmlWrap('Bucket', xmlElement('Name', bucket.name) +
+      xmlElement('CreationDate', new Date(bucket.createdAt).toISOString()) + xmlElement('BucketRegion', context.settings.region))).join('')) +
+    (found.length > page.length ? xmlElement('ContinuationToken', Buffer.from(page.at(-1)!.name).toString('base64url')) : '') + xmlOptional('Prefix', prefix));
 }
 
-export async function createBucket(context: RequestContext, bucket: string): Promise<void> {
-  await requirePermission(context, 's3:CreateBucket', bucket);
-  const bytes = await smallBody(context, 64 * 1024);
-  if (bytes.length) {
-    const root = parseXml(bytes, 'CreateBucketConfiguration');
-    const location = childText(root, 'LocationConstraint');
-    if (location !== undefined && location !== context.region) {
-      throw new S3Error('InvalidRequest', 'The bucket region does not match the server region');
-    }
+export async function createBucket(context: RequestContext): Promise<void> {
+  const name = context.bucketName!;
+  const { principal, settings } = context;
+  if (principal.type === 'anonymous') throw new S3Error('AccessDenied', 'Access Denied');
+  validateNewBucketName(name);
+  const document = await context.document();
+  let location: string | undefined;
+  let tags: Record<string, string> | undefined;
+  if (document.length) {
+    const root = parseXml(document, 'CreateBucketConfiguration');
+    location = childText(root, 'LocationConstraint') || undefined;
+    if (childElement(root, 'Bucket') || childElement(root, 'Location')) throw new S3Error('NotImplemented', 'Directory buckets are not supported');
+    const tagList = childElement(root, 'Tags');
+    if (tagList) tags = validateTags(childElements(tagList, 'Tag').map((tag) => [childText(tag, 'Key', true), childText(tag, 'Value', true)] as const), 50);
   }
-  await context.store.createBucket(bucket);
-  context.response.setHeader('location', '/' + bucket);
-  emptyResponse(context);
-}
-
-export async function headBucket(context: RequestContext, bucket: string): Promise<void> {
-  await requirePermission(context, 's3:ListBucket', bucket);
-  await smallBody(context, 0);
-  await context.store.headBucket(bucket);
-  context.response.setHeader('x-amz-bucket-region', context.region);
-  emptyResponse(context);
-}
-
-export async function deleteBucket(context: RequestContext, bucket: string): Promise<void> {
-  await requirePermission(context, 's3:DeleteBucket', bucket);
-  await smallBody(context, 0);
-  await context.store.deleteBucket(bucket);
-  emptyResponse(context, 204);
-}
-
-export async function bucketLocation(context: RequestContext, bucket: string): Promise<void> {
-  await requirePermission(context, 's3:ListBucket', bucket);
-  await smallBody(context, 0);
-  await context.store.headBucket(bucket);
-  xmlResponse(context, 'LocationConstraint', context.region === 'us-east-1' ? '' : context.region);
-}
-
-interface Cursor {
-  readonly bucket: string;
-  readonly prefix: string;
-  readonly delimiter: string;
-  readonly after: string;
-}
-
-function cursorToken(cursor: Cursor): string {
-  return Buffer.from(JSON.stringify(cursor)).toString('base64url');
-}
-
-function parseCursor(token: string, bucket: string, prefix: string, delimiter: string): string {
+  const owner = principal.account!.canonicalId;
+  const ownership = context.option('x-amz-object-ownership');
+  if (ownership !== undefined && !ownerships.has(ownership)) {
+    throw new S3Error('InvalidArgument', 'Invalid x-amz-object-ownership header: ' + ownership, { details: { ArgumentName: 'x-amz-object-ownership', ArgumentValue: ownership } });
+  }
+  await context.authorize({ action: 's3:CreateBucket', bucketName: name, conditions: { 's3:locationconstraint': location } });
+  if (location !== undefined && location !== settings.region && !(location === 'EU' && settings.region === 'eu-west-1')) {
+    throw new S3Error('IllegalLocationConstraintException', `The ${location} location constraint is incompatible for the region specific endpoint this request was sent to.`);
+  }
+  const requested = requestedAcl(context, owner);
+  if (requested) await context.authorize({ action: 's3:PutBucketAcl', bucketName: name });
+  if (ownership !== undefined) await context.authorize({ action: 's3:PutBucketOwnershipControls', bucketName: name });
+  const secure = settings.bucketDefaults !== 'legacy';
+  const effective = ownership ?? (secure ? 'BucketOwnerEnforced' : undefined);
+  if (requested && requested.canned !== 'private' && effective === 'BucketOwnerEnforced') {
+    throw new S3Error('InvalidBucketAclWithObjectOwnership', 'Bucket cannot have ACLs set with ObjectOwnership\'s BucketOwnerEnforced setting');
+  }
+  const access = secure ? blockedPublicAccess : undefined;
+  if (requested && access?.blockPublicAcls && isPublicAcl(requested.acl)) assertPublicAllowed();
+  const lock = context.option('x-amz-bucket-object-lock-enabled');
+  if (lock !== undefined && !/^(?:true|false)$/iu.test(lock)) throw new S3Error('InvalidArgument', 'Invalid x-amz-bucket-object-lock-enabled header');
+  const locked = lock?.toLowerCase() === 'true';
+  if (locked) {
+    await context.authorize({ action: 's3:PutBucketObjectLockConfiguration', bucketName: name });
+    await context.authorize({ action: 's3:PutBucketVersioning', bucketName: name });
+  }
   try {
-    if (!/^[A-Za-z0-9_-]{1,4096}$/u.test(token)) throw new Error();
-    const value: unknown = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
-    if (!value || typeof value !== 'object') throw new Error();
-    const cursor = value as Partial<Cursor>;
-    if (cursor.bucket !== bucket || cursor.prefix !== prefix || cursor.delimiter !== delimiter ||
-      typeof cursor.after !== 'string' || !cursor.after.startsWith(prefix)) throw new Error();
-    return cursor.after;
-  } catch {
-    throw new S3Error('InvalidArgument', 'The continuation token is invalid');
+    await context.store.createBucket({
+      name, owner, ...(locked ? { versioning: 'Enabled' as const, objectLock: {} } : {}),
+      configuration: {
+        ...(effective === undefined ? {} : { ownershipControls: effective }), ...(access ? { publicAccessBlock: access } : {}),
+        acl: requested?.acl ?? privateAcl(owner), ...(tags ? { tagging: tags } : {}),
+      },
+    });
+  } catch (error) {
+    // In us-east-1, creating your own bucket again succeeds and leaves it as it is.
+    const repeated = error instanceof S3Error && error.code === 'BucketAlreadyOwnedByYou' && settings.region === 'us-east-1' && !requested && !locked;
+    if (!repeated) throw error;
   }
+  context.respond(200, { location: '/' + name });
 }
 
-type ListEntry = { readonly kind: 'object'; readonly info: ObjectInfo } |
-  { readonly kind: 'prefix'; readonly value: string };
-
-export async function listObjects(context: RequestContext, bucket: string): Promise<void> {
-  const target = context.target;
-  const type = queryValue(target, 'list-type');
-  if (type !== undefined && type !== '2') throw new S3Error('InvalidArgument', 'Invalid list type');
-  const v2 = type === '2';
-  const prefix = queryValue(target, 'prefix') ?? '';
-  const delimiter = queryValue(target, 'delimiter') ?? '';
-  const encoding = queryValue(target, 'encoding-type');
-  if (encoding !== undefined && encoding !== 'url') throw new S3Error('InvalidArgument', 'Invalid encoding type');
-  const fetchOwner = queryValue(target, 'fetch-owner');
-  if (fetchOwner !== undefined && fetchOwner !== 'true' && fetchOwner !== 'false') {
-    throw new S3Error('InvalidArgument', 'Invalid fetch-owner value');
-  }
-  const encode = (value: string) => encoding === 'url' ? awsEncode(value) : value;
-  const limit = integerQuery(target, 'max-keys', 1000, 1000);
-  const token = queryValue(target, 'continuation-token');
-  const startAfter = queryValue(target, 'start-after');
-  const marker = queryValue(target, 'marker') ?? '';
-  if (!v2 && (token !== undefined || startAfter !== undefined)) {
-    throw new S3Error('InvalidArgument', 'Continuation requires list type 2');
-  }
-  const after = token === undefined ? v2 ? startAfter ?? '' : marker : parseCursor(token, bucket, prefix, delimiter);
-  await requirePermission(context, 's3:ListBucket', bucket, undefined, prefix);
-  await smallBody(context, 0);
-  await context.store.headBucket(bucket);
-  const entries: ListEntry[] = [];
-  let lastPrefix: string | undefined;
-  let last = after;
-  let truncated = false;
-  if (limit > 0) {
-    for await (const info of context.store.listObjects(bucket, prefix, after || undefined)) {
-      if (!info.key.startsWith(prefix)) continue;
-      const delimiterAt = delimiter ? info.key.indexOf(delimiter, prefix.length) : -1;
-      const logical = delimiterAt < 0 ? info.key : info.key.slice(0, delimiterAt + delimiter.length);
-      if (delimiterAt >= 0 && logical === lastPrefix) continue;
-      lastPrefix = delimiterAt < 0 ? undefined : logical;
-      if (after && compareKeys(logical, after) <= 0) continue;
-      if (entries.length === limit) {
-        truncated = true;
-        break;
-      }
-      entries.push(delimiterAt < 0 ? { kind: 'object', info } : { kind: 'prefix', value: logical });
-      last = logical;
-    }
-  }
-  let contents = xmlElement('Name', bucket) + xmlElement('Prefix', encode(prefix)) +
-    (delimiter ? xmlElement('Delimiter', encode(delimiter)) : '') + xmlElement('MaxKeys', limit) +
-    (encoding ? xmlElement('EncodingType', encoding) : '');
-  if (v2) {
-    contents += xmlElement('KeyCount', entries.length);
-    if (token !== undefined) contents += xmlElement('ContinuationToken', token);
-    if (startAfter !== undefined) contents += xmlElement('StartAfter', encode(startAfter));
-    if (truncated) contents += xmlElement('NextContinuationToken', cursorToken({ bucket, prefix, delimiter, after: last }));
-  } else {
-    contents += xmlElement('Marker', encode(marker));
-    if (truncated) contents += xmlElement('NextMarker', encode(last));
-  }
-  contents += xmlElement('IsTruncated', truncated);
-  for (const entry of entries) {
-    if (entry.kind === 'prefix') {
-      contents += '<CommonPrefixes>' + xmlElement('Prefix', encode(entry.value)) + '</CommonPrefixes>';
-    } else {
-      const info = entry.info;
-      const algorithms = Object.keys(info.checksums ?? {}).map((algorithm) => xmlElement('ChecksumAlgorithm', algorithm.toUpperCase())).join('');
-      contents += '<Contents>' + xmlElement('Key', encode(info.key)) +
-        xmlElement('LastModified', new Date(info.lastModified).toISOString()) +
-        xmlElement('ETag', '"' + info.etag + '"') + xmlElement('Size', info.size) +
-        xmlElement('StorageClass', 'STANDARD') + algorithms +
-        (info.checksumType ? xmlElement('ChecksumType', info.checksumType) : '') +
-        (!v2 || fetchOwner === 'true' ? ownerXml(context) : '') + '</Contents>';
-    }
-  }
-  xmlResponse(context, 'ListBucketResult', contents);
+function assertPublicAllowed(): never {
+  throw new S3Error('InvalidBucketAclWithBlockPublicAccessError', 'Bucket cannot have public ACLs set with BlockPublicAccess enabled');
 }
+
+export async function headBucket(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  await context.authorize({ action: 's3:ListBucket', bucket });
+  context.respond(200, { 'x-amz-bucket-region': context.settings.region, 'x-amz-access-point-alias': 'false' });
+}
+
+export async function deleteBucket(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  await context.authorize({ action: 's3:DeleteBucket', bucket });
+  await context.store.deleteBucket(bucket.name);
+  context.respond(204);
+}
+
+export async function getBucketLocation(context: RequestContext): Promise<void> {
+  const bucket = await context.bucket();
+  await context.authorize({ action: 's3:GetBucketLocation', bucket });
+  const { region } = context.settings;
+  context.respondXml('LocationConstraint', region === 'us-east-1' ? '' : region);
+}
+
+export { aclsNotSupported, assertAclAccepted, ownerships, parseTagging };

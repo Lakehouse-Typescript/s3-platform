@@ -1,30 +1,48 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
-import { hostname } from 'node:os';
+import { createHmac, randomUUID } from 'node:crypto';
+import { mkdir, open, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { createChecksum, type ChecksumAlgorithm } from '../protocol/checksums.js';
+import { sealBuffer, sealedSize } from '../crypto/sealed-stream.js';
+import { objectBody, type ObjectBody } from '../protocol/body.js';
+import { multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
 import { S3Error } from '../protocol/errors.js';
-import { SqliteClient } from './sqlite-client.js';
-import type { StoredPart, UploadChecksum } from './sqlite-protocol.js';
+import {
+  BlobFiles, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter,
+} from './blob-files.js';
+import { Claim, InstanceLock } from './instance-lock.js';
+import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
+import { idSequence, nextSequence, sequencedId, type StagedBlob } from './records.js';
+import { readBuffers } from './read-buffers.js';
+import { ThreadClient } from './thread-client.js';
 import type {
-  BucketInfo, ByteRange, CompletedPart, MultipartUploadInfo, ObjectInfo, ObjectMetadata, ObjectStore,
-  OpenObject, PartInfo, WriteConditions,
+  BucketChange, BucketInfo, BucketUsage, ByteRange, CompleteUploadInput, CopyDataInput, CreateBucketInput, CreateUploadInput,
+  DeleteObjectInput, DeleteObjectResult, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
+  NewObjectAttributes, ObjectAddress, ObjectAttributes, ObjectChange, ObjectPart, ObjectStore, ObjectVersion, OpenObject, PartInfo, PutObjectInput, UpdateObjectOptions, UploadAddress,
 } from './types.js';
+import { restoreError, type SerializedError, type WriterArgs, type WriterOperation, type WriterResult } from './writer-protocol.js';
 
+const recycle = (piece: Uint8Array): void => { readBuffers.give(piece); };
 const defaultChecksum: ChecksumAlgorithm = 'crc64nvme';
-const maxObjectBytes = 50 * 1024 ** 4;
-const maxRequestBytes = 5 * 1024 ** 3;
+/** Objects up to this size live inside the database, so writing one costs a share of a single disk flush. */
+const defaultInlineBytes = 65_536;
+/** Multipart objects with more parts than this in the requested range take a lease instead of opening every file. */
+const maxOpenSegments = 16;
 
+/** Settings of a file store. */
 export interface FileObjectStoreOptions {
   readonly directory: string;
+  /** Largest object kept inside the database. */
+  readonly inlineBytes?: number;
   readonly onError?: (error: unknown) => void;
 }
 
-interface StagedBlob {
-  readonly id: string;
-  readonly size: number;
-  readonly md5: string;
-  readonly checksums: Partial<Record<ChecksumAlgorithm, string>>;
+/** What verify found. */
+export interface VerificationReport {
+  readonly objects: number;
+  readonly bytes: number;
+  /** Objects whose data is missing, truncated or does not match its checksum. */
+  readonly damaged: readonly { readonly bucket: string; readonly key: string; readonly versionId: string; readonly reason: string }[];
+  /** Files that no metadata refers to. */
+  readonly orphans: readonly string[];
 }
 
 async function syncDirectory(path: string): Promise<void> {
@@ -32,392 +50,523 @@ async function syncDirectory(path: string): Promise<void> {
   try { await directory.sync(); } finally { await directory.close(); }
 }
 
-async function removeIfPresent(path: string): Promise<void> {
-  try { await unlink(path); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+/** The entity tag. For keys that the server does not hold it must not reveal the MD5 of the content. */
+function entityTag(md5: string, attributes: Pick<ObjectAttributes, 'encryption'>, dataKey: Uint8Array | undefined): string {
+  if (!dataKey || !attributes.encryption || attributes.encryption.algorithm === 'AES256') return md5;
+  return createHmac('sha256', dataKey).update(md5).digest('hex').slice(0, 32);
 }
 
-function metadataOnly(metadata: ObjectMetadata): ObjectMetadata {
+function attributesOnly(input: NewObjectAttributes): ObjectAttributes {
+  const { metadata, owner, storageClass, tags, acl, retention, legalHold, encryption } = input;
   return {
-    userMetadata: { ...metadata.userMetadata },
-    ...(metadata.contentType === undefined ? {} : { contentType: metadata.contentType }),
-    ...(metadata.contentEncoding === undefined ? {} : { contentEncoding: metadata.contentEncoding }),
-    ...(metadata.contentDisposition === undefined ? {} : { contentDisposition: metadata.contentDisposition }),
-    ...(metadata.contentLanguage === undefined ? {} : { contentLanguage: metadata.contentLanguage }),
-    ...(metadata.cacheControl === undefined ? {} : { cacheControl: metadata.cacheControl }),
-    ...(metadata.expires === undefined ? {} : { expires: metadata.expires }),
+    metadata: { userMetadata: {}, ...metadata }, owner, ...(storageClass === undefined ? {} : { storageClass }), ...(tags && Object.keys(tags).length ? { tags } : {}),
+    ...(acl ? { acl } : {}), ...(retention ? { retention } : {}), ...(legalHold ? { legalHold } : {}), ...(encryption ? { encryption } : {}),
   };
 }
 
-async function* readFile(file: FileHandle, size: number, range?: ByteRange): AsyncGenerator<Buffer> {
-  const start = range?.start ?? 0;
-  const end = range?.end ?? size;
-  if (start < 0 || end < start || end > size || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
-    throw new RangeError('Invalid file range');
-  }
-  if (start === end) return;
-  const stream = file.createReadStream({ autoClose: false, start, end: end - 1 });
-  for await (const chunk of stream) yield chunk as Buffer;
-}
-
-function checksumType(algorithm: ChecksumAlgorithm, requested?: 'FULL_OBJECT' | 'COMPOSITE'): 'FULL_OBJECT' | 'COMPOSITE' {
-  const type = requested ?? (algorithm === 'crc64nvme' ? 'FULL_OBJECT' : 'COMPOSITE');
-  if (type === 'FULL_OBJECT' && !['crc32', 'crc32c', 'crc64nvme'].includes(algorithm) ||
-    type === 'COMPOSITE' && algorithm === 'crc64nvme') {
-    throw new S3Error('InvalidRequest', 'The checksum algorithm does not support the requested type');
-  }
-  return type;
-}
-
+/** Stores objects durably in a local directory. Create it with FileObjectStore.open. */
 export class FileObjectStore implements ObjectStore {
   private garbageFlight: Promise<number> | undefined;
-  private closing = false;
-  private closeFlight: Promise<void> | undefined;
+  private garbageWanted = false;
   private recoveryFlight: Promise<void> | undefined;
   private recoveryTimer: NodeJS.Timeout | undefined;
-  private readonly host = hostname();
+  private closeFlight: Promise<void> | undefined;
+  private closing = false;
+  /** The data file behind an opened object, for copies that never pass through this process. */
+  private readonly fileOf = new WeakMap<OpenObject, string>();
 
   private constructor(
     readonly directory: string,
-    private readonly database: SqliteClient,
+    private readonly writer: ThreadClient,
+    private readonly scanner: ThreadClient,
+    private readonly reader: MetadataReader,
+    private readonly files: BlobFiles,
+    private readonly instance: InstanceLock,
+    private readonly inlineBytes: number,
     private readonly onError: ((error: unknown) => void) | undefined,
   ) {}
 
   static async open(options: FileObjectStoreOptions): Promise<FileObjectStore> {
     if (!options.directory) throw new TypeError('A storage directory is required');
+    const inlineBytes = options.inlineBytes ?? defaultInlineBytes;
+    if (!Number.isSafeInteger(inlineBytes) || inlineBytes < 0 || inlineBytes > 16 * 1024 ** 2) throw new TypeError('Invalid inline object size');
     const requested = resolve(options.directory);
     await mkdir(requested, { recursive: true, mode: 0o700 });
     const directory = await realpath(requested);
-    await mkdir(join(directory, 'blobs'), { recursive: true, mode: 0o700 });
-    await mkdir(join(directory, 'staging'), { recursive: true, mode: 0o700 });
+    for (const name of ['blobs', 'instances']) await mkdir(join(directory, name), { recursive: true, mode: 0o700 });
     await syncDirectory(directory);
     await syncDirectory(dirname(directory));
-    const database = new SqliteClient(directory);
-    const store = new FileObjectStore(directory, database, options.onError);
+    const writer = new ThreadClient('./writer-thread.js', directory);
+    let scanner: ThreadClient | undefined;
+    let instance: InstanceLock | undefined;
     try {
-      await database.ready;
+      await writer.ready;
+      scanner = new ThreadClient('./reader-thread.js', directory);
+      await scanner.ready;
+      const lock = instance = InstanceLock.acquire(join(directory, 'instances'));
+      const files = new BlobFiles(join(directory, 'blobs'), {
+        reserve: async (file) => { await writer.call('reserve', { file, instance: lock.id }); },
+        release: async (file) => { await writer.call('release', { file }); store.scheduleGarbage(); },
+      });
+      const store: FileObjectStore = new FileObjectStore(directory, writer, scanner, new MetadataReader(directory), files, instance, inlineBytes, options.onError);
       await store.recover();
       await store.collectGarbage();
       store.recoveryTimer = setInterval(() => store.scheduleRecovery(), 60_000);
       store.recoveryTimer.unref();
       return store;
     } catch (error) {
-      await database.call('close', undefined).catch(() => {});
+      instance?.release();
+      await scanner?.call('close', undefined).catch(() => {});
+      await writer.call('close', undefined).catch(() => {});
       throw error;
     }
   }
 
-  private async recover(): Promise<void> {
-    const staged = await this.database.call('staged', { host: this.host });
-    for (const { id, pid } of staged) {
-      try { process.kill(pid, 0); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
-          await this.database.call('abandonBlob', { id });
-        }
-      }
-    }
-    const pins = await this.database.call('pins', { host: this.host });
-    for (const { pinId, pid } of pins) {
-      try { process.kill(pid, 0); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') await this.database.call('unpin', { pinId });
-      }
-    }
+  private write<K extends WriterOperation>(operation: K, args: WriterArgs<K>): Promise<WriterResult<K>> {
+    return this.writer.call(operation, args) as Promise<WriterResult<K>>;
   }
 
   private report(error: unknown): void {
-    try { this.onError?.(error); } catch { /* Background cleanup continues independently. */ }
+    try { this.onError?.(error); } catch { /* Background work continues independently. */ }
+  }
+
+  // Recovery and garbage collection
+
+  private async recover(): Promise<void> {
+    const directory = join(this.directory, 'instances');
+    // Every process locks its file before it writes to the database, but after a power failure the file may be missing.
+    const vanished = this.reader.instances().filter((instance) => !InstanceLock.exists(directory, instance));
+    for (const instance of [...vanished, ...InstanceLock.abandoned(directory, this.instance.id)]) {
+      await this.write('recover', { instance });
+      InstanceLock.forget(directory, instance);
+    }
   }
 
   private scheduleRecovery(): void {
     if (this.closing || this.recoveryFlight) return;
-    const flight = (async () => { await this.recover(); await this.collectGarbage(); })();
+    const flight = (async () => { await this.recover(); await this.collectGarbage(); })()
+      .catch((error: unknown) => this.report(error))
+      .finally(() => { this.recoveryFlight = undefined; });
     this.recoveryFlight = flight;
-    void flight.catch((error: unknown) => this.report(error)).finally(() => {
-      if (this.recoveryFlight === flight) this.recoveryFlight = undefined;
-    });
   }
 
   private scheduleGarbage(): void {
-    if (!this.closing) void this.collectGarbage().catch((error: unknown) => this.report(error));
+    if (this.closing) return;
+    this.garbageWanted = true;
+    if (this.garbageFlight) return;
+    void this.collectGarbage().catch((error: unknown) => this.report(error));
   }
 
-  async collectGarbage(): Promise<number> {
+  /** Removes files that no object refers to. Returns how many were removed. */
+  collectGarbage(): Promise<number> {
     if (this.garbageFlight) return this.garbageFlight;
-    const work = async () => {
+    const flight = (async () => {
       let removed = 0;
-      for (let batch = 0; batch < 16; batch++) {
-        const ids = await this.database.call('garbage', { limit: 256 });
-        if (!ids.length) break;
-        for (const id of ids) {
-          await removeIfPresent(join(this.directory, 'blobs', id + '.blob'));
-          await removeIfPresent(join(this.directory, 'staging', id + '.tmp'));
+      for (;;) {
+        this.garbageWanted = false;
+        const files = await this.write('garbage', { limit: 512 });
+        if (files.length) {
+          await this.files.remove(files);
+          await this.write('forget', { files });
+          removed += files.length;
         }
-        await syncDirectory(join(this.directory, 'blobs'));
-        await syncDirectory(join(this.directory, 'staging'));
-        await this.database.call('forgetGarbage', { ids });
-        removed += ids.length;
-        if (ids.length < 256) break;
+        if (!files.length && !this.garbageWanted) return removed;
       }
-      return removed;
-    };
-    const flight = work();
+    })().finally(() => { this.garbageFlight = undefined; });
     this.garbageFlight = flight;
-    try { return await flight; }
-    finally { if (this.garbageFlight === flight) this.garbageFlight = undefined; }
+    return flight;
   }
 
-  private async stage(
-    body: AsyncIterable<Uint8Array>, algorithms: readonly ChecksumAlgorithm[], maximumBytes = maxObjectBytes,
-  ): Promise<StagedBlob> {
-    const id = randomUUID();
-    const temporary = join(this.directory, 'staging', id + '.tmp');
-    const destination = join(this.directory, 'blobs', id + '.blob');
-    await this.database.call('reserveBlob', { id, pid: process.pid, host: this.host });
-    let file: FileHandle | undefined;
-    try {
-      file = await open(temporary, 'wx', 0o600);
-      const md5 = createHash('md5');
-      const checksums = new Map([...new Set(algorithms)].map((algorithm) => [algorithm, createChecksum(algorithm)]));
-      let size = 0;
-      for await (const bytes of body) {
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength > maximumBytes - size) {
-          throw new S3Error('EntityTooLarge', 'The object exceeds the storage size limit');
-        }
-        size += bytes.byteLength;
-        md5.update(bytes);
-        for (const checksum of checksums.values()) checksum.update(bytes);
-        let offset = 0;
-        while (offset < bytes.byteLength) {
-          const { bytesWritten } = await file.write(bytes, offset, bytes.byteLength - offset);
-          if (!bytesWritten) throw new Error('The object file could not be written');
-          offset += bytesWritten;
-        }
-      }
-      await file.sync();
-      await file.close();
-      file = undefined;
-      await rename(temporary, destination);
-      await syncDirectory(join(this.directory, 'blobs'));
-      await syncDirectory(join(this.directory, 'staging'));
-      return {
-        id, size, md5: md5.digest('hex'),
-        checksums: Object.fromEntries([...checksums].map(([algorithm, checksum]) => [algorithm, checksum.digest().toString('base64')])),
-      };
-    } catch (error) {
-      await file?.close().catch(() => {});
-      await this.database.call('abandonBlob', { id }).catch(() => {});
-      this.scheduleGarbage();
-      throw error;
-    }
-  }
+  // Buckets
 
-  private async abandon(id: string): Promise<void> {
-    await this.database.call('abandonBlob', { id });
+  async listBuckets(input: { readonly owner?: string; readonly prefix?: string; readonly after?: string; readonly limit?: number } = {}): Promise<readonly BucketInfo[]> {
+    return this.reader.listBuckets(input);
+  }
+  createBucket(input: CreateBucketInput): Promise<BucketInfo> { return this.write('createBucket', input); }
+  async getBucket(bucket: string): Promise<BucketInfo> { return this.reader.bucket(bucket); }
+  updateBucket(bucket: string, change: BucketChange): Promise<void> { return this.write('updateBucket', { bucket, change }); }
+  async deleteBucket(bucket: string): Promise<void> {
+    await this.write('deleteBucket', { bucket });
     this.scheduleGarbage();
   }
+  async bucketUsage(bucket: string): Promise<BucketUsage> { return this.reader.usage(bucket); }
 
-  listBuckets(): Promise<readonly BucketInfo[]> { return this.database.call('listBuckets', undefined); }
-  createBucket(bucket: string): Promise<void> { return this.database.call('createBucket', { bucket }); }
-  headBucket(bucket: string): Promise<BucketInfo> { return this.database.call('headBucket', { bucket }); }
-  deleteBucket(bucket: string): Promise<void> { return this.database.call('deleteBucket', { bucket }); }
+  // Listings
 
-  async *listObjects(bucket: string, prefix: string, after?: string): AsyncGenerator<ObjectInfo> {
-    const id = randomUUID();
-    await this.database.call('beginListing', { id, bucket });
-    try {
-      let cursor = after;
-      for (;;) {
-        const page = await this.database.call('listObjects', {
-          id, bucket, prefix, ...(cursor === undefined ? {} : { after: cursor }), limit: 1024,
-        });
-        yield* page;
-        if (page.length < 1024) return;
-        cursor = page[page.length - 1]!.key;
-      }
-    } finally { await this.database.call('endListing', { id }); }
+  listObjects(input: ListObjectsInput): Promise<ListPage<ObjectVersion>> {
+    return this.scanner.call('listObjects', input) as Promise<ListPage<ObjectVersion>>;
+  }
+  listVersions(input: ListVersionsInput): Promise<ListPage<ObjectVersion>> {
+    return this.scanner.call('listVersions', input) as Promise<ListPage<ObjectVersion>>;
+  }
+  listUploads(input: ListUploadsInput): Promise<ListPage<MultipartUploadInfo>> {
+    return this.scanner.call('listUploads', input) as Promise<ListPage<MultipartUploadInfo>>;
   }
 
-  private async openPinned(blobId: string, pinId: string): Promise<FileHandle> {
-    let file: FileHandle | undefined;
-    try {
-      file = await open(join(this.directory, 'blobs', blobId + '.blob'), 'r');
-      const garbage = await this.database.call('unpin', { pinId });
-      if (garbage) this.scheduleGarbage();
-      return file;
-    } catch (error) {
-      await file?.close().catch(() => {});
-      await this.database.call('unpin', { pinId }).catch((failure: unknown) => this.report(failure));
-      throw error;
+  // Reads
+
+  async getObject(address: ObjectAddress): Promise<ObjectVersion> { return this.reader.object(address).info; }
+
+  async objectParts(address: ObjectAddress): Promise<readonly ObjectPart[]> {
+    const { blob } = this.reader.object(address);
+    if (!blob?.startsWith('u:')) return [];
+    return this.reader.segments(blob.slice(2)).map(({ number, size, start, checksums }) =>
+      ({ partNumber: number, size, offset: start, ...(checksums ? { checksums } : {}) }));
+  }
+
+  private async source(blob: string): Promise<BlobSource | undefined> {
+    if (blob.startsWith('i:')) {
+      const data = this.reader.inlineData(Number(blob.slice(2)));
+      return data && new InlineSource(data);
+    }
+    try { return await this.files.open(blob.slice(2)); }
+    catch (error) { if (isMissing(error)) return; throw error; }
+  }
+
+  async openObject(address: ObjectAddress): Promise<OpenObject> {
+    // Replacing an object removes its old data soon afterwards. When that happens
+    // between the lookup and the open, look again: the new object is already there.
+    for (let attempt = 0; ; attempt++) {
+      const located = this.reader.object(address);
+      const opened = await this.openLocated(located);
+      if (opened) return opened;
+      if (attempt >= 10) throw new Error(`The data of object ${JSON.stringify(address.key)} is missing`);
     }
   }
 
-  async openObject(bucket: string, key: string): Promise<OpenObject> {
-    const pinId = randomUUID();
-    const { blobId, info } = await this.database.call('pinObject', { bucket, key, pinId, pid: process.pid, host: this.host });
-    const file = await this.openPinned(blobId, pinId);
+  private async openLocated({ info, blob }: LocatedObject): Promise<OpenObject | undefined> {
+    if (blob === null) return { info, read: () => readPlain(new InlineSource(new Uint8Array()), 0, 0), close: () => Promise.resolve() };
+    if (blob.startsWith('u:')) return this.openSegments(info, blob.slice(2));
+    const source = await this.source(blob);
+    if (!source) return;
+    let closed = false;
+    const opened: OpenObject = {
+      info,
+      read: (range, dataKey) => readRange(source, info.size, range, dataKey),
+      recycle,
+      close: async () => { if (!closed) { closed = true; await source.close(); } },
+    };
+    if (blob.startsWith('f:')) this.fileOf.set(opened, blob.slice(2));
+    return opened;
+  }
+
+  private async openSegments(info: ObjectVersion, upload: string): Promise<OpenObject | undefined> {
+    // Opened files survive their removal. With many parts, a lease keeps the parts and their files in place instead.
+    const opened = new Map<string, BlobSource>();
+    let segments: Segment[] | undefined;
+    const closeAll = async () => { await Promise.all([...opened.values()].map((source) => source.close())); };
+    const partCount = info.partCount ?? 1;
+    let lease: string | undefined;
+    if (partCount > maxOpenSegments) {
+      lease = randomUUID();
+      await this.write('lease', { id: lease, upload, instance: this.instance.id });
+      if (!this.reader.segments(upload, 0, 1).length && info.size > 0) {
+        await this.write('endLease', { id: lease });
+        return;
+      }
+    } else {
+      segments = this.reader.segments(upload);
+      for (const segment of segments) {
+        const source = await this.source(segment.blob);
+        if (!source) { await closeAll(); return; }
+        opened.set(segment.blob, source);
+      }
+      if (!opened.size && info.size > 0) return;
+    }
+    const readSegments = async function* (this: FileObjectStore, range?: ByteRange, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
+      const { start, end } = checkedRange(range, info.size);
+      if (start === end) return;
+      for (const segment of segments ?? this.reader.segments(upload, start, end)) {
+        if (segment.start >= end || segment.start + segment.size <= start) continue;
+        const source = opened.get(segment.blob) ?? await this.source(segment.blob);
+        if (!source) throw new Error('A part of the object is missing');
+        try { yield* readSegment(source, segment, start, end, dataKey); }
+        finally { if (!opened.has(segment.blob)) await source.close(); }
+      }
+    }.bind(this);
     let closed = false;
     return {
-      info,
-      read(range) {
-        if (closed) throw new Error('The object is closed');
-        return readFile(file, info.size, range);
+      info, read: readSegments, recycle,
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        await closeAll();
+        if (lease !== undefined) {
+          await this.write('endLease', { id: lease });
+          this.scheduleGarbage();
+        }
       },
-      async close() { if (!closed) { closed = true; await file.close(); } },
     };
   }
 
-  async putObject(
-    bucket: string, key: string, body: AsyncIterable<Uint8Array>, metadata: ObjectMetadata,
-    conditions: WriteConditions, checksum: ChecksumAlgorithm = defaultChecksum,
-  ): Promise<ObjectInfo> {
-    const staged = await this.stage(body, [checksum], maxRequestBytes);
-    const info: ObjectInfo = {
-      ...metadataOnly(metadata), key, size: staged.size, etag: staged.md5, lastModified: Date.now(),
-      checksums: staged.checksums, checksumType: 'FULL_OBJECT',
-    };
+  // Writes
+
+  /** Stores data where no request can see it yet: in memory for small objects, otherwise in a durable file. */
+  private async stage(body: ObjectBody, dataKey?: Uint8Array): Promise<{ blob: StagedBlob; size: number }> {
+    let size = 0;
+    let chunks: Uint8Array[] = [];
+    let file: BlobWriter | undefined;
     try {
-      await this.database.call('publishObject', { bucket, key, blobId: staged.id, info, conditions });
+      if ((body.size ?? 0) > this.inlineBytes) file = await this.files.create(dataKey);
+      for await (const chunk of body) {
+        size += chunk.byteLength;
+        if (file) { await file.write(chunk); continue; }
+        chunks.push(chunk);
+        if (size <= this.inlineBytes) continue;
+        file = await this.files.create(dataKey);
+        for (const earlier of chunks) await file.write(earlier);
+        chunks = [];
+      }
+      if (file) return { blob: { file: await file.finish() }, size };
     } catch (error) {
-      await this.abandon(staged.id).catch((failure: unknown) => this.report(failure));
+      await file?.abort().catch((failure: unknown) => this.report(failure));
+      throw error;
+    }
+    const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+    return { blob: { inline: dataKey ? sealBuffer(dataKey, data) : data }, size };
+  }
+
+  private async publish<T>(blob: StagedBlob, action: () => Promise<T>): Promise<T> {
+    try {
+      const result = await action();
+      this.scheduleGarbage();
+      return result;
+    } catch (error) {
+      if ('file' in blob) await this.files.discard(blob.file).catch((failure: unknown) => this.report(failure));
+      throw error;
+    }
+  }
+
+  async putObject(input: PutObjectInput, body: ObjectBody): Promise<ObjectVersion> {
+    const { blob, size } = await this.stage(body, input.dataKey);
+    return this.publish(blob, () => {
+      const { md5, checksums } = body.digests();
+      return this.write('publishObject', {
+        bucket: input.bucket, key: input.key, attributes: attributesOnly(input), size, etag: entityTag(md5, input, input.dataKey),
+        checksums, checksumType: 'FULL_OBJECT', blob, conditions: input.conditions ?? {}, ...(input.origin ? { origin: input.origin } : {}),
+      });
+    });
+  }
+
+  async copyObject(input: CopyDataInput, sourceDataKey?: Uint8Array): Promise<ObjectVersion> {
+    const { source } = input;
+    const { info } = source;
+    const checksum = input.checksum ?? defaultChecksum;
+    const blob = info.encryption || input.dataKey ? undefined : this.fileOf.get(source);
+    // An unencrypted file whose digests are known can be copied by the kernel.
+    if (blob !== undefined && info.checksums?.[checksum] !== undefined && /^[0-9a-f]{32}$/u.test(info.etag)) {
+      let file: string | undefined;
+      try { file = await this.files.clone(blob); }
+      catch (error) { if (!isMissing(error)) throw error; }
+      if (file !== undefined) {
+        const staged = { file };
+        return this.publish(staged, () => this.write('publishObject', {
+          bucket: input.bucket, key: input.key, attributes: attributesOnly(input), size: info.size, etag: info.etag,
+          checksums: { [checksum]: info.checksums![checksum]! }, checksumType: 'FULL_OBJECT', blob: staged, conditions: input.conditions ?? {},
+          ...(input.origin ? { origin: input.origin } : {}),
+        }));
+      }
+    }
+    return this.putObject(input, objectBody(source.read(undefined, sourceDataKey), [checksum], info.size));
+  }
+
+  async deleteObject(input: DeleteObjectInput): Promise<DeleteObjectResult> {
+    const [result] = await this.deleteObjects([input]);
+    if (result instanceof Error) throw result;
+    return result!;
+  }
+
+  async deleteObjects(inputs: readonly DeleteObjectInput[]): Promise<readonly (DeleteObjectResult | Error)[]> {
+    if (!inputs.length) return [];
+    let results: Awaited<WriterResult<'deleteObjects'>>;
+    try { results = await this.write('deleteObjects', { inputs }); }
+    catch (error) {
+      // A single refused deletion undoes its transaction. Callers expect it in place, like in a larger batch.
+      if (inputs.length === 1 && error instanceof S3Error && error.code !== 'NoSuchBucket') return [error];
       throw error;
     }
     this.scheduleGarbage();
-    return info;
+    return results.map((result) => 'failure' in result ? restoreError(result as SerializedError) : result);
   }
 
-  async deleteObject(bucket: string, key: string, conditions: WriteConditions): Promise<void> {
-    await this.database.call('deleteObject', { bucket, key, conditions });
-    this.scheduleGarbage();
+  updateObject(address: ObjectAddress, change: ObjectChange, options: UpdateObjectOptions = {}): Promise<ObjectVersion> {
+    return this.write('updateObject', { address, change, ...options });
   }
 
-  async createMultipartUpload(
-    bucket: string, key: string, metadata: ObjectMetadata, checksum?: UploadChecksum,
-  ): Promise<MultipartUploadInfo> {
-    const algorithm = checksum?.algorithm ?? defaultChecksum;
+  // Multipart uploads
+
+  async createUpload(input: CreateUploadInput): Promise<MultipartUploadInfo> {
+    const checksumAlgorithm = input.checksumAlgorithm ?? defaultChecksum;
+    const sequence = nextSequence();
     const upload: MultipartUploadInfo = {
-      ...metadataOnly(metadata), key, uploadId: randomUUID(), initiatedAt: Date.now(),
-      checksumAlgorithm: algorithm, checksumType: checksumType(algorithm, checksum?.type),
+      ...attributesOnly(input), key: input.key, uploadId: sequencedId(sequence), initiatedAt: Date.now(), initiator: input.initiator,
+      checksumAlgorithm, checksumType: multipartChecksumType(checksumAlgorithm, input.checksumType),
+      ...(input.checksumAlgorithm ? { checksumRequested: true } : {}),
     };
-    await this.database.call('createUpload', { bucket, upload });
+    await this.write('createUpload', { bucket: input.bucket, upload });
     return upload;
   }
 
-  async putPart(
-    bucket: string, key: string, uploadId: string, partNumber: number,
-    body: AsyncIterable<Uint8Array>, checksum?: ChecksumAlgorithm,
-  ): Promise<PartInfo> {
-    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
-      throw new S3Error('InvalidArgument', 'Invalid part number');
+  /** Finds an unfinished upload, or with `completed` also one that has become an object. */
+  async getUpload(address: UploadAddress, options: { readonly completed?: boolean } = {}): Promise<MultipartUploadInfo> {
+    return this.reader.upload(address, options.completed);
+  }
+
+  async putPart(address: UploadAddress, partNumber: number, body: ObjectBody, dataKey?: Uint8Array): Promise<PartInfo> {
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10_000) {
+      throw new S3Error('InvalidArgument', 'Part number must be an integer between 1 and 10000, inclusive');
     }
-    const upload = await this.database.call('getUpload', { bucket, key, uploadId });
-    const algorithms = [upload.checksumAlgorithm ?? defaultChecksum, ...(checksum ? [checksum] : [])];
-    const staged = await this.stage(body, algorithms, maxRequestBytes);
-    const info: PartInfo = {
-      partNumber, etag: staged.md5, size: staged.size, lastModified: Date.now(), checksums: staged.checksums,
-    };
-    try {
-      await this.database.call('publishPart', { bucket, key, uploadId, blobId: staged.id, info });
-    } catch (error) {
-      await this.abandon(staged.id).catch((failure: unknown) => this.report(failure));
-      throw error;
-    }
+    const upload = this.reader.upload(address);
+    const { blob, size } = await this.stage(body, dataKey);
+    return this.publish(blob, () => {
+      const { md5, checksums } = body.digests();
+      return this.write('publishPart', {
+        bucket: address.bucket, key: address.key, uploadId: address.uploadId, blob,
+        part: { partNumber, size, etag: entityTag(md5, upload, dataKey), checksums },
+      });
+    });
+  }
+
+  async listParts(address: UploadAddress, after: number, limit: number): Promise<{ parts: PartInfo[]; truncated: boolean }> {
+    return this.reader.parts(address, after, limit);
+  }
+
+  async completeUpload(input: CompleteUploadInput): Promise<ObjectVersion> {
+    if (idSequence(input.uploadId) === undefined) this.reader.upload(input);
+    const result = await this.write('completeUpload', input);
     this.scheduleGarbage();
-    return info;
+    return result;
   }
 
-  private async *readParts(bucket: string, key: string, uploadId: string, parts: StoredPart[]): AsyncGenerator<Buffer> {
-    for (const part of parts) {
-      const pinId = randomUUID();
-      await this.database.call('pinPart', { bucket, key, uploadId, partNumber: part.info.partNumber,
-        blobId: part.blobId, pinId, pid: process.pid, host: this.host });
-      const file = await this.openPinned(part.blobId, pinId);
-      try { yield* readFile(file, part.info.size); } finally { await file.close(); }
-    }
-  }
-
-  async completeMultipartUpload(
-    bucket: string, key: string, uploadId: string, requested: readonly CompletedPart[], conditions: WriteConditions,
-    supplied?: { readonly algorithm: ChecksumAlgorithm; readonly value: string },
-    requestedType?: 'FULL_OBJECT' | 'COMPOSITE',
-  ): Promise<ObjectInfo> {
-    const { upload, parts } = await this.database.call('snapshotParts', { bucket, key, uploadId, parts: requested });
-    const algorithm = upload.checksumAlgorithm ?? defaultChecksum;
-    const type = checksumType(algorithm, upload.checksumType);
-    if (requestedType && requestedType !== type) {
-      throw new S3Error('BadDigest', 'The completion checksum type differs from the upload');
-    }
-    if (supplied && supplied.algorithm !== algorithm) {
-      throw new S3Error('InvalidRequest', 'The completion checksum algorithm differs from the upload');
-    }
-    const staged = await this.stage(this.readParts(bucket, key, uploadId, parts), type === 'FULL_OBJECT' ? [algorithm] : []);
-    try {
-      let value: string;
-      if (type === 'FULL_OBJECT') {
-        value = staged.checksums[algorithm]!;
-      } else {
-        const aggregate = createChecksum(algorithm);
-        for (const part of parts) {
-          const checksum = part.info.checksums?.[algorithm];
-          if (!checksum) throw new S3Error('InvalidPart', 'A part is missing its checksum');
-          aggregate.update(Buffer.from(checksum, 'base64'));
-        }
-        value = aggregate.digest().toString('base64') + '-' + parts.length;
-      }
-      if (supplied && supplied.value !== value) throw new S3Error('BadDigest', 'The object checksum does not match');
-      const etag = createHash('md5')
-        .update(Buffer.concat(parts.map((part) => Buffer.from(part.info.etag, 'hex')))).digest('hex') + '-' + parts.length;
-      const info: ObjectInfo = {
-        ...metadataOnly(upload), key, size: staged.size, etag, lastModified: Date.now(),
-        checksums: { [algorithm]: value }, checksumType: type, partCount: parts.length,
-      };
-      await this.database.call('completeUpload', { bucket, key, uploadId, blobId: staged.id, info, parts, conditions });
-      this.scheduleGarbage();
-      return info;
-    } catch (error) {
-      await this.abandon(staged.id).catch((failure: unknown) => this.report(failure));
-      throw error;
-    }
-  }
-
-  async abortMultipartUpload(bucket: string, key: string, uploadId: string): Promise<void> {
-    await this.database.call('abortUpload', { bucket, key, uploadId });
+  async abortUpload(address: UploadAddress): Promise<void> {
+    await this.write('abortUpload', { bucket: address.bucket, key: address.key, uploadId: address.uploadId });
     this.scheduleGarbage();
   }
 
-  listParts(bucket: string, key: string, uploadId: string): Promise<{ upload: MultipartUploadInfo; parts: PartInfo[] }> {
-    return this.database.call('listParts', { bucket, key, uploadId });
-  }
+  // Documents: small JSON records for other parts of the server, such as identities
 
-  async *listMultipartUploads(bucket: string): AsyncGenerator<MultipartUploadInfo> {
-    const id = randomUUID();
-    await this.database.call('beginListing', { id, bucket });
-    try {
-      let afterKey: string | undefined;
-      let afterId: string | undefined;
+  document(kind: string, name: string): { value: string; revision: number } | undefined { return this.reader.document(kind, name); }
+  documents(kind: string, limit?: number): { name: string; value: string; revision: number }[] { return this.reader.documents(kind, limit); }
+  putDocument(kind: string, name: string, value: string, revision?: number): Promise<number> {
+    return this.write('putDocument', { kind, name, value, ...(revision === undefined ? {} : { revision }) });
+  }
+  deleteDocument(kind: string, name: string): Promise<boolean> { return this.write('deleteDocument', { kind, name }); }
+
+  /** Takes a role that only one of the processes on this directory can have. Ends with the process at the latest. */
+  claim(role: string): Claim | undefined { return Claim.take(this.directory, role); }
+
+  // Maintenance
+
+  /** Reads everything back and compares it with the metadata. Safe to run while the store is in use. */
+  async verify(options: { readonly dataKey?: (info: ObjectVersion) => Uint8Array | undefined } = {}): Promise<VerificationReport> {
+    const damaged: VerificationReport['damaged'][number][] = [];
+    let objects = 0;
+    let bytes = 0;
+    const known = new Set<string>();
+    for (const bucket of this.reader.bucketNames()) {
+      let marker: { keyMarker: string; versionIdMarker: string } | undefined;
       for (;;) {
-        const page = await this.database.call('listUploads', {
-          id, bucket, ...(afterKey === undefined ? {} : { afterKey }), ...(afterId === undefined ? {} : { afterId }), limit: 1024,
-        });
-        yield* page;
-        if (page.length < 1024) return;
-        afterKey = page[page.length - 1]!.key;
-        afterId = page[page.length - 1]!.uploadId;
+        const page = await this.listVersions({ bucket, limit: 1000, ...marker });
+        for (const { item } of page.entries) {
+          if (!item || item.deleteMarker) continue;
+          objects++;
+          const reason = await this.damage(bucket, item, options.dataKey);
+          if (reason === undefined) bytes += item.size;
+          else damaged.push({ bucket, key: item.key, versionId: item.versionId, reason });
+        }
+        const last = page.entries.at(-1)?.item;
+        if (!page.truncated || !last) break;
+        marker = { keyMarker: last.key, versionIdMarker: last.versionId };
       }
-    } finally { await this.database.call('endListing', { id }); }
+    }
+    // Look at the directories before the references: a file published in between is then always known.
+    const present: string[] = [];
+    for (const directory of await readdir(join(this.directory, 'blobs'))) {
+      for (const name of await readdir(join(this.directory, 'blobs', directory)).catch(() => [])) present.push(directory + '/' + name);
+    }
+    this.reader.snapshot(() => {
+      for (const file of this.reader.transientFiles()) known.add(file);
+      for (const { file } of this.reader.references()) known.add(file);
+    });
+    const orphans: string[] = [];
+    for (const file of present) {
+      if (!known.has(file) && await stat(this.files.path(file)).then(() => true, () => false)) orphans.push(file);
+    }
+    return { objects, bytes, damaged, orphans };
   }
+
+  private async damage(bucket: string, info: ObjectVersion, resolveKey?: (info: ObjectVersion) => Uint8Array | undefined): Promise<string | undefined> {
+    let opened: OpenObject | undefined;
+    try {
+      const dataKey = info.encryption && resolveKey?.(info);
+      if (info.encryption && !dataKey) return await this.encryptedDamage(bucket, info);
+      opened = await this.openObject({ bucket, key: info.key, versionId: info.versionId });
+      const [algorithm, expected] = Object.entries(info.checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
+      const body = objectBody(opened.read(undefined, dataKey), algorithm ? [algorithm] : []);
+      let size = 0;
+      for await (const chunk of body) size += chunk.byteLength;
+      if (size !== info.size) return `expected ${info.size} bytes but found ${size}`;
+      const { md5, checksums } = body.digests();
+      if (algorithm && info.checksumType !== 'COMPOSITE' && checksums[algorithm] !== expected) return `the ${algorithm} checksum does not match`;
+      if (!info.encryption && /^[0-9a-f]{32}$/u.test(info.etag) && md5 !== info.etag) return 'the MD5 digest does not match';
+      return;
+    } catch (error) {
+      if (error instanceof S3Error && (error.code === 'NoSuchVersion' || error.code === 'NoSuchKey' || error.code === 'NoSuchBucket')) return;
+      return error instanceof Error ? error.message : 'the object cannot be read';
+    } finally { await opened?.close(); }
+  }
+
+  /** Without the key, at least check that every stored byte range is present. */
+  private async encryptedDamage(bucket: string, info: ObjectVersion): Promise<string | undefined> {
+    const { blob } = this.reader.object({ bucket, key: info.key, versionId: info.versionId });
+    const pieces = blob?.startsWith('u:') ? this.reader.segments(blob.slice(2)) : [{ blob: blob!, size: info.size }];
+    for (const piece of pieces) {
+      const source = await this.source(piece.blob);
+      if (!source) return 'the data is missing';
+      try { const size = sealedSize(piece.size); if (size > 0) await source.read(size - 1, 1); } finally { await source.close(); }
+    }
+    return;
+  }
+
+  /** Fails unless the store can read and write. */
+  async check(): Promise<void> {
+    this.reader.listBuckets({ limit: 1 });
+    await Promise.all([this.write('forget', { files: [] }), this.scanner.call('check', undefined)]);
+  }
+
+  /** Lets `await using` close the store. */
+  [Symbol.asyncDispose](): Promise<void> { return this.close(); }
 
   close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight;
     this.closing = true;
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
     this.closeFlight = (async () => {
-      await this.recoveryFlight?.catch((error: unknown) => this.report(error));
-      await this.garbageFlight?.catch((error: unknown) => this.report(error));
+      await this.recoveryFlight;
+      await this.garbageFlight?.catch(() => {});
+      await this.files.close();
       await this.collectGarbage().catch((error: unknown) => this.report(error));
-      await this.database.call('close', undefined);
+      this.reader.close();
+      await this.scanner.call('close', undefined).catch((error: unknown) => this.report(error));
+      try { await this.writer.call('close', undefined); } finally { this.instance.release(); }
     })();
     return this.closeFlight;
   }
+}
+
+function checkedRange(range: ByteRange | undefined, size: number): ByteRange {
+  const { start, end } = range ?? { start: 0, end: size };
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > size) throw new RangeError('Invalid byte range');
+  return { start, end };
+}
+
+function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
+  const { start, end } = checkedRange(range, size);
+  return dataKey ? readSealed(source, dataKey, size, start, end) : readPlain(source, start, end);
+}
+
+function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
+  return readRange(source, segment.size, {
+    start: Math.max(0, start - segment.start), end: Math.min(segment.size, end - segment.start),
+  }, dataKey);
 }

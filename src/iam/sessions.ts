@@ -1,0 +1,151 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { parsePolicy, type Policy } from './policy.js';
+import type { Account, Principal } from './principal.js';
+import type { AccessCredential } from './static.js';
+import { S3Error } from '../protocol/errors.js';
+
+/** An identity without keys of its own. Whoever it trusts can ask for temporary credentials that act as this role. */
+export interface Role {
+  readonly arn: string;
+  readonly account: Account;
+  readonly id: string;
+  readonly name: string;
+  readonly policies: readonly Policy[];
+  /** Who may assume the role. */
+  readonly trust: Policy;
+  readonly maximumSeconds: number;
+}
+
+/** Credentials that stop working at a point in time. */
+export interface TemporaryCredentials {
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly sessionToken: string;
+  readonly expiresAt: number;
+  readonly principal: Principal;
+}
+
+/**
+ * What a session is allowed to do: what a role may, what the owner of the access key may, or the part
+ * of the latter that a policy names. A policy is optional for the first kind, and only takes away.
+ */
+export type SessionRequest =
+  | { readonly type: 'role'; readonly role: string; readonly name: string; readonly policy?: string }
+  | { readonly type: 'user' }
+  | { readonly type: 'federated'; readonly name: string; readonly policy?: string };
+
+/** The contents of a session token. */
+interface SessionClaims {
+  readonly accessKeyId: string;
+  /** The permanent access key that vouches for the session. */
+  readonly issuer: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly session: SessionRequest;
+}
+
+/** A session whose token was checked before. */
+interface KnownSession extends AccessCredential {
+  readonly accessKeyId: string;
+  readonly expiresAt: number;
+}
+
+const maximumCachedSessions = 1000;
+const everything = parsePolicy({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] }, { kind: 'identity' });
+const invalidToken = () => new S3Error('InvalidToken', 'The provided token is malformed or otherwise invalid.');
+
+/** Letters and digits as in the access key IDs of AWS. */
+function randomKeyId(): string {
+  return 'ASIA' + Array.from(randomBytes(16), (byte) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[byte & 31]).join('');
+}
+
+/**
+ * Issues temporary credentials, and recognizes them again. Nothing is stored. A token holds the claims of its session,
+ * signed with a key that comes from the secret of the access key it was issued to. Every process with the same
+ * configuration accepts it therefore, and it ends together with that access key or its role.
+ */
+export class SessionIssuer {
+  private readonly sessions = new Map<string, KnownSession>();
+
+  constructor(private readonly keys: ReadonlyMap<string, AccessCredential>, private readonly roles: ReadonlyMap<string, Role>) {}
+
+  /** Finds a role by its ARN. */
+  role(arn: string): Role | undefined { return this.roles.get(arn); }
+
+  /** Creates credentials in the name of a permanent access key. The caller has checked that its owner may have them. */
+  issue(issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
+    const issuedAt = Date.now();
+    const claims: SessionClaims = { accessKeyId: randomKeyId(), issuer, issuedAt, expiresAt: issuedAt + seconds * 1000, session };
+    const credential = this.credential(claims);
+    const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const { token, secret } = this.seal(issuer, payload);
+    return {
+      accessKeyId: claims.accessKeyId, secretAccessKey: secret, sessionToken: `${payload}.${token.toString('base64url')}`,
+      expiresAt: claims.expiresAt, principal: credential,
+    };
+  }
+
+  /** Finds the secret and the identity of temporary credentials. */
+  resolve(accessKeyId: string, sessionToken: string): AccessCredential {
+    let found = this.sessions.get(sessionToken);
+    if (!found) {
+      const [payload = '', signature = '', ...rest] = sessionToken.split('.');
+      const claims = this.claims(payload);
+      const { token, secret } = this.seal(claims.issuer, payload);
+      const supplied = Buffer.from(signature, 'base64url');
+      if (rest.length || supplied.length !== token.length || !timingSafeEqual(supplied, token)) throw invalidToken();
+      found = {
+        secretAccessKey: secret, sessionToken, accessKeyId: claims.accessKeyId, issuer: claims.issuer, expiresAt: claims.expiresAt,
+        principal: this.credential(claims),
+      };
+      if (this.sessions.size >= maximumCachedSessions) this.sessions.delete(this.sessions.keys().next().value!);
+      this.sessions.set(sessionToken, found);
+    }
+    if (found.accessKeyId !== accessKeyId) throw invalidToken();
+    if (Date.now() >= found.expiresAt) {
+      this.sessions.delete(sessionToken);
+      throw new S3Error('ExpiredToken', 'The provided token has expired.');
+    }
+    return found;
+  }
+
+  /** Reads claims that are not trusted yet. */
+  private claims(payload: string): SessionClaims {
+    try {
+      const claims = JSON.parse(Buffer.from(payload, 'base64url').toString()) as SessionClaims;
+      if (typeof claims.issuer === 'string') return claims;
+    } catch { /* Reported below. */ }
+    throw invalidToken();
+  }
+
+  private seal(issuer: string, payload: string): { readonly token: Buffer; readonly secret: string } {
+    const parent = this.keys.get(issuer);
+    if (!parent) throw invalidToken();
+    const key = createHmac('sha256', parent.secretAccessKey).update('s3-platform session').digest();
+    const derive = (purpose: string) => createHmac('sha256', key).update(purpose + '\n' + payload).digest();
+    return { token: derive('token'), secret: derive('secret').subarray(0, 30).toString('base64') };
+  }
+
+  /** Who a session acts as. Follows the current configuration of its role or user. */
+  private credential({ issuer, session }: SessionClaims): Principal {
+    const parent = this.keys.get(issuer)?.principal;
+    if (!parent?.account) throw invalidToken();
+    if (session.type === 'user') return parent;
+    const { name, policy } = session;
+    const sessionPolicies = policy === undefined ? undefined : [parsePolicy(policy, { kind: 'identity' })];
+    if (session.type === 'federated') {
+      const { account } = parent;
+      return {
+        type: 'session', account, name, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`,
+        // Without a policy, a federated user starts with no permissions.
+        policies: parent.type === 'root' ? [everything] : parent.policies, sessionPolicies: sessionPolicies ?? [],
+      };
+    }
+    const role = this.roles.get(session.role);
+    if (!role) throw invalidToken();
+    return {
+      type: 'session', account: role.account, name, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
+      userId: `${role.id}:${name}`, policies: role.policies, ...(sessionPolicies ? { sessionPolicies } : {}),
+    };
+  }
+}

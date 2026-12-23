@@ -135,6 +135,41 @@ test('lifecycle rules reach every page of a large bucket', async () => {
   await worker.stop();
 });
 
+test('lifecycle rules that are taken back have no effect any more, also during a run', async () => {
+  const owner = s3.accounts.byId(users.owner.account).canonicalId;
+  const later = Date.now() + 3 * day;
+  for (const [when, action] of [['getBucket', 'object'], ['listVersions', 'object'], ['listUploads', 'upload'], ['listBuckets', 'upload']]) {
+    const Bucket = await s3.bucket();
+    if (action === 'object') await s3.put(Bucket, 'precious', 'x');
+    else await s3.store.createUpload({ bucket: Bucket, key: 'precious', owner, initiator: owner });
+    await lifecycle(Bucket, action === 'object' ? { Expiration: { Days: 1 } } : { AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 } });
+    let changed = false;
+    // The owner changes the bucket right after the worker has looked at something.
+    const store = new Proxy(s3.store, { get: (target, name) => name === when ? async (input) => {
+      const result = await target[name](input);
+      if (!changed && [Bucket, undefined].includes(input.bucket ?? (typeof input === 'string' ? input : undefined))) {
+        changed = true;
+        await s3.run('DeleteBucketLifecycle', { Bucket });
+      }
+      return result;
+    } : typeof target[name] === 'function' ? target[name].bind(target) : target[name] });
+    const worker = new LifecycleWorker({ store, onError: (error) => { throw error; } });
+    await worker.run(later);
+    await worker.stop();
+    assert.ok(changed);
+    assert.equal(action === 'object' ? (await keys(Bucket)).length : (await s3.store.listUploads({ bucket: Bucket, limit: 10 })).entries.length, 1, when);
+  }
+});
+
+test('lifecycle rules can wait very long, but not longer than times can be written', async () => {
+  const Bucket = await s3.bucket();
+  await lifecycle(Bucket, { Expiration: { Days: 2 ** 31 - 1 }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 ** 31 - 1 } });
+  await s3.put(Bucket, 'a', 'x');
+  assert.match((await s3.run('HeadObject', { Bucket, Key: 'a' })).Expiration, /^expiry-date="Sat, 13 Sep 275760 00:00:00 GMT"/u);
+  await assert.rejects(lifecycle(Bucket, { Expiration: { Days: 2 ** 31 } }), fails(400, 'InvalidArgument'));
+  await assert.rejects(lifecycle(Bucket, { AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1e10 } }), fails(400, 'InvalidArgument'));
+});
+
 test('the lifecycle worker runs on its own', async () => {
   const Bucket = await s3.bucket();
   await s3.put(Bucket, 'a');

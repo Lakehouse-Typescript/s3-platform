@@ -207,6 +207,11 @@ test('CLI shares the work between processes', async (t) => {
   assert.equal((await run(ListObjectsV2Command)).KeyCount, 60);
 });
 
+test('a worker that cannot be replaced at once is replaced later', async () => {
+  const { stdout } = await promisify(execFile)(process.execPath, [new URL('support/pool.mjs', import.meta.url).pathname], { timeout: 20_000 });
+  assert.deepEqual(stdout.trimEnd().split('\n'), ['A worker stopped (SIGKILL), starting another one', 'A worker could not start', 'complete again']);
+});
+
 test('CLI keeps users of the IAM API, and all processes know them', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 's3-platform-users-'));
   const keys = join(directory, 'keys.json');

@@ -48,9 +48,12 @@ function midnight(value: string): number {
   return time;
 }
 
+const maximumDays = 2 ** 31 - 1;
+
 function positive(value: number | undefined, name: string, minimum = 1): number {
   if (value === undefined) return malformed();
   if (value < minimum) return invalid(`'${name}' for ${minimum === 1 ? 'Expiration action must be a positive integer' : 'Transition action must be nonnegative'}`);
+  if (value > maximumDays) return invalid(`'${name}' must not be greater than ${maximumDays}`);
   return value;
 }
 
@@ -185,9 +188,12 @@ export function tooSmall({ transitionMinimumSize }: LifecycleConfiguration, { fi
   return transitionMinimumSize === 'all_storage_classes_128K' || storageClass !== 'GLACIER' && storageClass !== 'DEEP_ARCHIVE';
 }
 
+/** No Date can be later. */
+const latest = 8.64e15;
+
 /** Lifecycle days end at the next midnight UTC. A test server may use shorter days, which end exactly on time. */
 export function dueAfter(since: number, days: number, dayMs = 86_400_000): number {
-  const due = since + days * dayMs;
+  const due = Math.min(since + days * dayMs, latest);
   return dayMs === 86_400_000 ? Math.ceil(due / dayMs) * dayMs : due;
 }
 

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { objectBody } from '../dist/protocol/body.js';
 import { FileObjectStore } from '../dist/storage/file-store.js';
+import { InstanceLock, isBusy } from '../dist/storage/instance-lock.js';
 
 const plain = { metadata: { userMetadata: {} }, owner: 'owner' };
 const md5 = (bytes) => createHash('md5').update(bytes).digest('hex');
@@ -354,6 +355,68 @@ test('verification finds truncated, changed, missing and unknown files', async (
   assert.deepEqual(report.damaged.map(({ key }) => key), ['changed', 'missing', 'short']);
   assert.equal(report.orphans.length, 1);
   await other.close();
+});
+
+test('verification checks the parts of an object whose checksum is made of theirs', async (t) => {
+  const other = await FileObjectStore.open({ directory: join(root, 'verify-parts'), onError });
+  t.after(() => other.close());
+  await other.createBucket({ name: 'verify', owner: 'owner' });
+  const { uploadId } = await other.createUpload({ ...plain, bucket: 'verify', key: 'key', initiator: 'owner', checksumAlgorithm: 'sha256', checksumType: 'COMPOSITE' });
+  const address = { bucket: 'verify', key: 'key', uploadId };
+  const parts = [];
+  for (const size of [5 * 1024 ** 2, 100_000]) parts.push(await other.putPart(address, parts.length + 1, objectBody(randomBytes(size), ['sha256'])));
+  const info = await other.completeUpload({ ...address, parts });
+  assert.equal(info.checksumType, 'COMPOSITE');
+  assert.deepEqual((await other.verify()).damaged, []);
+  for (const file of await blobFiles(other.directory)) {
+    const bytes = await readFile(file);
+    bytes[77_777] ^= 1;
+    await writeFile(file, bytes);
+    assert.match((await other.verify()).damaged[0].reason, /checksum of part \d does not match/u);
+    bytes[77_777] ^= 1;
+    await writeFile(file, bytes);
+  }
+  assert.deepEqual((await other.verify()).damaged, []);
+});
+
+test('a multipart object that cannot be opened leaves no open files', async (t) => {
+  const other = await FileObjectStore.open({ directory: join(root, 'broken-parts'), onError });
+  t.after(() => other.close());
+  await other.createBucket({ name: 'broken', owner: 'owner' });
+  const { uploadId } = await other.createUpload({ ...plain, bucket: 'broken', key: 'key', initiator: 'owner' });
+  const parts = [];
+  let last;
+  for (const partNumber of [1, 2, 3]) {
+    const known = new Set(await blobFiles(other.directory));
+    parts.push(await other.putPart({ bucket: 'broken', key: 'key', uploadId }, partNumber, objectBody(randomBytes(5 * 1024 ** 2))));
+    last = (await blobFiles(other.directory)).find((file) => !known.has(file));
+  }
+  await other.completeUpload({ bucket: 'broken', key: 'key', uploadId, parts });
+  const count = () => readdir('/proc/self/fd').then((list) => list.length, () => t.skip('The system does not tell which files are open'));
+  await rm(last);
+  await symlink(last, last);
+  const open = await count();
+  for (let attempt = 0; attempt < 10; attempt++) await assert.rejects(other.openObject({ bucket: 'broken', key: 'key' }), { code: 'ELOOP' });
+  assert.ok(await count() < open + 5);
+});
+
+test('the lock of a server that just starts is not taken for one that was left behind', async () => {
+  const directory = await mkdtemp(join(root, 'locks-'));
+  const [mine, running] = [InstanceLock.acquire(directory), InstanceLock.acquire(directory)];
+  new DatabaseSync(join(directory, 'left.lock')).close();
+  const found = [];
+  for (const { id, remove } of InstanceLock.abandoned(directory, mine.id)) {
+    found.push(id);
+    // Whoever has just created this file cannot lock it now, and takes another one.
+    const starting = new DatabaseSync(join(directory, id + '.lock'));
+    assert.throws(() => starting.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;'), isBusy);
+    remove();
+    starting.close();
+  }
+  assert.deepEqual(found, ['left']);
+  assert.deepEqual((await readdir(directory)).sort(), [mine.id, running.id].map((id) => id + '.lock').sort());
+  for (const lock of [mine, running]) lock.release();
+  assert.deepEqual(await readdir(directory), []);
 });
 
 test('two servers can share a directory, and data survives a restart', async () => {

@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { S3Error } from './errors.js';
-import { queryValue, type RequestHeaders, type RequestTarget } from './request.js';
+import { foldSpaces, queryValue, type RequestHeaders, type RequestTarget } from './request.js';
 import { resolveAccessKey, unsignedPayload, type S3Credential, type SignatureOptions, type VerifiedSignature } from './sigv4.js';
 
 /** Query parameters that are part of the signed resource, in the order AWS documents them. */
@@ -76,7 +76,7 @@ export async function verifySignatureV2<T extends S3Credential>(
     }
   }
   const amazonHeaders = [...signed.keys()].filter((name) => name.startsWith('x-amz-')).sort()
-    .map((name) => `${name}:${signed.get(name)!.map((value) => value.trim().replace(/\s+/gu, ' ')).join(',')}\n`).join('');
+    .map((name) => `${name}:${signed.get(name)!.map((value) => foldSpaces(value)).join(',')}\n`).join('');
   const matches = (path: string) => equalSignatureV2(signV2(credential.secretAccessKey, [
     method, signed.get('content-md5')?.[0] ?? '', signed.get('content-type')?.[0] ?? '', date, amazonHeaders + canonicalResource(target, path, virtualBucket),
   ].join('\n')), signature);

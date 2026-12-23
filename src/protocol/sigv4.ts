@@ -1,6 +1,6 @@
 import { createHash, createHmac, hash, timingSafeEqual } from 'node:crypto';
 import { S3Error } from './errors.js';
-import { canonicalPath, canonicalQuery, queryValue, type RequestHeaders, type RequestTarget } from './request.js';
+import { canonicalPath, canonicalQuery, foldSpaces, queryValue, type RequestHeaders, type RequestTarget } from './request.js';
 
 /** The secret of an access key. */
 export interface S3Credential {
@@ -265,7 +265,7 @@ export async function verifySignatureV4<T extends S3Credential>(
   const token = headers.get('x-amz-security-token') ?? queryValue(target, 'X-Amz-Security-Token');
   const credential = await resolveAccessKey(scope.accessKeyId, token, options.resolveCredential);
   const canonicalHeaders = names.map((name) =>
-    `${name}:${(headers.all(name) ?? ['']).map((value) => value.trim().replace(/\s+/gu, ' ')).join(',')}\n`).join('');
+    `${name}:${(headers.all(name) ?? ['']).map((value) => foldSpaces(value)).join(',')}\n`).join('');
   // Header values hold one character per byte, so this restores the bytes that the client sent.
   const sentHeaders = Buffer.from(canonicalHeaders, 'latin1').toString('utf8');
   const key = signingKey(credential.secretAccessKey, scope.date, scope.region, scope.service);

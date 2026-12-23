@@ -30,7 +30,7 @@ export function sign({ method, path, headers = {}, body = '', credentials, regio
   const date = all['x-amz-date'].slice(0, 8);
   const scope = `${date}/${region}/${service}/aws4_request`;
   const canonical = [method, canonicalPath(pathname), canonicalQuery(search),
-    names.map((name) => `${name}:${(all[name] ?? '').trim().replace(/\s+/gu, ' ')}\n`).join(''), names.join(';'), all['x-amz-content-sha256']].join('\n');
+    names.map((name) => `${name}:${(all[name] ?? '').replace(/[ \t]+/gu, ' ').replace(/^ | $/gu, '')}\n`).join(''), names.join(';'), all['x-amz-content-sha256']].join('\n');
   const key = signingKey(credentials.secretAccessKey, date, region, service);
   const signature = hmac(key, ['AWS4-HMAC-SHA256', all['x-amz-date'], scope, sha256(canonical)].join('\n')).toString('hex');
   all.authorization = `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${scope}, SignedHeaders=${names.join(';')}, Signature=${signature}`;

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ObjectEvent } from '../http/options.js';
 import {
   bucketLifecycle, currentExpiration, dueAfter, matchesFilter, tooSmall, uploadExpiration, type LifecycleConfiguration, type LifecycleRule,
@@ -28,6 +29,9 @@ export interface LifecycleReport { expired: number; transitioned: number; aborte
 const temperature = ['STANDARD', 'REDUCED_REDUNDANCY', 'STANDARD_IA', 'INTELLIGENT_TIERING', 'ONEZONE_IA', 'GLACIER_IR', 'GLACIER', 'DEEP_ARCHIVE'];
 const batchSize = 500;
 
+/** The owner has changed the rules in the meantime. */
+class OutdatedRules extends Error {}
+
 interface Pending { readonly input: DeleteObjectInput; readonly marker: boolean }
 
 /** Applies the lifecycle rules of every bucket: expirations, transitions and abandoned uploads. */
@@ -49,17 +53,27 @@ export class LifecycleWorker {
   /** Goes through all buckets once. */
   async run(now = Date.now()): Promise<LifecycleReport> {
     const report: LifecycleReport = { expired: 0, transitioned: 0, abortedUploads: 0 };
-    for (const bucket of await this.options.store.listBuckets({})) {
-      const configuration = bucketLifecycle(bucket);
-      if (!configuration || this.stopping) continue;
+    for (const { name } of await this.options.store.listBuckets({})) {
+      if (this.stopping) break;
       try {
+        // A run can take long. The rules may have changed since it began.
+        const bucket = await this.options.store.getBucket(name);
+        const configuration = bucketLifecycle(bucket);
+        if (!configuration) continue;
         await this.applyToObjects(bucket, configuration, now, report);
         await this.abortUploads(bucket, configuration, now, report);
       } catch (error) {
-        if (!(error instanceof S3Error && error.code === 'NoSuchBucket')) this.options.onError?.(error);
+        if (!(error instanceof OutdatedRules || error instanceof S3Error && error.code === 'NoSuchBucket')) this.options.onError?.(error);
       }
     }
     return report;
+  }
+
+  /** Ends the work on a bucket whose rules are not the same any more. The next run follows the new ones. */
+  private async confirm(bucket: BucketInfo): Promise<void> {
+    const current = await this.options.store.getBucket(bucket.name);
+    const same = current.createdAt === bucket.createdAt && current.versioning === bucket.versioning && isDeepStrictEqual(bucketLifecycle(current), bucketLifecycle(bucket));
+    if (!same) throw new OutdatedRules();
   }
 
   private async applyToObjects(bucket: BucketInfo, configuration: LifecycleConfiguration, now: number, report: LifecycleReport): Promise<void> {
@@ -71,7 +85,7 @@ export class LifecycleWorker {
     let newer: ObjectVersion | undefined;
     let position = 0;
     const flush = async () => {
-      if (pending.length) await this.remove(bucket, pending, report);
+      if (pending.length) { await this.confirm(bucket); await this.remove(bucket, pending, report); }
       pending = [];
     };
     const expire = (version: ObjectVersion, permanent: boolean) => pending.push({
@@ -85,6 +99,7 @@ export class LifecycleWorker {
     });
     for (;;) {
       const page = await this.options.store.listVersions({ bucket: bucket.name, limit: 1000, ...marker });
+      await this.confirm(bucket);
       const versions = page.entries.flatMap(({ item }) => item ? [item] : []);
       for (let index = 0; index < versions.length; index += 1) {
         const version = versions[index]!;
@@ -173,6 +188,7 @@ export class LifecycleWorker {
     let marker: { keyMarker?: string; uploadIdMarker?: string } = {};
     for (;;) {
       const page = await this.options.store.listUploads({ bucket: bucket.name, limit: 1000, ...marker });
+      await this.confirm(bucket);
       const uploads = page.entries.flatMap(({ item }) => item ? [item] : []);
       for (const { key, uploadId, initiatedAt } of uploads) {
         const expiration = uploadExpiration(configuration, { key, initiatedAt }, this.options.dayMs);

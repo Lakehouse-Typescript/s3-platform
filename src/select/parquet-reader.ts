@@ -18,6 +18,11 @@ const maximumGroupBytes = 512 * 1024 ** 2;
 const maximumPageValues = 1 << 24;
 /** What a value of a page takes, with its levels. */
 const valueBytes = 24;
+/** What an element of a list takes, and a group of columns. */
+const elementBytes = 32;
+const groupBytes = 256;
+/** A page has a head. */
+const minimumPageBytes = 8;
 const maximumFooterBytes = 64 * 1024 ** 2;
 const maximumSchemaDepth = 64;
 
@@ -186,6 +191,13 @@ class ColumnCursor {
     this.memory.take(bytes);
   }
 
+  private unpacked(bytes: Buffer, size: number): Buffer {
+    // While it is unpacked, there are two of it.
+    const extra = this.codec ? Math.max(0, size) : 0;
+    this.memory.take(extra);
+    try { return decompress(bytes, this.codec, size); } finally { this.memory.give(extra); }
+  }
+
   private decode(page: PageBytes, encoding: number, count: number): unknown[] {
     const { node } = this.leaf;
     const { convert } = this;
@@ -227,7 +239,7 @@ class ColumnCursor {
       const count = integerOf(details.get(1));
       if (count < 0 || count > maximumPageValues || this.dictionary) return damaged('a dictionary is too large, or there is more than one');
       this.memory.take(Math.max(0, fullSize) + count * valueBytes);
-      this.dictionary = plainValues(new PageBytes(decompress(body, this.codec, fullSize)), this.leaf.node, count).map(this.convert);
+      this.dictionary = plainValues(new PageBytes(this.unpacked(body, fullSize)), this.leaf.node, count).map(this.convert);
       return;
     }
     if (type !== 0 && type !== 3) return;
@@ -243,7 +255,7 @@ class ColumnCursor {
     const widthOf = (level: number) => 32 - Math.clz32(level);
     let page: PageBytes;
     if (type === 0) {
-      page = new PageBytes(decompress(body, this.codec, fullSize));
+      page = new PageBytes(this.unpacked(body, fullSize));
       const levels = (highest: number, encoding: number) => {
         if (!highest) return;
         if (encoding !== 3) return damaged('levels have an encoding that is not known');
@@ -253,11 +265,12 @@ class ColumnCursor {
       this.definitions = levels(definition, integerOf(details.get(3)));
     } else {
       const [definitionBytes, repetitionBytes] = [integerOf(details.get(5)), integerOf(details.get(6))];
+      if (definitionBytes < 0 || repetitionBytes < 0) return damaged('levels have a length below zero');
       const levels = new PageBytes(body);
       this.repetitions = repeats ? readRuns(new PageBytes(levels.take(repetitionBytes)), widthOf(repeats), count) : undefined;
       this.definitions = definition ? readRuns(new PageBytes(levels.take(definitionBytes)), widthOf(definition), count) : undefined;
       const rest = body.subarray(levels.position);
-      page = new PageBytes(details.get(7) === false ? rest : decompress(rest, this.codec, fullSize - definitionBytes - repetitionBytes));
+      page = new PageBytes(details.get(7) === false ? rest : this.unpacked(rest, fullSize - definitionBytes - repetitionBytes));
     }
     const present = this.definitions ? this.definitions.reduce((sum, level) => level === definition ? sum + 1 : sum, 0) : count;
     this.values = this.decode(page, integerOf(details.get(type === 0 ? 2 : 4)), present);
@@ -297,7 +310,8 @@ type Item = Record<string, unknown>;
 const emptyItem = (): Item => Object.create(null) as Item;
 
 /** Puts the values of a nested column into the record that they belong to. */
-function placeNested(record: Item, { path, node }: Leaf, cursor: ColumnCursor): void {
+function placeNested(record: Item, { path, node }: Leaf, cursor: ColumnCursor, hold: (bytes: number) => void): void {
+  const group = () => { hold(groupBytes); return emptyItem(); };
   const places = new Array<number>(node.repeats).fill(0);
   cursor.record((repetition, definition, value) => {
     if (repetition > 0) places[repetition - 1]! += 1;
@@ -310,11 +324,12 @@ function placeNested(record: Item, { path, node }: Leaf, cursor: ColumnCursor): 
         const list = (parent[name] ??= []) as unknown[];
         if (definition < step.definition) return;
         const place = places[step.repeats - 1]!;
+        if (place >= list.length) hold(elementBytes);
         if (leaf) { list[place] = value; return; }
-        parent = (list[place] ??= emptyItem()) as Item;
+        parent = (list[place] ??= group()) as Item;
       } else if (definition < step.definition) { parent[name] ??= null; return; }
       else if (leaf) { parent[name] = value; return; }
-      else parent = (parent[name] ??= emptyItem()) as Item;
+      else parent = (parent[name] ??= group()) as Item;
     }
   });
 }
@@ -383,6 +398,10 @@ export class ParquetReader {
       if (chunks[0]) { const start = startOf(chunks[0]); if (start < range.start || start >= range.end) continue; }
       const selected = leaves.map((leaf) => ({ leaf, chunk: chunks[leaf.index] ?? damaged('a column is missing') }));
       if (selected.reduce((sum, { chunk }) => sum + integerOf(chunk.get(6)), 0) > maximumGroupBytes) return fail('OverMaxParquetBlockSize', 'A row group is larger than 512 MB.');
+      // Without this, a count of rows would believe any number.
+      const [chunk] = chunks;
+      const most = chunk ? Math.min(integerOf(chunk.get(5)), Math.ceil(integerOf(chunk.get(7)) / minimumPageBytes) * maximumPageValues) : maximumPageValues;
+      if (count > most) return damaged('a row group has more rows than values');
       const memory = new HeldMemory();
       const cursors: ColumnCursor[] = [];
       for (const { leaf, chunk } of selected) {
@@ -394,17 +413,20 @@ export class ParquetReader {
       }
       for (let done = 0; done < count;) {
         const size = Math.min(1000, count - done);
+        let held = 0;
+        const hold = (bytes: number) => { held += bytes; memory.take(bytes); };
         yield await ParquetReader.guarded(() => Array.from({ length: size }, () => {
           const record = emptyItem();
           for (const cursor of cursors) {
             const { leaf } = cursor;
-            if (leaf.path.length > 1 || leaf.node.repetition === 'repeated') placeNested(record, leaf, cursor);
+            if (leaf.path.length > 1 || leaf.node.repetition === 'repeated') placeNested(record, leaf, cursor, hold);
             else cursor.record((_repetition, _definition, value) => { record[leaf.node.name] = value; });
           }
           for (const node of nested) record[node.name] = simplified(record[node.name], node);
           return record;
         }));
         done += size;
+        memory.give(held);
       }
     }
   }

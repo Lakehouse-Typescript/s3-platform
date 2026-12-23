@@ -78,6 +78,18 @@ test('accepts keys, headers and queries with any characters', async () => {
   await verify('PUT', '/b/k', latin1.headers);
 });
 
+test('takes only spaces and tabs in headers for white space', async () => {
+  // Header values are bytes. In UTF-8, letters such as these have the byte that is a space without a break elsewhere.
+  for (const text of ['voilà', 'Россия', ' two  spaces\tand a tab ', 'à', '\u3000']) {
+    const value = Buffer.from(text).toString('latin1');
+    const { headers } = sign({ method: 'PUT', path: '/bucket/key', headers: { host: 'localhost', 'x-amz-meta-text': value }, credentials, now });
+    await verify('PUT', '/bucket/key', headers);
+    const old = { host: 'localhost', date: new Date(now).toUTCString(), 'x-amz-meta-text': value };
+    const authorization = `AWS ${credentials.accessKeyId}:${signV2(credentials.secretAccessKey, `PUT\n\n\n${old.date}\nx-amz-meta-text:${value.replace(/[ \t]+/gu, ' ').replace(/^ | $/gu, '')}\n/bucket/key`)}`;
+    await verifyV2('PUT', '/bucket/key', { ...old, authorization });
+  }
+});
+
 test('takes the time from the Date header when there is no other', async () => {
   const names = ['date', 'host'];
   const { headers } = sign({ method: 'GET', path: '/', credentials, now, headers: { host: 'localhost', date: new Date(now).toUTCString() }, signedHeaders: names });

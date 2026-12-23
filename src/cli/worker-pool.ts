@@ -42,13 +42,18 @@ export class WorkerPool {
     return address;
   }
 
-  private launch(): Promise<string> {
+  // Asynchronous, because fork() itself fails when the machine has no room for another process.
+  private async launch(): Promise<string> {
     const worker = cluster.fork();
     return new Promise((resolve, reject) => {
       worker.on('message', (report: Report) => {
         if (report.report === 'listening') { this.listening.add(worker); resolve(report.address); }
         else if (report.report === 'event') this.options.onEvent();
         else this.questions.get(report.id)?.settle(report);
+      });
+      worker.on('error', (error) => {
+        if (this.listening.has(worker)) this.options.onError(error);
+        reject(new Error('A worker could not start', { cause: error }));
       });
       worker.on('exit', (code, signal) => {
         const ran = this.listening.delete(worker);

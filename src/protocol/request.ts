@@ -156,3 +156,6 @@ export function objectLocation(target: RequestTarget, host: string, virtualHostS
   const key = slash < 0 ? '' : decode(path.slice(slash + 1));
   return key === '' ? { bucket } : { bucket, key };
 }
+
+/** The value of a header as it is signed. Other white space, such as the byte A0, can be a part of a letter in UTF-8. */
+export function foldSpaces(value: string): string { return value.replace(/[ \t]+/gu, ' ').replace(/^ | $/gu, ''); }

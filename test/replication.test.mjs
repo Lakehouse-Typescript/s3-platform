@@ -349,6 +349,48 @@ test('a version that is refused does not hold up the others, and is tried again'
   assert.equal(await one.status(source, 'closed/1'), 'COMPLETED');
 });
 
+test('versions that seem to be a problem of the destination do not hold up the others', async (t) => {
+  const [one, two] = await sites(t);
+  const [source, target] = [await one.versioned(), await two.versioned()];
+  let refuse = true;
+  const answers = [[403, 'SignatureDoesNotMatch'], [503, 'SlowDown'], [500, 'InternalError'], [404, 'NoSuchBucket']];
+  const gate = await gateway(t, two, ({ request, response, answer }) => {
+    if (answer || !refuse || !request.url.includes('bad')) return false;
+    const [code, name] = answers[Number(/bad-(\d+)/u.exec(request.url)[1]) % answers.length];
+    request.resume();
+    response.writeHead(code).end(request.method === 'HEAD' ? undefined : `<?xml version="1.0"?><Error><Code>${name}</Code><Message>No.</Message></Error>`);
+    return true;
+  });
+  // More of them than there are slots.
+  for (let index = 0; index < 40; index++) await one.put(source, `bad-${index}`, 'x');
+  await one.put(source, 'good', 'x');
+  one.replicateTo({ [arn(target)]: gate });
+  await one.replicate(source, rule(target, { ExistingObjectReplication: { Status: 'Enabled' } }));
+  await one.put(source, 'bad-1', 'y');
+  await one.put(source, 'new', 'x');
+  await eventually(async () => { for (const key of ['good', 'new']) assert.equal(await one.status(source, key), 'COMPLETED'); }, 15_000);
+  await eventually(async () => assert.equal(await one.status(source, 'bad-0'), 'FAILED'), 15_000);
+  refuse = false;
+  await eventually(async () => assert.deepEqual(await one.contents(source), await two.contents(target)), 30_000);
+  await settled(one);
+});
+
+test('an upload that is under way when the service stops does not stay at the destination', async (t) => {
+  const [one, two] = await sites(t);
+  const [source, target] = [await one.versioned(), await two.versioned()];
+  let parts = 0;
+  // The destination takes the parts, but never answers.
+  const gate = await gateway(t, two, ({ request, answer }) => { if (request.url.includes('partNumber=') && !answer) parts += 1; return answer && request.url.includes('partNumber='); });
+  one.replicateTo({ [arn(target)]: gate });
+  await one.replicate(source, rule(target));
+  const { UploadId } = await one.run('CreateMultipartUpload', { Bucket: source, Key: 'large' });
+  const { ETag } = await one.run('UploadPart', { Bucket: source, Key: 'large', UploadId, PartNumber: 1, Body: 'x' });
+  await one.run('CompleteMultipartUpload', { Bucket: source, Key: 'large', UploadId, MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] } });
+  await eventually(() => assert.equal(parts, 1));
+  await one.replicator.stop();
+  assert.deepEqual((await two.run('ListMultipartUploads', { Bucket: target })).Uploads ?? [], []);
+});
+
 test('versions from before the rule follow, and a new machine gets everything', async (t) => {
   const [one, two] = await sites(t);
   const [source, target, spare] = [await one.bucket(), await two.versioned(), await two.versioned()];

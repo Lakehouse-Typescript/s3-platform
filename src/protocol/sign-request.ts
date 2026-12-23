@@ -1,5 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
-import { awsEncode, canonicalQuery } from './request.js';
+import { awsEncode, canonicalQuery, foldSpaces } from './request.js';
 import { signingKey } from './sigv4.js';
 
 /** An access key that signs requests to another server. */
@@ -34,7 +34,7 @@ export function signRequest(
     ...(credentials.sessionToken === undefined ? {} : { 'x-amz-security-token': credentials.sessionToken }),
   };
   const names = Object.keys(all).sort();
-  const canonicalHeaders = names.map((name) => `${name}:${all[name]!.trim().replace(/\s+/gu, ' ')}\n`).join('');
+  const canonicalHeaders = names.map((name) => `${name}:${foldSpaces(all[name]!)}\n`).join('');
   // Header values hold one character per byte, and the signature covers the bytes.
   const signed = Buffer.from(canonicalHeaders, 'latin1').toString('utf8');
   const request = [method, encodedPath, parameters, signed, names.join(';'), payloadHash].join('\n');

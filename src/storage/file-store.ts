@@ -173,9 +173,10 @@ export class FileObjectStore implements ObjectStore {
     const directory = join(this.directory, 'instances');
     // Every process locks its file before it writes to the database, but after a power failure the file may be missing.
     const vanished = this.reader.instances().filter((instance) => !InstanceLock.exists(directory, instance));
-    for (const instance of [...vanished, ...InstanceLock.abandoned(directory, this.instance.id)]) {
-      await this.write('recover', { instance });
-      InstanceLock.forget(directory, instance);
+    for (const instance of vanished) await this.write('recover', { instance });
+    for (const { id, remove } of InstanceLock.abandoned(directory, this.instance.id)) {
+      await this.write('recover', { instance: id });
+      remove();
     }
   }
 
@@ -313,6 +314,7 @@ export class FileObjectStore implements ObjectStore {
       segments = this.reader.segments(upload);
       if (!segments.length && info.size > 0) return;
       release = this.keep(segments.flatMap(({ blob }) => blob.startsWith('f:') ? [blob.slice(2)] : []));
+      // Small parts are in memory, so there is nothing to close.
       for (const { blob } of segments.filter(({ blob: reference }) => reference.startsWith('i:'))) {
         const source = await this.source(blob);
         if (!source) { release(); return; }
@@ -327,11 +329,13 @@ export class FileObjectStore implements ObjectStore {
       }
     } else {
       segments = this.reader.segments(upload);
-      for (const segment of segments) {
-        const source = await this.source(segment.blob);
-        if (!source) { await closeAll(); return; }
-        opened.set(segment.blob, source);
-      }
+      try {
+        for (const segment of segments) {
+          const source = await this.source(segment.blob);
+          if (!source) { await closeAll(); return; }
+          opened.set(segment.blob, source);
+        }
+      } catch (error) { await closeAll(); throw error; }
       if (!opened.size && info.size > 0) return;
     }
     const readSegments = async function* (this: FileObjectStore, range?: ByteRange, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
@@ -597,19 +601,36 @@ export class FileObjectStore implements ObjectStore {
       const dataKey = info.encryption && resolveKey?.(info);
       if (info.encryption && !dataKey) return await this.encryptedDamage(bucket, info);
       opened = await this.openObject({ bucket, key: info.key, versionId: info.versionId });
+      if (info.checksumType === 'COMPOSITE') return await this.partDamage(bucket, info, opened, dataKey);
       const [algorithm, expected] = Object.entries(info.checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
       const body = objectBody(opened.read(undefined, dataKey), algorithm ? [algorithm] : []);
       let size = 0;
       for await (const chunk of body) size += chunk.byteLength;
       if (size !== info.size) return `expected ${info.size} bytes but found ${size}`;
       const { md5, checksums } = body.digests();
-      if (algorithm && info.checksumType !== 'COMPOSITE' && checksums[algorithm] !== expected) return `the ${algorithm} checksum does not match`;
+      if (algorithm && checksums[algorithm] !== expected) return `the ${algorithm} checksum does not match`;
       if (!info.encryption && /^[0-9a-f]{32}$/u.test(info.etag) && md5 !== info.etag) return 'the MD5 digest does not match';
       return;
     } catch (error) {
       if (error instanceof S3Error && (error.code === 'NoSuchVersion' || error.code === 'NoSuchKey' || error.code === 'NoSuchBucket')) return;
       return error instanceof Error ? error.message : 'the object cannot be read';
     } finally { await opened?.close(); }
+  }
+
+  /** Checks an object whose checksum is not that of its data, but that of the checksums of its parts. */
+  private async partDamage(bucket: string, info: ObjectVersion, opened: OpenObject, dataKey?: Uint8Array): Promise<string | undefined> {
+    const { blob } = this.reader.object({ bucket, key: info.key, versionId: info.versionId });
+    for (const { number, start, size, etag, checksums = {} } of this.reader.segments(blob?.slice(2) ?? '')) {
+      const algorithms = Object.keys(checksums) as ChecksumAlgorithm[];
+      const body = objectBody(opened.read({ start, end: start + size }, dataKey), algorithms);
+      let found = 0;
+      for await (const chunk of body) found += chunk.byteLength;
+      if (found !== size) return `expected ${size} bytes in part ${number} but found ${found}`;
+      const digests = body.digests();
+      for (const algorithm of algorithms) if (digests.checksums[algorithm] !== checksums[algorithm]) return `the ${algorithm} checksum of part ${number} does not match`;
+      if (!info.encryption && /^[0-9a-f]{32}$/u.test(etag) && digests.md5 !== etag) return `the MD5 digest of part ${number} does not match`;
+    }
+    return;
   }
 
   /** Without the key, at least check that every stored byte range is present. */

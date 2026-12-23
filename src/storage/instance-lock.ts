@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 const suffix = '.lock';
 
@@ -24,31 +25,35 @@ export class InstanceLock {
       const id = randomBytes(12).toString('hex');
       const path = join(directory, id + suffix);
       const db = new DatabaseSync(path);
-      db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE; CREATE TABLE alive (id INTEGER);');
-      // Another instance may have found the file in the moment before it was locked, and cleaned it up.
+      // Another instance may have found the file in the moment before it was locked, and be cleaning it up.
+      try { db.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE; CREATE TABLE alive (id INTEGER);'); }
+      catch (error) {
+        db.close();
+        if (isBusy(error)) continue;
+        throw error;
+      }
       if (existsSync(path)) return new InstanceLock(id, db, path);
       db.close();
     }
   }
 
-  /** IDs of instances that stopped without cleaning up. Their lock files stay until forget() is called. */
-  static abandoned(directory: string, own: string): string[] {
-    const result: string[] = [];
+  /** Instances that stopped without cleaning up. Each one stays locked while it is worked on, because an instance that just starts looks the same. */
+  static* abandoned(directory: string, own: string): Generator<{ readonly id: string; readonly remove: () => void }> {
     for (const name of readdirSync(directory)) {
       if (!name.endsWith(suffix) || name === own + suffix) continue;
+      const path = join(directory, name);
       let db: DatabaseSync | undefined;
       try {
-        db = new DatabaseSync(join(directory, name));
-        db.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE; ROLLBACK;');
-        result.push(name.slice(0, -suffix.length));
-      } catch { /* The owner still holds the lock. */ } finally { db?.close(); }
+        // Without the option, a file that has gone in the meantime would come back.
+        db = new DatabaseSync(new URL('?mode=rw', pathToFileURL(path)));
+        db.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE;');
+      } catch { db?.close(); continue; /* The owner still holds the lock. */ }
+      try { yield { id: name.slice(0, -suffix.length), remove: () => { rmSync(path, { force: true }); } }; }
+      finally { db.close(); }
     }
-    return result;
   }
 
   static exists(directory: string, id: string): boolean { return existsSync(join(directory, id + suffix)); }
-
-  static forget(directory: string, id: string): void { rmSync(join(directory, id + suffix), { force: true }); }
 
   release(): void {
     this.db.close();

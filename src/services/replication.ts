@@ -60,17 +60,19 @@ const scanSize = 1000;
 const parallelParts = 4;
 /** Enough for a restart of the destination that takes a few minutes. */
 const partAttempts = 10;
-/** After so many failures in a row it is the version, and not the destination, that has a problem. */
+/** How long the destination may take to forget an upload that failed. */
+const abortMs = 3000;
+/** After so many failures while the destination answers, a version waits for another time. */
 const patience = 5;
-/** Answers that say something about the destination as a whole, so that trying the next version is pointless. */
+/** Answers that may say something about the destination as a whole. Trying the next version is pointless until it has been asked. */
 const targetCodes = new Set(['InvalidAccessKeyId', 'SignatureDoesNotMatch', 'RequestTimeTooSkewed', 'ExpiredToken', 'InvalidToken', 'NoSuchBucket',
   'InvalidBucketState', 'AuthorizationHeaderMalformed', 'SlowDown', 'AccountProblem']);
 
 /** The destination cannot take replicas at all. */
 class UnsuitableTarget extends Error {}
 
-/** Whether every version would fail like this one. */
-function concernsAll(error: unknown): boolean {
+/** Whether every version may fail like this one. */
+function mayConcernAll(error: unknown): boolean {
   if (error instanceof ConnectionError || error instanceof UnsuitableTarget) return true;
   if (error instanceof S3Error) return error.status >= 500;
   // Servers answer with status 501 to what they do not know, such as a storage class.
@@ -97,8 +99,8 @@ class Destination {
 
   constructor(readonly client: S3Client, readonly slots: Slots, private readonly bucket: string, private readonly signal: AbortSignal) {}
 
-  send(method: string, key: string | undefined, request: Omit<ClientRequest, 'method' | 'path'> = {}): Promise<ClientResponse> {
-    return this.client.send({ method, path: key === undefined ? `/${this.bucket}` : `/${this.bucket}/${key}`, ...request }, this.signal);
+  send(method: string, key: string | undefined, request: Omit<ClientRequest, 'method' | 'path'> = {}, signal = this.signal): Promise<ClientResponse> {
+    return this.client.send({ method, path: key === undefined ? `/${this.bucket}` : `/${this.bucket}/${key}`, ...request }, signal);
   }
 
   /** Whether another s3-platform server is there. It keeps version IDs, and with them the order of the versions. */
@@ -293,10 +295,19 @@ export class Replicator extends QueueService implements ReplicationTargets {
     const destination = this.destination(target)!;
     /** What is under way, by object. The versions of an object go one after the other. */
     const busy = new Map<string, Promise<void>>();
-    const troubles = new Map<string, { count: number; readonly since: number }>();
+    /** How often versions have failed while the destination answered. */
+    const troubles = new Map<string, number>();
+    /** Objects that take a break after a failure, and until when. */
+    const resting = new Map<string, number>();
     let progress = 0;
     let failure: { readonly error: unknown } | undefined;
-    const run = async (name: string, job: ReplicationJob) => {
+    let failed: { readonly object: string; readonly name: string; readonly job: ReplicationJob; readonly error: unknown }[] = [];
+    const refuse = (name: string, job: ReplicationJob, error: unknown) => {
+      troubles.delete(name);
+      this.complain(target, new Error(`${target} did not accept ${JSON.stringify(job.key)} from bucket ${job.bucket}`, { cause: error }));
+      return store.settleReplication(target, name, { status: 'FAILED', retryAt: Date.now() + Math.min(3_600_000, (this.options.retryMs ?? 60_000) * 2 ** job.attempts) });
+    };
+    const run = async (object: string, name: string, job: ReplicationJob) => {
       let result: ReplicationResult;
       try {
         const versionId = await this.replicate(target, destination, job);
@@ -304,31 +315,31 @@ export class Replicator extends QueueService implements ReplicationTargets {
         progress += 1;
         troubles.delete(name);
       } catch (error) {
-        const trouble = troubles.get(name) ?? { count: 0, since: progress };
-        trouble.count += 1;
-        troubles.set(name, trouble);
-        // A version that keeps failing while others get through must not stop them for good.
-        if (this.signal.aborted || concernsAll(error) && !(trouble.count >= patience && progress > trouble.since)) { failure ??= { error }; return; }
-        troubles.delete(name);
-        this.complain(target, new Error(`${target} did not accept ${JSON.stringify(job.key)} from bucket ${job.bucket}`, { cause: error }));
-        result = { status: 'FAILED', retryAt: Date.now() + Math.min(3_600_000, (this.options.retryMs ?? 60_000) * 2 ** job.attempts) };
+        if (this.signal.aborted) return;
+        if (!mayConcernAll(error)) { await refuse(name, job, error); return; }
+        failed.push({ object, name, job, error });
+        failure ??= { error };
+        return;
       }
       await store.settleReplication(target, name, result);
     };
     for (let failures = 0, reached = 0; ;) {
       for (const name of this.due(target, windowSize)) await store.resumeReplication(target, name);
+      for (const [object, until] of resting) if (until <= performance.now()) resting.delete(object);
       const lanes = new Map<string, { readonly name: string; readonly job: ReplicationJob }[]>();
       for (const { name, value } of store.documents(jobKind(target), windowSize)) {
         const job = { id: name, ...JSON.parse(value) as Partial<ReplicationJob> } as ReplicationJob;
         const object = `${job.bucket}/${job.key}`;
-        if (busy.has(object)) continue;
+        if (busy.has(object) || resting.has(object)) continue;
         const lane = lanes.get(object);
         if (lane) lane.push({ name, job }); else lanes.set(object, [{ name, job }]);
       }
-      for (const [object, jobs] of lanes) {
+      // Those that have failed before come last, or they would take all the turns.
+      const trouble = (jobs: readonly { readonly name: string }[]) => troubles.get(jobs[0]!.name) ?? 0;
+      for (const [object, jobs] of [...lanes].sort(([, a], [, b]) => trouble(a) - trouble(b))) {
         await destination.slots.take();
         if (failure || this.signal.aborted) { destination.slots.give(); break; }
-        const work = async () => { for (const { name, job } of jobs) if (!failure && !this.signal.aborted) await run(name, job); };
+        const work = async () => { for (const { name, job } of jobs) if (!failure && !this.signal.aborted) await run(object, name, job); };
         busy.set(object, work().catch((error: unknown) => { failure ??= { error }; }).finally(() => { busy.delete(object); destination.slots.give(); }));
       }
       if (this.signal.aborted) { await Promise.all(busy.values()); return; }
@@ -337,13 +348,28 @@ export class Replicator extends QueueService implements ReplicationTargets {
         reached = progress;
         // Connections break now and then. Only what lasts is worth a report.
         if (failures > 1) this.complain(target, new Error(`Replication to ${target} waits`, { cause: (failure as { readonly error: unknown }).error }));
-        destination.forget();
         // What is still under way goes on. A large object can take hours, and the others should not wait for it.
-        await this.pause(Math.min(60_000, 500 * 2 ** failures));
-        failure = undefined;
+        const versions = failed;
+        failed = [];
+        destination.forget();
+        const answers = versions.length > 0 && await destination.describe().then(() => true, () => false);
+        if (this.signal.aborted) continue;
+        if (answers) {
+          // It is these versions that have a problem. They must not stop the others, however many they are.
+          for (const { object, name, job, error } of versions) {
+            const count = (troubles.get(name) ?? 0) + 1;
+            troubles.set(name, count);
+            if (count >= patience || resting.size > windowSize / 2) { await refuse(name, job, error); resting.delete(object); }
+            else resting.set(object, performance.now() + Math.min(500, this.options.retryMs ?? 500) * 2 ** count);
+          }
+        }
+        // It may also be too busy for everything but such a small question.
+        await this.pause(answers ? Math.min(500, 50 * 2 ** failures) : Math.min(60_000, 500 * 2 ** failures));
+        failure = failed[0];
       } else if (!lanes.size && !await this.scan(target)) {
-        if (!busy.size) return;
-        await Promise.race([...busy.values(), this.news(target)]);
+        if (!busy.size && !resting.size) return;
+        const next = Math.min(...resting.values());
+        await Promise.race([...busy.values(), this.news(target), ...(resting.size ? [this.pause(Math.max(0, next - performance.now()))] : [])]);
       }
     }
   }
@@ -413,7 +439,7 @@ export class Replicator extends QueueService implements ReplicationTargets {
     try { await destination.send('HEAD', version.key, { query: { versionId } }); return versionId; }
     catch (error) {
       // Sending a version twice does no harm, so without the permission to look it is just sent.
-      if (error instanceof ResponseError && error.status >= 400 && error.status < 500 && !concernsAll(error)) return;
+      if (error instanceof ResponseError && error.status >= 400 && error.status < 500 && !mayConcernAll(error)) return;
       throw error;
     }
   }
@@ -494,7 +520,8 @@ export class Replicator extends QueueService implements ReplicationTargets {
       if (parseXml(completed.body, ['CompleteMultipartUploadResult', 'Error']).name === 'Error') throw ResponseError.from({ ...completed, status: 500 });
       return writtenVersion(completed);
     } catch (error) {
-      await destination.send('DELETE', key, { query: { uploadId } }).catch(() => {});
+      // Also when the service stops, since nobody would remember the upload.
+      await destination.send('DELETE', key, { query: { uploadId } }, AbortSignal.timeout(abortMs)).catch(() => {});
       throw error;
     }
   }

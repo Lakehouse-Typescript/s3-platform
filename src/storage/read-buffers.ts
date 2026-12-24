@@ -19,7 +19,8 @@ class ReadBuffers {
     capacity += extraBytes;
     const known = this.free.get(capacity)?.pop();
     if (known) this.spare -= capacity;
-    const buffer = known ?? Buffer.allocUnsafeSlow(capacity);
+    // Threads that compute CRCs can read shared memory without a copy.
+    const buffer = known ?? Buffer.from(new SharedArrayBuffer(capacity));
     this.lent.add(buffer.buffer);
     return buffer.subarray(0, length);
   }

@@ -5,6 +5,7 @@ import { crc32 } from 'node:zlib';
 export interface CrcRequest {
   readonly id: number;
   readonly data: SharedArrayBuffer;
+  readonly offset: number;
   readonly length: number;
   readonly blockBytes: number;
 }
@@ -25,14 +26,14 @@ let sequence = 0;
 
 /** A thread that computes CRCs, so that the one that serves requests only copies the data. */
 class CrcThread {
-  readonly waiting = new Map<number, { resolve: (crcs: Uint32Array) => void; reject: (error: Error) => void }>();
+  readonly waiting = new Map<number, { resolve: (crcs: Uint32Array) => void; reject: (error: Error) => void; copied: boolean }>();
   private readonly worker = new Worker(new URL('./block-check-thread.js', import.meta.url), { execArgv: [] });
 
   constructor(onExit: (thread: CrcThread) => void) {
     this.worker.unref();
     this.worker.on('message', ({ id, data, crcs }: CrcReply) => {
-      if (spare.length < sparePieces) spare.push(data);
       const waiting = this.waiting.get(id);
+      if (waiting?.copied && spare.length < sparePieces) spare.push(data);
       this.waiting.delete(id);
       // An idle thread must not keep the process running.
       if (!this.waiting.size) this.worker.unref();
@@ -47,14 +48,16 @@ class CrcThread {
     this.worker.on('exit', (code) => { fail(new Error(`The CRC thread stopped (${code})`)); });
   }
 
+  /** Data in shared memory must not change until the promise has settled. Other data is copied. */
   crcs(bytes: Uint8Array, blockBytes: number): Promise<Uint32Array> {
-    const data = spare.pop() ?? new SharedArrayBuffer(pieceBytes);
-    new Uint8Array(data, 0, bytes.byteLength).set(bytes);
+    const shared = bytes.buffer instanceof SharedArrayBuffer;
+    const data = shared ? bytes.buffer as SharedArrayBuffer : spare.pop() ?? new SharedArrayBuffer(pieceBytes);
+    if (!shared) new Uint8Array(data, 0, bytes.byteLength).set(bytes);
     const id = ++sequence;
     if (!this.waiting.size) this.worker.ref();
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
-      this.worker.postMessage({ id, data, length: bytes.byteLength, blockBytes } satisfies CrcRequest);
+      this.waiting.set(id, { resolve, reject, copied: !shared });
+      this.worker.postMessage({ id, data, offset: shared ? bytes.byteOffset : 0, length: bytes.byteLength, blockBytes } satisfies CrcRequest);
     });
   }
 }

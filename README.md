@@ -299,14 +299,14 @@ Compared with MinIO on the same machine, one server at a time, with [warp](https
 | | One process | Two processes | MinIO |
 | --- | ---: | ---: | ---: |
 | Upload 1 KiB | **6,380/s** | 6,190/s | 3,240/s |
-| Download 1 KiB | 8,110/s | **14,260/s** | 10,420/s |
+| Download 1 KiB | 8,370/s | **14,650/s** | 11,420/s |
 | Upload 64 KiB | **167 MiB/s** | 162 MiB/s | 142 MiB/s |
-| Download 64 KiB | 265 MiB/s | 499 MiB/s | **502 MiB/s** |
+| Download 64 KiB | 285 MiB/s | 536 MiB/s | **539 MiB/s** |
 | Upload 1 MiB | 499 MiB/s | 508 MiB/s | **615 MiB/s** |
-| Download 1 MiB | 1,480 MiB/s | 2,310 MiB/s | **2,670 MiB/s** |
+| Download 1 MiB | 1,850 MiB/s | 2,320 MiB/s | **2,760 MiB/s** |
 | Upload 16 MiB | 637 MiB/s | 652 MiB/s | **869 MiB/s** |
-| Download 16 MiB | 2,430 MiB/s | 3,230 MiB/s | **4,770 MiB/s** |
-| Mixed, 128 KiB | 3,380/s | 4,210/s | **4,910/s** |
+| Download 16 MiB | 2,540 MiB/s | 2,850 MiB/s | **4,550 MiB/s** |
+| Mixed, 128 KiB | 2,840/s | 3,180/s | **4,230/s** |
 | List | 119,000 objects/s | **121,000 objects/s** | 89,000 objects/s |
 | Metadata (HEAD) | 11,600/s | **21,460/s** | 14,260/s |
 | Peak memory | **0.8 GB** | 1.3 GB | 1.2 GB |
@@ -318,12 +318,12 @@ A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the
 | | Cluster | MinIO, three nodes | For comparison: one server |
 | --- | ---: | ---: | ---: |
 | Upload 4 KiB | **1,640/s** | 750/s | 4,480/s |
-| Download 4 KiB | **7,290/s** | 4,990/s | 7,910/s |
+| Download 4 KiB | **6,400/s** | 4,610/s | 6,950/s |
 | Upload 1 MiB | 162 MiB/s | **382 MiB/s** | 405 MiB/s |
-| Download 1 MiB | **1,740 MiB/s** | 1,650 MiB/s | 1,580 MiB/s |
+| Download 1 MiB | **1,840 MiB/s** | 1,620 MiB/s | 1,760 MiB/s |
 | Upload 16 MiB | 230 MiB/s | **716 MiB/s** | 595 MiB/s |
-| Download 16 MiB | 2,940 MiB/s | **3,480 MiB/s** | 2,240 MiB/s |
-| Mixed, 128 KiB | 1,630/s | **2,160/s** | 3,240/s |
+| Download 16 MiB | 3,140 MiB/s | **3,190 MiB/s** | 2,560 MiB/s |
+| Mixed, 128 KiB | 1,450/s | **2,180/s** | 2,990/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
 All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, encrypted, and onto the disks of all nodes, while MinIO stores one and a half times the data on three nodes.

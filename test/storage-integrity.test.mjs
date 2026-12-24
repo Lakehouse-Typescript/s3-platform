@@ -166,6 +166,28 @@ test('checks small objects in the database as well', async () => {
 });
 
 
+test('a range of a large object in the database is checked without all of it', async (t) => {
+  const own = await startServer({}, { storeOptions: { inlineBytes: 2 * mib } });
+  t.after(() => own.stop());
+  const Bucket = await own.bucket();
+  const body = randomBytes(1_500_000);
+  await own.put(Bucket, 'big', body);
+  const database = new DatabaseSync(join(own.store.directory, 'metadata.sqlite'));
+  try {
+    database.exec('PRAGMA busy_timeout=30000');
+    const { id, data } = database.prepare('SELECT id, data FROM inline_blobs WHERE length(data)=?').get(body.byteLength);
+    data[1_400_000] ^= 1;
+    database.prepare('UPDATE inline_blobs SET data=? WHERE id=?').run(data, id);
+    assert.equal(database.prepare("SELECT count(*) AS n FROM crcs WHERE blob=?").get(`i:${id}`).n, 1);
+  } finally { database.close(); }
+  const range = (text) => own.raw('GET', `/${Bucket}/big`, { headers: { range: text } });
+  assert.ok((await range('bytes=0-9')).bytes.equals(body.subarray(0, 10)));
+  assert.equal((await range('bytes=1399990-1400010')).status, 500);
+  assert.match(own.errors.splice(0)[0].message, /block 21 of "big" does not match its CRC-32/u);
+  assert.equal((await own.raw('GET', `/${Bucket}/big`)).status, 500);
+  assert.match(own.errors.splice(0)[0].message, /integrity check/u);
+});
+
 test('the scrub compares every file with its CRCs, encrypted or not, and names the damaged ones', async (t) => {
   const own = await startServer({ keyProvider: new LocalKeyProvider({ 'aws/s3': randomBytes(32).toString('base64') }) });
   t.after(() => own.stop());

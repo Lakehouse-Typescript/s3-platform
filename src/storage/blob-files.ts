@@ -297,10 +297,16 @@ export interface BlobSource {
 }
 
 /** Whether data comes from a file of this node. */
-export const isLocal = (source: BlobSource): boolean => source instanceof FileSource;
+export const isLocal = (source: BlobSource): source is BlobSource & { identity(): Promise<string> } => source instanceof FileSource;
 
 class FileSource implements BlobSource {
   constructor(private readonly handle: FileHandle) {}
+
+  /** Tells apart a file from the one that replaces it under the same name. */
+  async identity(): Promise<string> {
+    const { dev, ino } = await this.handle.stat();
+    return `${dev}:${ino}`;
+  }
 
   async read(position: number, length: number): Promise<Uint8Array> {
     const buffer = readBuffers.take(length);

@@ -159,7 +159,8 @@ class Scrubber implements Service {
     if (this.intervalMs <= 0) return;
     const { after, finished } = await this.state();
     const due = after === undefined && finished !== undefined ? finished + this.intervalMs - Date.now() : 0;
-    this.schedule.start(Math.max(due, Math.min(this.intervalMs, firstScrubMs)));
+    // A clock that went back must not put it off further.
+    this.schedule.start(Math.min(this.intervalMs, Math.max(due, Math.min(this.intervalMs, firstScrubMs))));
   }
 
   async stop(): Promise<void> {
@@ -237,7 +238,7 @@ class Endpoint implements Service {
 function scrubMetrics(store: FileObjectStore): string {
   const { scrubbedBytes, damagedFiles, repairedFiles } = store.scrubCounts();
   return [
-    '# HELP s3_scrubbed_bytes_total Bytes of data files that the scrub compared with their CRCs.', '# TYPE s3_scrubbed_bytes_total counter', `s3_scrubbed_bytes_total ${scrubbedBytes}`,
+    '# HELP s3_scrubbed_bytes_total Bytes of data files compared with their CRCs, by the scrub and by checks of damaged and fetched files.', '# TYPE s3_scrubbed_bytes_total counter', `s3_scrubbed_bytes_total ${scrubbedBytes}`,
     '# HELP s3_damaged_files_total Damaged data files that the scrub found, or in a cluster also a read.', '# TYPE s3_damaged_files_total counter', `s3_damaged_files_total ${damagedFiles}`,
     '# HELP s3_repaired_files_total Damaged data files that this node of a cluster replaced with good copies.', '# TYPE s3_repaired_files_total counter', `s3_repaired_files_total ${repairedFiles}`,
   ].join('\n') + '\n';

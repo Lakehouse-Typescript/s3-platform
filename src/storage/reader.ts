@@ -64,7 +64,7 @@ export class MetadataReader {
     return this.rows("SELECT DISTINCT blob FROM crcs WHERE blob>? AND blob<'f;' ORDER BY blob LIMIT ?", 'f:' + after, limit).map(({ blob }) => String(blob).slice(2));
   }
 
-  /** Names of the objects and parts whose data a reference is, for messages. Looks at every object. */
+  /** Names of the objects and parts whose data a reference is, for messages. Looks at every object, so only the thread for listings asks. */
   owners(blob: string): string[] {
     const rows = this.rows(`SELECT key, NULL AS number FROM objects WHERE blob=?1 UNION ALL SELECT key, NULL FROM versions WHERE blob=?1
       UNION ALL SELECT uploads.key, parts.number FROM parts JOIN uploads ON uploads.id=parts.upload WHERE parts.blob=?1 LIMIT 3`, blob);

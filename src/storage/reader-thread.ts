@@ -6,7 +6,7 @@ import { serializeError, type WriterReply } from './writer-protocol.js';
 const port = parentPort!;
 const reader = new MetadataReader((workerData as { directory: string }).directory);
 
-port.on('message', ({ id, operation, args }: { id: number; operation: 'listObjects' | 'listVersions' | 'listUploads' | 'check' | 'close'; args: never }) => {
+port.on('message', ({ id, operation, args }: { id: number; operation: 'listObjects' | 'listVersions' | 'listUploads' | 'owners' | 'check' | 'close'; args: never }) => {
   let reply: WriterReply;
   try {
     reply = { id, result: operation === 'close' ? reader.close() : operation === 'check' ? undefined : reader.snapshot(() => reader[operation](args)) };

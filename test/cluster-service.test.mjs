@@ -556,8 +556,9 @@ test('a node reads damaged data from another one and repairs its copy', async (t
   await damage(follower, 5 * 65_536 + 7, 1_200_000);
   assert.ok((await get(follower)).equals(body));
   await eventually(async () => assert.ok((await readFile(await fileOf(follower))).equals(body)));
-  assert.match(cluster.nodes.get(follower).output, /The data of "a" is damaged on this node/u);
-  assert.match(cluster.nodes.get(follower).output, /is repaired/u);
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "a" is damaged on this node/u));
+  // The file is in place a moment before the node says so.
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /is repaired/u));
   // A range needs only its own blocks.
   await damage(follower, 700_000);
   assert.ok((await get(follower, { Range: 'bytes=699990-700010' })).equals(body.subarray(699_990, 700_011)));
@@ -624,8 +625,8 @@ test('every node scrubs its files, and repairs encrypted ones as well', async (t
   }
   // Nobody reads them. The scrub finds them anyway.
   await eventually(async () => { for (const [index, file] of files.entries()) assert.ok((await readFile(pathOf(cluster, follower, file))).equals(good[index]), file); }, 30_000);
-  assert.match(cluster.nodes.get(follower).output, /The data of "plain" is damaged on this node/u);
-  assert.match(cluster.nodes.get(follower).output, /The data of "secret" is damaged on this node/u);
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "plain" is damaged on this node/u));
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "secret" is damaged on this node/u));
   await eventually(async () => assert.equal((await cluster.metrics(follower)).s3_repaired_files_total, 2));
   await eventually(async () => assert.ok((await cluster.metrics(follower)).s3_scrubbed_bytes_total > 800_000));
   for (const Key of ['plain', 'secret']) {
@@ -656,7 +657,7 @@ test('a node whose copy of encrypted data does not decrypt checks the file and r
   await assert.rejects(get());
   await eventually(async () => assert.ok((await readFile(pathOf(cluster, follower, file))).equals(good)));
   assert.ok((await get()).equals(body));
-  assert.match(cluster.nodes.get(follower).output, /The data of "secret" is damaged on this node/u);
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "secret" is damaged on this node/u));
 });
 
 test('a node that fetches a damaged copy of a file fetches a good one instead', async (t) => {
@@ -679,5 +680,5 @@ test('a node that fetches a damaged copy of a file fetches a good one instead', 
   cluster.start(away);
   await eventually(async () => assert.ok((await readFile(pathOf(cluster, away, file))).equals(good)), 20_000);
   await cluster.settled();
-  assert.match(cluster.nodes.get(away).output, /that this node fetched is damaged, and is fetched again from another node/u);
+  await eventually(() => assert.match(cluster.nodes.get(away).output, /that this node fetched is damaged, and is fetched again from another node/u));
 });

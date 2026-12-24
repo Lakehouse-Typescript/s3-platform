@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { open, readdir, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
+import { open, readdir, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
@@ -13,11 +13,14 @@ import type { Role } from './raft.js';
 import { Transport, type ClusterConfiguration } from './transport.js';
 import type { S3RequestHandler } from '../http/server.js';
 import { S3Error } from '../protocol/errors.js';
-import { isMissing, type BlobFiles, type BlobSource, type FileCopies } from '../storage/blob-files.js';
+import { blockBytes, isMissing, type BlobFiles, type BlobSource, type FileCopies } from '../storage/blob-files.js';
+import { blockCrcs } from '../storage/block-check.js';
 import type { ThreadClient } from '../storage/thread-client.js';
 
 const fileName = /^[0-9a-z]{1,32}\/[0-9a-f]{32}$/u;
 const holdMs = 3_600_000;
+/** Repairs read a file in pieces of this size, a multiple of the size of a block. */
+const repairBytes = 512 * 1024;
 /** For how long a node that could not keep up leaves reads to the leader. */
 const lagMs = 1000;
 /** The leader ends an upload whose client is silent for five minutes. */
@@ -256,7 +259,7 @@ export class ClusterNode implements FileCopies {
 
   async start(): Promise<void> {
     // Copies of the database that a crash has left.
-    for (const name of await readdir(this.options.directory)) if (/^(?:outgoing-.*|incoming)\.sqlite/u.test(name)) await rm(join(this.options.directory, name), { force: true });
+    for (const name of await readdir(this.options.directory)) if (/^(?:(?:outgoing-.*|incoming)\.sqlite|repairing-.*)$/u.test(name)) await rm(join(this.options.directory, name), { force: true });
     this.state = await this.status();
     await this.transport.listen();
     if (this.state.cluster === undefined) this.formation = this.form().catch((error: unknown) => { if (!this.closing.signal.aborted) this.options.onError(error); });
@@ -482,6 +485,54 @@ export class ClusterNode implements FileCopies {
     // All others have deleted it. This node will learn why in a moment.
     await sleep(50);
     return;
+  }
+
+  /** Reads a piece of a file from the first other node whose copy passes the test. */
+  async readElsewhere(file: string, position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>): Promise<Uint8Array | undefined> {
+    for (const node of this.holders()) {
+      const source = await RemoteSource.open(this.transport, [node], file).catch(() => undefined);
+      if (!source) continue;
+      try {
+        const data = await source.read(position, length);
+        if (await valid(data)) return data;
+      } catch { /* Perhaps the next one has it. */ } finally { await source.close(); }
+    }
+    return undefined;
+  }
+
+  /** Replaces a damaged file with the copy of another node, once every block of it matches its CRC. */
+  async replace(file: string, size: number, crcs: Uint8Array): Promise<void> {
+    const expected = Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength);
+    const temporary = join(this.options.directory, `repairing-${randomUUID()}`);
+    const target = this.options.files().path(file);
+    let failure: unknown;
+    for (const node of this.holders()) {
+      let source: RemoteSource | undefined;
+      const handle = await open(temporary, 'w', 0o600);
+      try {
+        source = await RemoteSource.open(this.transport, [node], file);
+        if (!source) continue;
+        for (let position = 0; position < size; position += repairBytes) {
+          const piece = await source.read(position, Math.min(repairBytes, size - position));
+          const found = await blockCrcs(piece, blockBytes);
+          for (let index = 0; index < found.length; index++) {
+            if (found[index] !== expected.readUInt32BE((position / blockBytes + index) * 4)) throw new Error(`The copy on ${node} is damaged as well`);
+          }
+          for (let offset = 0; offset < piece.byteLength;) offset += (await handle.write(piece, offset, piece.byteLength - offset, position + offset)).bytesWritten;
+        }
+        await handle.datasync();
+        await handle.close();
+        await rename(temporary, target);
+        const directory = await open(dirname(target), 'r');
+        try { await directory.sync(); } finally { await directory.close(); }
+        return;
+      } catch (error) { failure = error; } finally {
+        await source?.close();
+        await handle.close().catch(() => {});
+      }
+    }
+    await rm(temporary, { force: true });
+    throw new Error(`The damaged file ${file} could not be repaired, because no other node has a good copy`, { cause: failure });
   }
 
   /** The others, the one that leads first. */

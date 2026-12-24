@@ -7,6 +7,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import * as sdk from '@aws-sdk/client-s3';
 import { FileObjectStore } from '../dist/index.js';
@@ -518,4 +519,58 @@ test('mistakes in the configuration of a cluster have clear messages', async (t)
   assert.match(await attempt({ secret, nodes }, ['--cluster-node', 'z']), /does not name the node "z"/u);
   assert.match(await attempt({ secret, nodes }, ['--cluster-node', 'a', '--workers', '2']), /--workers must be 1/u);
   assert.match((await command(['serve', '--cluster-node', 'a'])).output, /with --cluster-file/u);
+});
+
+test('a node reads damaged data from another one and repairs its copy', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const leader = await cluster.leader();
+  const follower = cluster.names.find((name) => name !== leader);
+  await cluster.run(leader, 'CreateBucket', { Bucket: 'heal' });
+  const body = randomBytes(1_300_000);
+  await cluster.run(leader, 'PutObject', { Bucket: 'heal', Key: 'a', Body: body });
+  // Reads come from the node itself only once it has the object.
+  await eventually(() => {
+    for (const name of cluster.names) {
+      const database = new DatabaseSync(join(cluster.nodes.get(name).directory, 'metadata.sqlite'), { readOnly: true });
+      try { assert.equal(database.prepare('SELECT count(*) AS n FROM crcs').get().n, 1); } finally { database.close(); }
+    }
+  });
+  await cluster.settled();
+  const fileOf = async (name) => {
+    const root = join(cluster.nodes.get(name).directory, 'blobs');
+    const [file] = (await Promise.all((await readdir(root)).map(async (folder) => (await readdir(join(root, folder))).map((entry) => join(root, folder, entry))))).flat();
+    return file;
+  };
+  const damage = async (name, ...positions) => {
+    const file = await fileOf(name);
+    const bytes = await readFile(file);
+    for (const position of positions) bytes[position] ^= 1;
+    await writeFile(file, bytes);
+  };
+  const get = async (name, more = {}) => Buffer.from(await (await cluster.run(name, 'GetObject', { Bucket: 'heal', Key: 'a', ...more })).Body.transformToByteArray());
+  // A follower passes reads to the leader until it is ready to answer them itself.
+  assert.ok((await get(follower)).equals(body));
+  await tick(1000);
+  // A block in the first piece, and one in a later piece, after the answer has begun.
+  await damage(follower, 5 * 65_536 + 7, 1_200_000);
+  assert.ok((await get(follower)).equals(body));
+  await eventually(async () => assert.ok((await readFile(await fileOf(follower))).equals(body)));
+  assert.match(cluster.nodes.get(follower).output, /The data of "a" is damaged on this node/u);
+  assert.match(cluster.nodes.get(follower).output, /is repaired/u);
+  // A range needs only its own blocks.
+  await damage(follower, 700_000);
+  assert.ok((await get(follower, { Range: 'bytes=699990-700010' })).equals(body.subarray(699_990, 700_011)));
+  await eventually(async () => assert.ok((await readFile(await fileOf(follower))).equals(body)));
+  // A node whose copy is damaged as well is passed over.
+  const [first, second] = cluster.names.filter((name) => name !== follower).sort((a, b) => Number(b === leader) - Number(a === leader));
+  await damage(follower, 900_000);
+  await damage(first, 900_001);
+  assert.ok((await get(follower)).equals(body));
+  await eventually(async () => assert.ok((await readFile(await fileOf(follower))).equals(body)));
+  // If every copy is damaged, nobody gets the data.
+  for (const name of cluster.names) await damage(name, 100);
+  await assert.rejects(get(follower), fails(500, 'InternalError'));
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /block 0 of "a" does not match its CRC-32 on any node/u));
+  await eventually(() => assert.match(cluster.nodes.get(follower).output, /no other node has a good copy/u));
 });

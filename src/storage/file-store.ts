@@ -11,7 +11,7 @@ import { createChecksum, multipartChecksumType, type ChecksumAlgorithm, type Che
 import { digestStream } from '../protocol/digest-stream.js';
 import { S3Error } from '../protocol/errors.js';
 import {
-  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter,
+  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter, type BlockCheck,
 } from './blob-files.js';
 import { Claim, InstanceLock } from './instance-lock.js';
 import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
@@ -85,6 +85,8 @@ export class FileObjectStore implements ObjectStore {
   private recoveryTimer: NodeJS.Timeout | undefined;
   private closeFlight: Promise<void> | undefined;
   private closing = false;
+  /** Damaged files that this node of a cluster replaces with copies of others. */
+  private readonly repairs = new Map<string, Promise<void>>();
   /** The data file behind an opened object, for copies that never pass through this process. */
   private readonly fileOf = new WeakMap<OpenObject, string>();
 
@@ -279,7 +281,7 @@ export class FileObjectStore implements ObjectStore {
     if (blob.startsWith('u:')) return this.openSegments(info, blob.slice(2));
     const source = await this.source(blob);
     if (!source) return;
-    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums);
+    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums, info.size);
     let closed = false;
     const opened: OpenObject = {
       info,
@@ -292,8 +294,25 @@ export class FileObjectStore implements ObjectStore {
   }
 
   /** What reads of the data behind a reference compare it with. */
-  private checks(blob: string, name: string, checksums: Checksums | undefined): Checks {
-    return { name, checksums, blocks: (first, last) => this.reader.blockCrcs(blob, first, last) };
+  private checks(blob: string, name: string, checksums: Checksums | undefined, size: number): Checks {
+    const again = this.cluster && blob.startsWith('f:') ? (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>) => {
+      this.repair(blob.slice(2), size, name);
+      return this.cluster!.readElsewhere(blob.slice(2), position, length, valid);
+    } : undefined;
+    return { name, checksums, blocks: (first, last) => this.reader.blockCrcs(blob, first, last), ...(again ? { again } : {}) };
+  }
+
+  /** Replaces a file that is damaged on this node with the copy of another one. */
+  private repair(file: string, size: number, name: string): void {
+    if (this.repairs.has(file) || this.closing) return;
+    this.report(new Error(`The data of ${name} is damaged on this node. It is read from another node, and the file ${file} is repaired`));
+    const release = this.keep([file]);
+    const flight = (async () => {
+      const crcs = this.reader.blockCrcs('f:' + file, 0, Math.ceil(size / blockBytes) - 1);
+      if (crcs) await this.cluster!.replace(file, size, crcs);
+    })().then(() => { this.report(new Error(`The file ${file} of ${name} is repaired`)); }, (error: unknown) => { if (!this.closing) this.report(error); })
+      .finally(() => { release(); this.repairs.delete(file); });
+    this.repairs.set(file, flight);
   }
 
   /** Keeps files on this node until the function that it returns is called. The node has to be the only process here. */
@@ -352,7 +371,7 @@ export class FileObjectStore implements ObjectStore {
         if (segment.start >= end || segment.start + segment.size <= start) continue;
         const source = opened.get(segment.blob) ?? await this.source(segment.blob);
         if (!source) throw new Error('A part of the object is missing');
-        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums);
+        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums, segment.size);
         try { yield* readSegment(source, segment, start, end, dataKey, checks); }
         finally { if (!opened.has(segment.blob)) await source.close(); }
       }
@@ -691,6 +710,7 @@ export class FileObjectStore implements ObjectStore {
       await this.files.close();
       if (!this.inspecting) await this.collectGarbage().catch((error: unknown) => this.report(error));
       await this.cluster?.close();
+      await Promise.all(this.repairs.values());
       this.reader.close();
       await this.scanner.call('close', undefined).catch((error: unknown) => this.report(error));
       try { await this.writer.call('close', undefined); } finally { this.instance.release(); }
@@ -729,6 +749,7 @@ async function* checkedData(data: AsyncIterable<Uint8Array>, size: number, { nam
 /** What the data behind a reference has to match. Data from before there were CRCs of blocks has only the checksum of all of it. */
 interface Checks extends Expected {
   blocks(first: number, last: number): Uint8Array | undefined;
+  readonly again?: BlockCheck['again'];
 }
 
 /** Reads a range. Encrypted data proves itself piece by piece, and plain data block by block. */
@@ -739,7 +760,7 @@ function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?
   if (source instanceof InlineSource) return readInline(source, start, end, checks);
   const { first, last } = blocksOf(start, end);
   const crcs = checks.blocks(first, last);
-  if (crcs) return readPlain(source, start, end, { size, first, crcs, name: checks.name });
+  if (crcs) return readPlain(source, start, end, { size, first, crcs, name: checks.name, ...(checks.again ? { again: checks.again } : {}) });
   const data = readPlain(source, start, end);
   return end - start === size ? checkedData(data, size, checks) : data;
 }

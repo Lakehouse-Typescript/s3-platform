@@ -375,6 +375,18 @@ export interface BlockCheck {
   readonly first: number;
   readonly crcs: Uint8Array;
   readonly name: string;
+  /** Reads a piece from somewhere else that passes the test, when the one here is damaged. */
+  readonly again?: (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>) => Promise<Uint8Array | undefined>;
+}
+
+/** The first block of a piece that does not match its CRC. */
+function damagedBlock(found: Uint32Array, check: BlockCheck, position: number): number | undefined {
+  const expected = Buffer.from(check.crcs.buffer, check.crcs.byteOffset, check.crcs.byteLength);
+  for (let index = 0; index < found.length; index++) {
+    const block = position / blockBytes + index;
+    if (found[index] !== expected.readUInt32BE((block - check.first) * 4)) return block;
+  }
+  return undefined;
 }
 
 /** The blocks that a range of data of some size touches. */
@@ -391,15 +403,15 @@ export async function* readPlain(source: BlobSource, start: number, end: number,
     for (let position = from; position < to; position += readBytes) yield { position, length: Math.min(readBytes, to - position) };
   }
   let position = from;
-  for await (const data of readAhead(source, pieces())) {
+  for await (let data of readAhead(source, pieces())) {
     if (check) {
-      const expected = Buffer.from(check.crcs.buffer, check.crcs.byteOffset, check.crcs.byteLength);
-      const found = await blockCrcs(data, blockBytes);
-      for (let index = 0; index < found.length; index++) {
-        const block = position / blockBytes + index;
-        if (found[index] !== expected.readUInt32BE((block - check.first) * 4)) {
-          throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32`);
-        }
+      const block = damagedBlock(await blockCrcs(data, blockBytes), check, position);
+      if (block !== undefined) {
+        const valid = async (piece: Uint8Array) => piece.byteLength === data.byteLength && damagedBlock(await blockCrcs(piece, blockBytes), check, position) === undefined;
+        const other = await check.again?.(position, data.byteLength, valid);
+        if (!other) throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32${check.again ? ' on any node' : ''}`);
+        readBuffers.give(data);
+        data = other;
       }
     }
     const piece = position >= start && position + data.byteLength <= end ? data

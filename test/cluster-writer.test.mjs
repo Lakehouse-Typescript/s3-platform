@@ -72,13 +72,18 @@ class Nodes {
   }
   put(name, key, more = {}) {
     return this.write(name, 'publishObject', {
-      bucket: 'one', key, attributes: { metadata: { userMetadata: {} }, owner: 'me' }, size: 3, etag: 'etag', blob: { inline: Buffer.from('abc') }, conditions: {}, ...more,
+      bucket: 'one', key, attributes: { metadata: { userMetadata: {} }, owner: 'me' }, size: 3, etag: 'etag', blob: { inline: Buffer.from('abc'), crcs: Buffer.from([1, 2, 3, 4]) }, conditions: {}, ...more,
     }, more.blob?.term);
   }
   /** What the tables that all nodes share contain. */
   content(name) {
     const db = new DatabaseSync(join(this.directory(name), 'metadata.sqlite'), { readOnly: true });
-    try { return ['buckets', 'usage', 'objects', 'versions', 'inline_blobs', 'uploads', 'parts', 'documents', 'cluster'].map((table) => db.prepare(`SELECT * FROM ${table}`).all()); } finally { db.close(); }
+    try { return ['buckets', 'usage', 'objects', 'versions', 'inline_blobs', 'uploads', 'parts', 'documents', 'crcs', 'cluster'].map((table) => db.prepare(`SELECT * FROM ${table}`).all()); } finally { db.close(); }
+  }
+  /** CRCs that belong to no object, and those that do. */
+  orphanCrcs(name) {
+    const db = new DatabaseSync(join(this.directory(name), 'metadata.sqlite'), { readOnly: true });
+    try { return ['NOT IN', 'IN'].map((test) => db.prepare(`SELECT count(*) AS n FROM crcs WHERE blob ${test} (SELECT blob FROM objects)`).get().n); } finally { db.close(); }
   }
   list(name, table) {
     const db = new DatabaseSync(join(this.directory(name), 'metadata.sqlite'), { readOnly: true });
@@ -146,6 +151,8 @@ test('writers make the same changes, and a node that was away long gets a copy',
   await cluster.same();
   assert.ok(cluster.copies > before);
   await eventually(async () => { assert.deepEqual((await cluster.status('a')).followers.map(({ behind }) => behind), [0, 0]); });
+  // The CRCs of replaced objects went with them, also on the node that got a copy.
+  for (const name of names) assert.deepEqual(cluster.orphanCrcs(name), [0, 1 + 50 + 30 + 7 + 7 + 200], name);
 });
 
 test('a node makes changes again that its database has lost', async (t) => {
@@ -198,7 +205,7 @@ test('nodes keep the files that an object needs, and no others', async (t) => {
     await place(cluster, name, path);
     cluster.running.get(name).take([{ stored: path }]);
   }
-  await cluster.put('a', 'everywhere', { blob: { file: everywhere, term } });
+  await cluster.put('a', 'everywhere', { blob: { file: everywhere, term, crcs: Buffer.alloc(8) } });
   // Only one of the others has this one so far.
   await place(cluster, 'b', late);
   await cluster.put('a', 'late', { blob: { file: late, term } });
@@ -230,6 +237,7 @@ test('nodes keep the files that an object needs, and no others', async (t) => {
   // Replacing an object discards its file on every node.
   await cluster.put('a', 'everywhere');
   await eventually(() => { for (const name of names) assert.ok(cluster.list(name, 'garbage').includes(everywhere), name); });
+  for (const name of names) assert.equal(cluster.orphanCrcs(name)[0], 0, name);
   assert.ok((await cluster.write('b', 'garbage', { limit: 10 })).includes(everywhere));
   // A file that is being deleted does not count as one that is there.
   assert.equal(await cluster.write('b', 'forget', { files: [everywhere] }), undefined);

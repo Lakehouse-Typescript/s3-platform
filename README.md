@@ -326,7 +326,7 @@ A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the
 | Mixed, 128 KiB | 1,450/s | **2,180/s** | 2,990/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
-All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, which takes it in and sends an encrypted copy to every other node, with a thread of its own for the copies. MinIO stores one and a half times the data on three nodes, and its nodes do not encrypt what they send each other.
+All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, which takes it in and sends an encrypted copy to every other node, with a thread of its own for the copies. During uploads of 16 MiB all four cores were busy. MinIO stores one and a half times the data on three nodes, and its nodes do not encrypt what they send each other.
 
 ## Limits
 

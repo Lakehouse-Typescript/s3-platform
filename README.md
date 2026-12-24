@@ -299,31 +299,31 @@ Compared with MinIO on the same machine, one server at a time, with [warp](https
 | | One process | Two processes | MinIO |
 | --- | ---: | ---: | ---: |
 | Upload 1 KiB | **6,380/s** | 6,190/s | 3,240/s |
-| Download 1 KiB | 9,090/s | **17,640/s** | 11,210/s |
+| Download 1 KiB | 8,230/s | **13,390/s** | 11,280/s |
 | Upload 64 KiB | **167 MiB/s** | 162 MiB/s | 142 MiB/s |
-| Download 64 KiB | 372 MiB/s | **661 MiB/s** | 531 MiB/s |
+| Download 64 KiB | 289 MiB/s | 363 MiB/s | **521 MiB/s** |
 | Upload 1 MiB | 499 MiB/s | 508 MiB/s | **615 MiB/s** |
-| Download 1 MiB | 2,420 MiB/s | **3,570 MiB/s** | 2,620 MiB/s |
+| Download 1 MiB | 1,390 MiB/s | 1,810 MiB/s | **2,870 MiB/s** |
 | Upload 16 MiB | 637 MiB/s | 652 MiB/s | **869 MiB/s** |
-| Download 16 MiB | 3,630 MiB/s | **5,500 MiB/s** | 4,490 MiB/s |
-| Mixed, 128 KiB | 3,900/s | 4,960/s | **5,060/s** |
+| Download 16 MiB | 1,880 MiB/s | 2,530 MiB/s | **4,610 MiB/s** |
+| Mixed, 128 KiB | 3,390/s | 3,850/s | **5,010/s** |
 | List | 119,000 objects/s | **121,000 objects/s** | 89,000 objects/s |
 | Metadata (HEAD) | 11,600/s | **21,460/s** | 14,260/s |
 | Peak memory | **0.8 GB** | 1.3 GB | 1.2 GB |
 
-Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
+Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Both servers compare downloads with a checksum, which takes about half of the time for large objects here. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
 
 A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the same way, with the requests spread over all nodes:
 
 | | Cluster | MinIO, three nodes | For comparison: one server |
 | --- | ---: | ---: | ---: |
 | Upload 4 KiB | **1,640/s** | 750/s | 4,480/s |
-| Download 4 KiB | **6,370/s** | 4,190/s | 5,940/s |
+| Download 4 KiB | **7,080/s** | 4,870/s | 7,090/s |
 | Upload 1 MiB | 162 MiB/s | **382 MiB/s** | 405 MiB/s |
-| Download 1 MiB | **2,260 MiB/s** | 1,510 MiB/s | 2,070 MiB/s |
+| Download 1 MiB | 1,490 MiB/s | **1,620 MiB/s** | 1,360 MiB/s |
 | Upload 16 MiB | 230 MiB/s | **716 MiB/s** | 595 MiB/s |
-| Download 16 MiB | **4,290 MiB/s** | 3,000 MiB/s | 3,440 MiB/s |
-| Mixed, 128 KiB | 1,630/s | **2,190/s** | 3,670/s |
+| Download 16 MiB | 2,480 MiB/s | **3,450 MiB/s** | 1,980 MiB/s |
+| Mixed, 128 KiB | 1,500/s | **2,270/s** | 3,270/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
 All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, encrypted, and onto the disks of all nodes, while MinIO stores one and a half times the data on three nodes.

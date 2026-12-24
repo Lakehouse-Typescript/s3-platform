@@ -7,7 +7,8 @@ import { ClusterNode } from '../cluster/node.js';
 import type { ClusterConfiguration } from '../cluster/transport.js';
 import { sealBuffer, sealedSize } from '../crypto/sealed-stream.js';
 import { objectBody, type ObjectBody } from '../protocol/body.js';
-import { multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
+import { multipartChecksumType, type ChecksumAlgorithm, type Checksums } from '../protocol/checksums.js';
+import { digestStream } from '../protocol/digest-stream.js';
 import { S3Error } from '../protocol/errors.js';
 import {
   BlobFiles, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter,
@@ -281,7 +282,7 @@ export class FileObjectStore implements ObjectStore {
     let closed = false;
     const opened: OpenObject = {
       info,
-      read: (range, dataKey) => readRange(source, info.size, range, dataKey),
+      read: (range, dataKey) => readRange(source, info.size, range, dataKey, info.checksumType === 'COMPOSITE' || info.encryption ? undefined : { name: JSON.stringify(info.key), checksums: info.checksums }),
       recycle,
       close: async () => { if (!closed) { closed = true; await source.close(); } },
     };
@@ -345,7 +346,8 @@ export class FileObjectStore implements ObjectStore {
         if (segment.start >= end || segment.start + segment.size <= start) continue;
         const source = opened.get(segment.blob) ?? await this.source(segment.blob);
         if (!source) throw new Error('A part of the object is missing');
-        try { yield* readSegment(source, segment, start, end, dataKey); }
+        const expected = info.encryption ? undefined : { name: `part ${segment.number} of ${JSON.stringify(info.key)}`, checksums: segment.checksums };
+        try { yield* readSegment(source, segment, start, end, dataKey, expected); }
         finally { if (!opened.has(segment.blob)) await source.close(); }
       }
     }.bind(this);
@@ -692,13 +694,37 @@ function checkedRange(range: ByteRange | undefined, size: number): ByteRange {
   return { start, end };
 }
 
-function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
-  const { start, end } = checkedRange(range, size);
-  return dataKey ? readSealed(source, dataKey, size, start, end) : readPlain(source, start, end);
+interface Expected { readonly name: string; readonly checksums: Checksums | undefined }
+
+/** Compares data with its checksum. The last piece is held back until that is done, so nobody takes damaged data for complete. */
+async function* checkedData(data: AsyncIterable<Uint8Array>, size: number, { name, checksums }: Expected): AsyncGenerator<Uint8Array> {
+  const [algorithm, expected] = Object.entries(checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
+  if (algorithm === undefined) { yield* data; return; }
+  const digests = digestStream({ size, algorithms: [algorithm], sections: false });
+  try {
+    let last: Uint8Array | undefined;
+    for await (const piece of data) {
+      await digests.update(piece);
+      if (last) yield last;
+      last = piece;
+    }
+    if ((await digests.finish()).get(algorithm)?.toString('base64') !== expected) {
+      throw new Error(`The stored data failed its integrity check: the ${algorithm} checksum of ${name} does not match`);
+    }
+    if (last) yield last;
+  } finally { digests.close(); }
 }
 
-function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
+/** Reads a range. If that is all of the data, it is compared with the checksum. Encrypted data proves itself piece by piece. */
+function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array, expected?: Expected): AsyncGenerator<Uint8Array> {
+  const { start, end } = checkedRange(range, size);
+  if (dataKey) return readSealed(source, dataKey, size, start, end);
+  const data = readPlain(source, start, end);
+  return expected && size > 0 && end - start === size ? checkedData(data, size, expected) : data;
+}
+
+function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array, expected?: Expected): AsyncGenerator<Uint8Array> {
   return readRange(source, segment.size, {
     start: Math.max(0, start - segment.start), end: Math.min(segment.size, end - segment.start),
-  }, dataKey);
+  }, dataKey, expected);
 }

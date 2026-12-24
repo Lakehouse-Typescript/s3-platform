@@ -90,11 +90,13 @@ export function drained(response: ServerResponse): Promise<boolean> {
   });
 }
 
-/** Sends data at the pace of the client. The headers, including the length, have already been written. */
-export async function sendData(response: ServerResponse, opened: OpenObject, range: ByteRange, dataKey?: Uint8Array): Promise<void> {
+/** Sends data at the pace of the client. The answer begins with the first piece, so that data that cannot be read gets an error. */
+export async function sendData(response: ServerResponse, opened: OpenObject, range: ByteRange, begin: () => void, dataKey?: Uint8Array): Promise<void> {
   let missing = range.end - range.start;
+  if (!missing) begin();
   for await (const chunk of opened.read(range, dataKey)) {
     if (response.destroyed) return;
+    if (!response.headersSent) begin();
     missing -= chunk.byteLength;
     if (!response.write(chunk) && await drained(response)) opened.recycle?.(chunk);
   }

@@ -1,4 +1,4 @@
-# s3-platform
+# s3-typescript
 
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure. It runs on one machine, or on three, five or seven that replace each other when one fails.
 
@@ -13,7 +13,8 @@ A self-hosted object storage server that speaks the S3 API, written in TypeScrip
 You need Node.js 22.22.3, 24.15.0, 25.8.1 or newer. Earlier releases contain an SQLite version with a bug that can damage a shared database, and the server refuses to run on them.
 
 ```sh
-npm install --global s3-platform
+git clone https://github.com/fallintoplace/s3-typescript && cd s3-typescript
+npm ci && npm run build && npm install --global .
 export S3_ACCESS_KEY_ID=localadmin
 export S3_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
 s3-platform serve --data-dir ./data
@@ -213,7 +214,7 @@ For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
 ## Library
 
 ```ts
-import { createS3Server, createStaticAuthenticator, FileObjectStore } from 's3-platform';
+import { createS3Server, createStaticAuthenticator, FileObjectStore } from 's3-typescript';
 
 const store = await FileObjectStore.open({ directory: './data' });
 const keys = [{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! }];
@@ -238,7 +239,7 @@ process.once('SIGTERM', () => server.close(() => void store.close()));
 The store also works without HTTP. Failures are `S3Error` objects with the S3 error code in `code`.
 
 ```ts
-import { FileObjectStore, objectBody, S3Error } from 's3-platform';
+import { FileObjectStore, objectBody, S3Error } from 's3-typescript';
 
 await using store = await FileObjectStore.open({ directory: './data' });
 await store.createBucket({ name: 'reports', owner: 'me' });
@@ -282,6 +283,8 @@ The first report comes within minutes. `manifest.json` names its files.
 ## How it stores data
 
 Metadata is in a SQLite database. Objects up to 64 KiB are stored in it too, larger ones in files that never change. A write goes to a new file, is flushed, and becomes visible in one database transaction that also checks conditions such as `If-None-Match`. Concurrent requests share a flush. Reads keep the version they started with while it is replaced or deleted.
+
+Whoever reads all of an object, or all of a part, gets data that matches its checksum. If the disk has damaged it, the request fails with `InternalError`, or the connection breaks before the last piece, and the log names the object. A range of an object that was not encrypted is sent without that check.
 
 `npm run test:power` checks this against power failures. It records what the server flushes, stops it at a random moment, and starts it again from a copy of the disk that holds only the flushed data, or that and a random part of the rest. Every acknowledged change has to be there, and no other file may be left over. Disks that report a flush before it is done are outside what software can check.
 

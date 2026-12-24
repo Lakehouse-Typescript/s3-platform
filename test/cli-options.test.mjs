@@ -74,7 +74,7 @@ async function start(args, environment) {
 test('reports CLI version, help, invalid options and credential errors', async (t) => {
   const path = await directory(t);
   const run = (args, environment = env()) => exec(process.execPath, [executable, ...args], { env: environment, timeout: 5000 });
-  assert.equal((await run(['--version'])).stdout.trim(), '0.1.0');
+  assert.equal((await run(['--version'])).stdout.trim(), JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version);
   assert.match((await run(['serve', '--help'])).stdout, /s3-platform serve/u);
   assert.match((await run([])).stdout, /s3-platform serve/u);
   const cases = [

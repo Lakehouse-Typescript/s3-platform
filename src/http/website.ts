@@ -97,8 +97,8 @@ async function send(context: RequestContext, bucket: BucketInfo, opened: OpenObj
   const range = status === 200 && requested !== undefined ? byteRange(requested, info.size) : undefined;
   const { start, end } = range ?? { start: 0, end: info.size };
   const headers = { ...await objectHeaders(context, bucket, info), 'content-length': end - start, ...(range ? { 'content-range': `bytes ${start}-${end - 1}/${info.size}` } : {}) };
-  context.begin(range ? 206 : status, headers);
-  if (context.method === 'HEAD') context.response.end(); else await sendData(context.response, opened, { start, end });
+  const begin = () => { context.begin(range ? 206 : status, headers); };
+  if (context.method === 'HEAD') { begin(); context.response.end(); } else await sendData(context.response, opened, { start, end }, begin);
 }
 
 /** Serves a bucket as a website: index and error documents, redirects, and errors in HTML. */

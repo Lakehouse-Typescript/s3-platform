@@ -131,8 +131,7 @@ export async function readObject(context: RequestContext): Promise<void> {
     };
     const status = selection.range ? 206 : 200;
     if (!opened) { context.respond(status, headers); return; }
-    context.begin(status, headers);
-    await sendData(context.response, opened, range, dataKey);
+    await sendData(context.response, opened, range, () => { context.begin(status, headers); }, dataKey);
   } finally { await opened?.close(); }
 }
 

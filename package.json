@@ -1,6 +1,6 @@
 {
-  "name": "s3-platform",
-  "version": "0.1.0",
+  "name": "s3-typescript",
+  "version": "0.2.0",
   "description": "A self-hosted S3-compatible object storage server written in TypeScript.",
   "type": "module",
   "license": "Apache-2.0",
@@ -9,7 +9,7 @@
   },
   "main": "./dist/index.js",
   "bin": {
-    "s3-platform": "./dist/bin.js"
+    "s3-platform": "dist/bin.js"
   },
   "types": "./dist/index.d.ts",
   "exports": {
@@ -33,6 +33,7 @@
     "test:power": "npm run build && node --test test/power-failure/*.test.mjs",
     "test:network": "npm run build && node --test test/network/*.test.mjs",
     "test:lakehouse": "npm run build && node --test interop/*.test.mjs",
+    "check:package": "node scripts/check-package.mjs",
     "prepack": "npm run build",
     "build:wasm": "node scripts/build-wasm.mjs"
   },

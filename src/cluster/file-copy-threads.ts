@@ -6,12 +6,17 @@ import type { FileCopy } from '../storage/blob-files.js';
 
 interface Waiting { readonly resolve: () => void; readonly reject: (error: Error) => void }
 
+/** The data for the thread is in shared memory of this size, which the thread gives back. Larger pieces get memory of their own. */
+const pieceBytes = 2 * 1024 ** 2;
+const sparePieces = 64;
+
 /** Encrypting the copies of a file for the other nodes is a large part of the work of an upload, so a thread of its own does it. */
 export class FileCopyThread {
   private worker: Worker | undefined;
   private readonly waiting = new Map<number, Map<number, Waiting>>();
   private sequence = 0;
   private closed = false;
+  private readonly spare: SharedArrayBuffer[] = [];
 
   constructor(private readonly configuration: ClusterConfiguration) {}
 
@@ -19,7 +24,12 @@ export class FileCopyThread {
     if (this.worker) return this.worker;
     const worker = this.worker = new Worker(new URL('./file-copy-thread.js', import.meta.url), { workerData: this.configuration, execArgv: [] });
     worker.unref();
-    worker.on('message', ({ id, call, error }: CopyReply) => {
+    worker.on('message', (reply: CopyReply) => {
+      if ('spare' in reply) {
+        if (reply.spare.byteLength === pieceBytes && this.spare.length < sparePieces) this.spare.push(reply.spare);
+        return;
+      }
+      const { id, call, error } = reply;
       const calls = this.waiting.get(id);
       const waiting = calls?.get(call);
       calls?.delete(call);
@@ -64,10 +74,12 @@ export class FileCopyThread {
       write: (chunks) => {
         let size = 0;
         for (const chunk of chunks) size += chunk.byteLength;
-        const data = Buffer.allocUnsafeSlow(size);
+        // Memory that is used again spares the collection of garbage much work.
+        const data = size <= pieceBytes ? this.spare.pop() ?? new SharedArrayBuffer(pieceBytes) : new SharedArrayBuffer(size);
+        const view = new Uint8Array(data);
         let offset = 0;
-        for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.byteLength; }
-        return ask({ type: 'write', id, call: ++call, data: data.buffer as ArrayBuffer }, [data.buffer as ArrayBuffer]);
+        for (const chunk of chunks) { view.set(chunk, offset); offset += chunk.byteLength; }
+        return ask({ type: 'write', id, call: ++call, data, length: size });
       },
       finish: () => ask({ type: 'finish', id, call: ++call }).finally(done),
       abort: () => {

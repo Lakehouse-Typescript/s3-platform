@@ -66,16 +66,24 @@ export class FileCopy {
     copy.timer.unref();
   }
 
-  /** Waits until enough nodes can keep up. */
-  async write(chunks: readonly Uint8Array[]): Promise<void> {
+  /** Waits until enough nodes can keep up. Calls written once no node needs the chunks any more, which can be later. */
+  async write(chunks: readonly Uint8Array[], written?: () => void): Promise<void> {
+    let writing = 1;
+    const done = () => { if (--writing === 0) written?.(); };
     for (const copy of this.copies) {
       if (copy.state !== 'open') continue;
       if (copy.request.writableLength > maximumWaiting) { copy.request.destroy(); continue; }
       copy.request.cork();
-      for (const chunk of chunks) copy.request.write(chunk);
+      // The last callback comes after the others.
+      chunks.forEach((chunk, index) => {
+        if (index < chunks.length - 1) { copy.request.write(chunk); return; }
+        writing++;
+        copy.request.write(chunk, done);
+      });
       copy.request.uncork();
       if (copy.request.writableLength > enough && !copy.full) { copy.full = true; this.expect(copy, stalledMs); }
     }
+    done();
     await this.until(() => this.count(({ state, full }) => state === 'open' && !full) >= this.needed);
   }
 

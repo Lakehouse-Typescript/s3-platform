@@ -158,7 +158,7 @@ export class BlobFiles {
   /** Stores a file that comes from another machine under the name that it has there. */
   async receive(file: string, body: AsyncIterable<Uint8Array>, signal: AbortSignal): Promise<void> {
     const part = partOf(this.path(file));
-    const writer = new BlobWriter(file, await this.withDirectory(file, () => open(part, 'w', 0o600)), Promise.resolve(), () => Promise.resolve());
+    const writer = new BlobWriter(file, await this.withDirectory(file, () => open(part, 'w', 0o600)), Promise.resolve(), () => Promise.resolve(), undefined, undefined, false);
     try {
       for await (const chunk of body) {
         signal.throwIfAborted();
@@ -225,16 +225,19 @@ export class BlobWriter {
   private chunks: Uint8Array[] = [];
   private bytes = 0;
   private flight: Promise<void> | undefined;
-  /** Of the bytes in the file, encrypted or not, so that a copy can be checked without a key. */
-  private readonly crcs = new BlockCrcs();
+  /** Of the bytes in the file, encrypted or not, so that a copy can be checked without a key. A file from another node has them there. */
+  private readonly crcs: BlockCrcs | undefined;
 
   constructor(
     readonly file: string, private readonly handle: FileHandle, private readonly directory: Promise<void>,
-    private readonly discard: () => Promise<void>, private readonly sealer?: Sealer, private readonly copy?: FileCopy,
-  ) { if (sealer) this.queue(sealer.salt); }
+    private readonly discard: () => Promise<void>, private readonly sealer?: Sealer, private readonly copy?: FileCopy, crcs = true,
+  ) {
+    this.crcs = crcs ? new BlockCrcs() : undefined;
+    if (sealer) this.queue(sealer.salt);
+  }
 
   private queue(bytes: Uint8Array): void {
-    this.crcs.update(bytes);
+    this.crcs?.update(bytes);
     this.chunks.push(bytes);
     this.bytes += bytes.byteLength;
   }
@@ -269,7 +272,7 @@ export class BlobWriter {
   }
 
   /** Makes the file durable. It still needs to be published in the database. Returns the term that this has to happen in. */
-  async finish(): Promise<{ file: string; term?: number; crcs: Uint8Array }> {
+  async finish(): Promise<{ file: string; term?: number; crcs?: Uint8Array }> {
     if (this.sealer) for (const piece of this.sealer.finish()) this.queue(piece);
     await this.flight;
     await this.flush();
@@ -279,7 +282,7 @@ export class BlobWriter {
     await this.handle.close();
     await this.directory;
     await copied;
-    return { file: this.file, ...(this.copy ? { term: this.copy.term } : {}), crcs: this.crcs.finish() };
+    return { file: this.file, ...(this.copy ? { term: this.copy.term } : {}), ...(this.crcs ? { crcs: this.crcs.finish() } : {}) };
   }
 
   async abort(): Promise<void> {

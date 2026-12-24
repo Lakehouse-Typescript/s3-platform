@@ -6,15 +6,18 @@ import { S3Error } from '../protocol/errors.js';
 /** What the thread that serves requests asks of the one that sends files. */
 export type CopyMessage =
   | { readonly type: 'open'; readonly id: number; readonly file: string; readonly term: number; readonly nodes: readonly string[]; readonly needed: number }
-  | { readonly type: 'write'; readonly id: number; readonly call: number; readonly data: ArrayBuffer }
+  | { readonly type: 'write'; readonly id: number; readonly call: number; readonly data: SharedArrayBuffer; readonly length: number }
   | { readonly type: 'finish'; readonly id: number; readonly call: number }
   | { readonly type: 'abort'; readonly id: number; readonly file: string; readonly term: number; readonly nodes: readonly string[] };
 
-export interface CopyReply {
+export type CopyReply = {
   readonly id: number;
   readonly call: number;
   readonly error?: { readonly code?: string; readonly message: string; readonly cause?: string };
-}
+} | {
+  /** Memory that no node needs any more, to be used again. */
+  readonly spare: SharedArrayBuffer;
+};
 
 const port = parentPort!;
 const client = new PeerClient(workerData as ClusterConfiguration);
@@ -45,8 +48,10 @@ port.on('message', (message: CopyMessage) => {
     case 'write': {
       const copy = copies.get(id);
       answer(id, message.call, async () => {
-        if (!(copy instanceof FileCopy)) throw copy ?? new Error('The file is not being sent');
-        await copy.write([Buffer.from(message.data)]);
+        const { data, length } = message;
+        const given = () => { port.postMessage({ spare: data } satisfies CopyReply); };
+        if (!(copy instanceof FileCopy)) { given(); throw copy ?? new Error('The file is not being sent'); }
+        await copy.write([Buffer.from(data, 0, length)], given);
       });
       break;
     }

@@ -1,6 +1,6 @@
 import { hkdfSync } from 'node:crypto';
 import { once } from 'node:events';
-import type { IncomingMessage, OutgoingHttpHeaders, RequestOptions, ServerResponse } from 'node:http';
+import type { ClientRequest, IncomingMessage, OutgoingHttpHeaders, RequestOptions, ServerResponse } from 'node:http';
 import { Agent, createServer, request as httpsRequest, type Server } from 'node:https';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -166,22 +166,63 @@ export interface Handlers {
   readonly state: () => { readonly life: string; readonly cluster?: string };
 }
 
-/** Connects a node to the others. All of it goes over one port, encrypted. */
-export class Transport {
-  private readonly server: Server;
-  private readonly links = new Map<string, Link>();
+/** Starts requests to other nodes. A thread that sends files has one of its own. */
+export class PeerClient {
+  readonly key: Buffer;
+  readonly security: ConnectionOptions;
   private readonly agent: Agent;
-  private readonly key: Buffer;
-  private readonly security: ConnectionOptions;
-  private readonly sockets = new Set<Socket>();
 
-  constructor(private readonly configuration: ClusterConfiguration, private readonly handlers: Handlers) {
+  constructor(private readonly configuration: ClusterConfiguration) {
     this.key = Buffer.from(hkdfSync('sha256', configuration.secret, '', 's3-platform cluster', 32));
     this.security = { ciphers, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', checkServerIdentity: () => undefined, pskCallback: () => ({ psk: this.key, identity }) };
     // Options of a request that are functions would keep it from using a connection of an earlier one.
     this.agent = new Agent({ keepAlive: true, maxFreeSockets: 32, scheduling: 'lifo', maxCachedSessions: 0, ...this.security });
+  }
+
+  /** Starts a request to another node. */
+  request(node: string, options: RequestOptions & { readonly headers?: OutgoingHttpHeaders | readonly string[] }): ClientRequest {
+    const { host, port } = splitAddress(this.configuration.nodes[node]!);
+    const own = { 'x-node': this.configuration.name };
+    const request = httpsRequest({
+      agent: this.agent, ...options, host, port, ...(options.agent === false ? this.security : {}),
+      headers: Array.isArray(options.headers) ? options.headers as string[] : { ...own, ...options.headers as OutgoingHttpHeaders },
+    });
+    // A machine that is gone does not even refuse connections.
+    request.once('socket', (socket) => {
+      if (!socket.connecting) return;
+      const timer = setTimeout(() => { request.destroy(new Error('The other node does not answer')); }, connectMs);
+      const done = () => { clearTimeout(timer); };
+      socket.once('secureConnect', done).once('close', done);
+    });
+    return request;
+  }
+
+  /** Sends a request without a body, and waits for the head of the answer. */
+  async ask(node: string, path: string, { method = 'GET', headers = {}, timeoutMs = 10_000 }: { method?: string; headers?: OutgoingHttpHeaders; timeoutMs?: number } = {}): Promise<IncomingMessage> {
+    const request = this.request(node, { path, method, headers });
+    request.end();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { request.destroy(new Error('The other node does not answer')); }, timeoutMs);
+      request.once('response', (response) => { clearTimeout(timer); resolve(response); });
+      request.on('error', (error) => { clearTimeout(timer); reject(error); });
+    });
+  }
+
+  close(): void { this.agent.destroy(); }
+}
+
+/** Connects a node to the others. All of it goes over one port, encrypted. */
+export class Transport {
+  private readonly server: Server;
+  private readonly links = new Map<string, Link>();
+  private readonly client: PeerClient;
+  private readonly sockets = new Set<Socket>();
+
+  constructor(private readonly configuration: ClusterConfiguration, private readonly handlers: Handlers) {
+    this.client = new PeerClient(configuration);
+    const { key } = this.client;
     this.server = createServer({
-      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, requireHostHeader: false, pskCallback: (_socket, name) => name === identity ? this.key : null, handshakeTimeout: connectMs, keepAlive: true, keepAliveInitialDelay: quietMs,
+      ciphers, dhparam: 'auto', minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', maxHeaderSize: 131_072, requireHostHeader: false, pskCallback: (_socket, name) => name === identity ? key : null, handshakeTimeout: connectMs, keepAlive: true, keepAliveInitialDelay: quietMs,
     });
     // An upload may stand still for as long as its client likes.
     Object.assign(this.server, { requestTimeout: 0, headersTimeout: 60_000, keepAliveTimeout: 65_000 });
@@ -237,38 +278,12 @@ export class Transport {
 
   send(node: string, message: Message): void { this.links.get(node)?.send(message); }
 
-  /** Starts a request to another node. */
-  request(node: string, options: RequestOptions & { readonly headers?: OutgoingHttpHeaders | readonly string[] }) {
-    const { host, port } = splitAddress(this.configuration.nodes[node]!);
-    const own = { 'x-node': this.configuration.name };
-    const request = httpsRequest({
-      agent: this.agent, ...options, host, port, ...(options.agent === false ? this.security : {}),
-      headers: Array.isArray(options.headers) ? options.headers as string[] : { ...own, ...options.headers as OutgoingHttpHeaders },
-    });
-    // A machine that is gone does not even refuse connections.
-    request.once('socket', (socket) => {
-      if (!socket.connecting) return;
-      const timer = setTimeout(() => { request.destroy(new Error('The other node does not answer')); }, connectMs);
-      const done = () => { clearTimeout(timer); };
-      socket.once('secureConnect', done).once('close', done);
-    });
-    return request;
-  }
-
-  /** Sends a request without a body, and waits for the head of the answer. */
-  async ask(node: string, path: string, { method = 'GET', headers = {}, timeoutMs = 10_000 }: { method?: string; headers?: OutgoingHttpHeaders; timeoutMs?: number } = {}): Promise<IncomingMessage> {
-    const request = this.request(node, { path, method, headers });
-    request.end();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { request.destroy(new Error('The other node does not answer')); }, timeoutMs);
-      request.once('response', (response) => { clearTimeout(timer); resolve(response); });
-      request.on('error', (error) => { clearTimeout(timer); reject(error); });
-    });
-  }
+  request(...args: Parameters<PeerClient['request']>): ClientRequest { return this.client.request(...args); }
+  ask(...args: Parameters<PeerClient['ask']>): Promise<IncomingMessage> { return this.client.ask(...args); }
 
   async close(): Promise<void> {
     for (const link of this.links.values()) link.close();
-    this.agent.destroy();
+    this.client.close();
     const closed = this.server.listening ? once(this.server, 'close') : undefined;
     this.server.close();
     for (const socket of this.sockets) socket.destroy();

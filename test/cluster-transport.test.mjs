@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
 import { test } from 'node:test';
 import tls from 'node:tls';
+import { FileCopyThread } from '../dist/cluster/file-copy-threads.js';
 import { splitAddress, Transport } from '../dist/cluster/transport.js';
 import { eventually, freePort, tick } from './support/server.mjs';
 
@@ -86,4 +87,47 @@ test('requests between nodes use a connection again', async (t) => {
 test('addresses of nodes have a host and a port', () => {
   assert.deepEqual([splitAddress('10.0.0.1:9100'), splitAddress('[::1]:1'), splitAddress('node.example:65535')], [{ host: '10.0.0.1', port: 9100 }, { host: '::1', port: 1 }, { host: 'node.example', port: 65_535 }]);
   for (const wrong of ['node', 'node:0', 'node:65536', '::1:80', ':80', 'node:']) assert.throws(() => splitAddress(wrong), /not an address with a port/u);
+});
+
+test('a thread sends the copies of files, and nothing waits for it after a failure', async (t) => {
+  const [ports, received] = [{ a: await freePort(), b: await freePort(), c: await freePort() }, new Map()];
+  const nodes = Object.fromEntries(Object.entries(ports).map(([name, port]) => [name, `127.0.0.1:${port}`]));
+  let answer = 200;
+  const nobody = () => {};
+  const b = new Transport({ name: 'b', nodes, secret }, {
+    request: async (request, response, node) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      received.set(request.url, { node, data: Buffer.concat(chunks) });
+      response.writeHead(answer).end();
+    },
+    forwarded: nobody, message: nobody, alive: nobody, refused: nobody, state: () => ({ life: 'b' }),
+  });
+  await b.listen();
+  const copies = new FileCopyThread({ name: 'a', nodes, secret });
+  t.after(async () => { await copies.close(); await b.close(); });
+
+  // Node c is not there. One other node is enough for three.
+  const data = randomBytes(3_000_000);
+  const copy = copies.copy('ab/0123', 7, ['b', 'c'], 1);
+  assert.equal(copy.term, 7);
+  await copy.write([data.subarray(0, 1_000_000), data.subarray(1_000_000, 1_000_001)]);
+  await copy.write([data.subarray(1_000_001)]);
+  await copy.finish();
+  assert.deepEqual(received.get('/files/ab/0123?term=7'), { node: 'a', data });
+
+  // Too few nodes take it.
+  answer = 503;
+  const refused = copies.copy('ab/4567', 7, ['b', 'c'], 1);
+  await refused.write([data]);
+  await assert.rejects(refused.finish(), (error) => error.code === 'ServiceUnavailable');
+
+  // Nothing that was asked waits after the copy has been given up.
+  const given = copies.copy('ab/89ab', 7, ['b', 'c'], 2);
+  const writing = given.write([data]);
+  given.abort();
+  await assert.rejects(writing, (error) => error.code === 'ServiceUnavailable');
+
+  await copies.close();
+  assert.throws(() => copies.copy('ab/cdef', 7, ['b'], 1), (error) => error.code === 'ServiceUnavailable');
 });

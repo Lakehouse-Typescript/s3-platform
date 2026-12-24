@@ -57,7 +57,8 @@ export class Network {
   }
 
   close() {
-    for (const name of this.names) attempt('ip', 'netns', 'del', space(name));
+    // A namespace goes in the background, and its cable with it. Deleting one end of the cable takes both at once.
+    for (const name of this.names) { attempt('ip', 'link', 'del', space(name)); attempt('ip', 'netns', 'del', space(name)); }
     attempt('ip', 'link', 'del', bridge);
   }
 }

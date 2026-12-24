@@ -317,16 +317,16 @@ A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the
 
 | | Cluster | MinIO, three nodes | For comparison: one server |
 | --- | ---: | ---: | ---: |
-| Upload 4 KiB | **1,640/s** | 750/s | 4,480/s |
+| Upload 4 KiB | **1,940/s** | 850/s | 5,220/s |
 | Download 4 KiB | **6,400/s** | 4,610/s | 6,950/s |
-| Upload 1 MiB | 162 MiB/s | **382 MiB/s** | 405 MiB/s |
+| Upload 1 MiB | 190 MiB/s | **396 MiB/s** | 440 MiB/s |
 | Download 1 MiB | **1,840 MiB/s** | 1,620 MiB/s | 1,760 MiB/s |
-| Upload 16 MiB | 230 MiB/s | **716 MiB/s** | 595 MiB/s |
+| Upload 16 MiB | 265 MiB/s | **790 MiB/s** | 605 MiB/s |
 | Download 16 MiB | 3,140 MiB/s | **3,190 MiB/s** | 2,560 MiB/s |
 | Mixed, 128 KiB | 1,450/s | **2,180/s** | 2,990/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
-All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, encrypted, and onto the disks of all nodes, while MinIO stores one and a half times the data on three nodes.
+All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, which takes it in and sends an encrypted copy to every other node, with a thread of its own for the copies. MinIO stores one and a half times the data on three nodes, and its nodes do not encrypt what they send each other.
 
 ## Limits
 

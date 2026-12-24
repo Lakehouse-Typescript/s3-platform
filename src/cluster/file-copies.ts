@@ -1,7 +1,7 @@
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import type { BlobSource } from '../storage/blob-files.js';
 import { S3Error } from '../protocol/errors.js';
-import type { Transport } from './transport.js';
+import type { PeerClient, Transport } from './transport.js';
 
 /** What a node may fall behind while a file is written. It fetches the file later. */
 const maximumWaiting = 16 * 1024 ** 2;
@@ -26,7 +26,7 @@ export class FileCopy {
   private wake: (() => void) | undefined;
   private ended = false;
 
-  constructor(transport: Transport, nodes: readonly string[], file: string, readonly term: number, private readonly needed: number, private readonly drop: () => void) {
+  constructor(transport: Pick<PeerClient, 'request'>, nodes: readonly string[], file: string, readonly term: number, private readonly needed: number, private readonly drop: () => void) {
     this.copies = nodes.map((node) => {
       const request = transport.request(node, { method: 'PUT', path: `/files/${file}?term=${term}` });
       const copy: Copy = { request, state: 'open', full: false, timer: undefined };

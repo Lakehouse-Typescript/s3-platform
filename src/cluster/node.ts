@@ -7,13 +7,14 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
-import { FileCopy, heldHeader, RemoteSource } from './file-copies.js';
+import { FileCopyThread } from './file-copy-threads.js';
+import { heldHeader, RemoteSource } from './file-copies.js';
 import { termInstance, type ClusterArgs, type ClusterCommand, type ClusterNotice, type ClusterOperation, type ClusterResult, type ClusterStatus, type NodeState } from './protocol.js';
 import type { Role } from './raft.js';
 import { Transport, type ClusterConfiguration } from './transport.js';
 import type { S3RequestHandler } from '../http/server.js';
 import { S3Error } from '../protocol/errors.js';
-import { blockBytes, isMissing, type BlobFiles, type BlobSource, type FileCopies } from '../storage/blob-files.js';
+import { blockBytes, isMissing, type BlobFiles, type BlobSource, type FileCopies, type FileCopy } from '../storage/blob-files.js';
 import { blockCrcs } from '../storage/block-check.js';
 import type { ThreadClient } from '../storage/thread-client.js';
 
@@ -117,6 +118,7 @@ async function* withoutPauses(body: IncomingMessage, milliseconds: number): Asyn
 /** One of the machines of a cluster: finds the others, knows who leads, and exchanges files with them. */
 export class ClusterNode implements FileCopies {
   private readonly transport: Transport;
+  private readonly copies: FileCopyThread;
   private readonly peers: readonly string[];
   private state: NodeState | undefined;
   private leadership: Leadership = { role: 'follower', term: 0 };
@@ -140,6 +142,7 @@ export class ClusterNode implements FileCopies {
   constructor(private readonly options: ClusterNodeOptions) {
     const { configuration } = options;
     this.peers = Object.keys(configuration.nodes).filter((node) => node !== configuration.name);
+    this.copies = new FileCopyThread(configuration);
     this.transport = new Transport(configuration, {
       request: (request, response, node) => {
         this.answer(request, response, node).catch((error: unknown) => {
@@ -456,7 +459,7 @@ export class ClusterNode implements FileCopies {
   copy(file: string): FileCopy {
     if (!this.leads) throw new S3Error('ServiceUnavailable', 'This server cannot take the request right now. Please try again.');
     const { term } = this;
-    return new FileCopy(this.transport, this.peers, file, term, Math.floor((this.peers.length + 1) / 2), () => { this.drop(file, term); });
+    return this.copies.copy(file, term, this.peers, Math.floor((this.peers.length + 1) / 2));
   }
 
   /** Tells the others that a file will not be used. If they miss it, they find out when the next leader starts. */
@@ -589,6 +592,7 @@ export class ClusterNode implements FileCopies {
     for (const { abort } of this.arriving.values()) abort.abort();
     for (const timer of this.holds) clearTimeout(timer);
     await this.transport.close();
+    await this.copies.close();
     await Promise.all([this.formation, this.fetching, ...[...this.arriving.values()].map(({ done }) => done)]);
   }
 }

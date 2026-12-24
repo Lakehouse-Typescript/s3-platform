@@ -33,6 +33,7 @@
     "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --exclude dist/http/options.js --exclude dist/services/documents.js --exclude dist/storage/types.js --reporter=text --reporter=json --check-coverage --lines 98 --statements 98 --functions 97 --branches 92 node --test test/*.test.mjs",
     "test:power": "npm run build && node --test test/power-failure/*.test.mjs",
     "test:network": "npm run build && node --test test/network/*.test.mjs",
+    "test:fuzz": "npm run build && node --test test/fuzz.test.mjs",
     "test:lakehouse": "npm run build && node --test interop/*.test.mjs",
     "check:package": "node scripts/check-package.mjs",
     "prepack": "npm run build",

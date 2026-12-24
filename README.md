@@ -345,10 +345,11 @@ npm test
 npm run coverage
 npm run test:power
 npm run test:network
+npm run test:fuzz
 npm run test:lakehouse
 ```
 
-`npm run test:power` needs Linux and a C compiler. `npm run test:network` runs clusters of three, five and seven nodes on network stacks of their own, with lost packets, pulled cables and failures in one direction. It needs Linux, root, `iproute2` and `nftables`. `npm run test:lakehouse` needs built checkouts of `iceberg-typescript`, `iceberg-catalog`, `delta-typescript` and `lance-typescript` next to this one, or in `S3_PLATFORM_LAKEHOUSE_ROOT`.
+`npm run test:power` needs Linux and a C compiler. `npm run test:network` runs clusters of three, five and seven nodes on network stacks of their own, with lost packets, pulled cables and failures in one direction. It needs Linux, root, `iproute2` and `nftables`. `npm run test:fuzz` sends about 100,000 broken requests and random policies, and `npm test` 2,000 of them. [What they check](docs/compatibility.md#broken-requests-and-random-policies). `FUZZ_SEED` changes them. `npm run test:lakehouse` needs built checkouts of `iceberg-typescript`, `iceberg-catalog`, `delta-typescript` and `lance-typescript` next to this one, or in `S3_PLATFORM_LAKEHOUSE_ROOT`.
 
 A release on GitHub with a tag such as `v0.2.0`, the version in `package.json`, runs the tests and publishes the package to npm with provenance. npm has to know the workflow `release.yml` as a trusted publisher, or the repository needs an `NPM_TOKEN` secret. [CHANGELOG.md](CHANGELOG.md) lists the changes.
 

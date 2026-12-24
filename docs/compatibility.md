@@ -80,6 +80,20 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - `s3cmd cp` and `s3cmd modify` set an ACL after each copy. Buckets with default settings refuse that, like at AWS. Use `--acl-private`.
 - rclone with `provider = AWS` cannot upload over plain HTTP, because its SDK needs HTTPS for streams. `provider = Other` works with both.
 
+## Broken requests and random policies
+
+`test/fuzz.test.mjs` breaks requests at random:
+
+- every setting of buckets and objects, with its XML or JSON changed in values, elements, characters and entities
+- object and bucket requests with odd headers and query parameters
+- random SQL for S3 Select, over CSV and JSON
+- calls of IAM and STS with random parameters and policies, and requests with the keys and sessions that come out of them
+- tokens of an identity provider with random claims, and tokens that are expired, not valid yet, from another issuer, for another audience, unsigned, signed with the public key as a secret or changed after signing
+
+None of them may end in a 5xx, an error that the server reports, or no answer within ten seconds. None of the bad tokens may get a session. A second part changes random policies of a user and a bucket and compares the answers before and after. A statement that denies never lets in a request that was refused. One that allows never refuses a request that was let in. A user who is denied everything gets nothing. Nobody without a signature gets in unless a statement of the bucket allows everybody.
+
+`npm test` sends about 2,000 of these requests, and `npm run test:fuzz` about 100,000. Four runs of that with other seeds sent more than 400,000 without a failure.
+
 ## S3 Select
 
 `SelectObjectContent` knows the SQL that AWS documents: `WHERE`, `LIMIT`, the aggregate functions, `CASE`, `CAST`, `LIKE`, `IN`, `BETWEEN`, and the functions for dates, strings and conditions. Every example of that documentation is a test. The readers are checked with files that PyArrow and Python write, in all encodings of Parquet, with lists, maps and structures in each other.

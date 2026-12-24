@@ -27,6 +27,7 @@ API
 Security
 
 - Fixes from independent reviews of access control, the cluster and the other files.
+- `npm run test:fuzz` sends broken requests and random policies, and checks that a statement that denies never lets anybody in.
 
 ## 0.1.0
 

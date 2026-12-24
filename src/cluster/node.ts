@@ -44,6 +44,8 @@ export interface ClusterNodeOptions {
   readonly onGarbage: () => void;
   /** Sends all versions of a bucket to its replication destinations again. */
   readonly resync: (bucket: string) => Promise<readonly string[]>;
+  /** Compares a file that has been fetched with its CRCs, and replaces it with a good copy if it does not match. */
+  readonly verify?: (file: string) => Promise<void>;
   readonly onError: (error: unknown) => void;
 }
 
@@ -503,8 +505,8 @@ export class ClusterNode implements FileCopies {
     return undefined;
   }
 
-  /** Replaces a damaged file with the copy of another node, once every block of it matches its CRC. */
-  async replace(file: string, size: number, crcs: Uint8Array): Promise<void> {
+  /** Replaces a damaged file with the copy of another node, once every block of it matches its CRC. The CRCs also say how long it is, to a block. */
+  async replace(file: string, crcs: Uint8Array, signal?: AbortSignal): Promise<void> {
     const expected = Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength);
     const temporary = join(this.options.directory, `repairing-${randomUUID()}`);
     const target = this.options.files().path(file);
@@ -513,9 +515,15 @@ export class ClusterNode implements FileCopies {
       let source: RemoteSource | undefined;
       const handle = await open(temporary, 'w', 0o600);
       try {
+        const head = await this.transport.ask(node, `/files/${file}`, { method: 'HEAD', timeoutMs: 3000 });
+        head.resume();
+        if (head.statusCode !== 200) continue;
+        const size = Number(head.headers['content-length']);
+        if (!Number.isSafeInteger(size) || Math.ceil(size / blockBytes) !== crcs.byteLength / 4) throw new Error(`The copy on ${node} has another size`);
         source = await RemoteSource.open(this.transport, [node], file);
         if (!source) continue;
         for (let position = 0; position < size; position += repairBytes) {
+          signal?.throwIfAborted();
           const piece = await source.read(position, Math.min(repairBytes, size - position));
           if (piece.byteLength !== Math.min(repairBytes, size - position)) throw new Error(`${node} sent too little`);
           const found = await blockCrcs(piece, blockBytes);
@@ -534,8 +542,10 @@ export class ClusterNode implements FileCopies {
         await source?.close();
         await handle.close().catch(() => {});
       }
+      if (signal?.aborted) break;
     }
     await rm(temporary, { force: true });
+    signal?.throwIfAborted();
     throw new Error(`The damaged file ${file} could not be repaired, because no other node has a good copy`, { cause: failure });
   }
 
@@ -584,6 +594,8 @@ export class ClusterNode implements FileCopies {
       if (!this.options.missing.has(file)) { response.destroy(); return; }
       await this.arrive(file, Infinity, response, fetchIdleMs);
     }
+    // The copy of the other node may have been damaged.
+    await this.options.verify?.(file);
     await this.options.writer.call('arrived', { files: [file] });
   }
 

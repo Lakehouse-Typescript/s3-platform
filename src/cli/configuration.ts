@@ -55,6 +55,9 @@ Services
   --lifecycle-interval <seconds>  Time between lifecycle runs (default 3600)
   --lifecycle-day <seconds>       Shorten a lifecycle day, to test rules
   --access-log-interval <seconds> Time between deliveries of bucket access logs (default 300)
+  --scrub-interval <hours>        Time between checks of all data files against their CRCs,
+                                  which repair damaged files in a cluster (default 168, 0 never)
+  --scrub-rate <MiB/s>            How fast those checks read (default 64)
   --admin-port <number>           Serve /health and /metrics on this port of the listen address,
                                   and /leader, which only answers 200 on the leader of a cluster
   --request-log                   Write every request to standard output as a line of JSON
@@ -72,7 +75,7 @@ const optionTypes = {
   'virtual-host-suffix': { type: 'string', multiple: true }, 'website-host-suffix': { type: 'string', multiple: true }, 'trust-proxy': { type: 'boolean' },
   region: { type: 'string' }, 'credentials-file': { type: 'string' }, 'token-issuer': { type: 'string', multiple: true }, 'encryption-keys-file': { type: 'string' }, 'bucket-defaults': { type: 'string' },
   'signature-v2': { type: 'string' }, 'allow-insecure-customer-keys': { type: 'boolean' },
-  bucket: { type: 'string' }, 'cluster-file': { type: 'string' }, 'cluster-node': { type: 'string' }, 'cluster-host': { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' },
+  bucket: { type: 'string' }, 'cluster-file': { type: 'string' }, 'cluster-node': { type: 'string' }, 'cluster-host': { type: 'string' }, 'event-targets-file': { type: 'string' }, 'replication-targets-file': { type: 'string' }, 'lifecycle-interval': { type: 'string' }, 'lifecycle-day': { type: 'string' }, 'access-log-interval': { type: 'string' }, 'scrub-interval': { type: 'string' }, 'scrub-rate': { type: 'string' },
   'admin-port': { type: 'string' }, workers: { type: 'string' }, 'request-log': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
 } as const satisfies NonNullable<ParseArgsConfig['options']>;
 

@@ -142,7 +142,7 @@ test('CLI runs every service', async (t) => {
   const exec = promisify(execFile);
   const queue = 'arn:aws:sqs:us-east-1:111111111111:queue';
   const running = await start(join(directory, 'data'), await file('keys.json', { accounts: [{ id: '111111111111', displayName: 'First' }], keys: [{ ...admin, account: '111111111111' }] }), [
-    '--admin-port', '0', '--request-log', '--lifecycle-interval', '0.1', '--lifecycle-day', '0.1', '--access-log-interval', '0.2',
+    '--admin-port', '0', '--request-log', '--lifecycle-interval', '0.1', '--lifecycle-day', '0.1', '--access-log-interval', '0.2', '--scrub-interval', '0.0003',
     '--event-targets-file', await file('targets.json', { [queue]: { url: `http://127.0.0.1:${hook.address().port}/` } }),
     '--encryption-keys-file', await file('enc.json', (await exec(process.execPath, [executable, 'generate-key'])).stdout),
   ]);
@@ -161,6 +161,12 @@ test('CLI runs every service', async (t) => {
   const [, address] = /^Health and metrics on (http:\/\/\S+)$/u.exec(running.output[0]);
   assert.equal(await (await fetch(address + '/health')).text(), 'ok\n');
   assert.match(await (await fetch(address + '/metrics')).text(), /^s3_requests_total\{operation="PutObject",status="200"\} 1$/mu);
+  // The scrub checks the files, and notes when it is done, so that a restart does not begin it again. The rule above would expire the object.
+  await run(CreateBucketCommand, { Bucket: 'services-data' });
+  await run(PutObjectCommand, { Bucket: 'services-data', Key: 'large', Body: Buffer.alloc(300_000, 'y'), ServerSideEncryption: 'AES256' });
+  await eventually(async () => assert.match(await (await fetch(address + '/metrics')).text(), /^s3_scrubbed_bytes_total [1-9]\d{5,}$/mu), 20_000);
+  await eventually(async () => assert.equal(typeof JSON.parse(await readFile(join(directory, 'data', 'scrub.json'), 'utf8')).finished, 'number'));
+  assert.match(await (await fetch(address + '/metrics')).text(), /^s3_damaged_files_total 0$/mu);
   assert.equal((await fetch(address + '/other')).status, 404);
   const logged = running.output.filter((line) => line.startsWith('{')).map((line) => JSON.parse(line)).find(({ operation }) => operation === 'PutObject');
   assert.deepEqual([logged.key, logged.status, logged.principal], ['a', 200, 'arn:aws:iam::111111111111:root']);

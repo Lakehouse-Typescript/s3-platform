@@ -250,6 +250,33 @@ test('nodes keep the files that an object needs, and no others', async (t) => {
   assert.ok(cluster.list('c', 'garbage').includes(old) && !cluster.list('c', 'garbage').includes(late));
 });
 
+test('a node of an earlier version left out the CRCs, and does not stop when they are removed', async (t) => {
+  const cluster = await nodes(t);
+  await cluster.form();
+  await cluster.write('a', 'createBucket', { name: 'one', owner: 'me' });
+  for (const key of ['x', 'y']) await cluster.put('a', key);
+  await cluster.same();
+  cluster.stop('c');
+  const db = new DatabaseSync(join(cluster.directory('c'), 'metadata.sqlite'));
+  db.exec('DELETE FROM crcs');
+  db.close();
+  await cluster.start('c');
+  await cluster.leader();
+  await cluster.write('a', 'deleteObjects', { inputs: [{ bucket: 'one', key: 'x', owner: 'me' }] });
+  await cluster.put('a', 'y');
+  await cluster.same();
+  assert.equal(cluster.halted.size, 0);
+  // Other conflicts still stop it.
+  cluster.stop('c');
+  const again = new DatabaseSync(join(cluster.directory('c'), 'metadata.sqlite'));
+  again.exec("DELETE FROM objects WHERE key=CAST('y' AS BLOB)");
+  again.close();
+  await cluster.start('c');
+  await cluster.leader();
+  cluster.write('a', 'deleteObjects', { inputs: [{ bucket: 'one', key: 'y', owner: 'me' }] }).catch(() => {});
+  await eventually(() => { assert.match(String(cluster.halted.get('c')), /does not fit/u); });
+});
+
 test('a node that leads stops looking for a file when it deletes the object', async (t) => {
   const cluster = await nodes(t);
   await cluster.form();

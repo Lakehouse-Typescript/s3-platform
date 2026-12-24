@@ -8,7 +8,7 @@ export type CopyMessage =
   | { readonly type: 'open'; readonly id: number; readonly file: string; readonly term: number; readonly nodes: readonly string[]; readonly needed: number }
   | { readonly type: 'write'; readonly id: number; readonly call: number; readonly data: ArrayBuffer }
   | { readonly type: 'finish'; readonly id: number; readonly call: number }
-  | { readonly type: 'abort'; readonly id: number };
+  | { readonly type: 'abort'; readonly id: number; readonly file: string; readonly term: number; readonly nodes: readonly string[] };
 
 export interface CopyReply {
   readonly id: number;
@@ -59,8 +59,9 @@ port.on('message', (message: CopyMessage) => {
       break;
     }
     case 'abort': {
+      // After the end of finish, the others may have the file, and are told that it is not used.
       const copy = copies.get(id);
-      if (copy instanceof FileCopy) copy.abort();
+      if (copy instanceof FileCopy) copy.abort(); else drop(message.file, message.term, message.nodes);
       copies.delete(id);
       break;
     }

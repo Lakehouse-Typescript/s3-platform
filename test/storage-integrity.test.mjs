@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { readdir, readFile, truncate, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
+import { LocalKeyProvider } from '../dist/index.js';
 import { errorCode, startServer } from './support/server.mjs';
 
 const mib = 1024 ** 2;
@@ -162,4 +163,39 @@ test('checks small objects in the database as well', async () => {
   const { status, text } = await get(Bucket, 'small');
   assert.deepEqual([status, errorCode(text)], [500, 'InternalError']);
   logged(/integrity check/u);
+});
+
+
+test('the scrub compares every file with its CRCs, encrypted or not, and names the damaged ones', async (t) => {
+  const own = await startServer({ keyProvider: new LocalKeyProvider({ 'aws/s3': randomBytes(32).toString('base64') }) });
+  t.after(() => own.stop());
+  const root = join(own.store.directory, 'blobs');
+  const all = async () => new Set((await Promise.all((await readdir(root)).map(async (name) => (await readdir(join(root, name))).map((file) => join(root, name, file))))).flat());
+  const make = async (action) => { const known = await all(); await action(); return [...await all()].filter((file) => !known.has(file)); };
+  const Bucket = await own.bucket();
+  const [plain] = await make(() => own.put(Bucket, 'plain', randomBytes(300_000)));
+  const [secret] = await make(() => own.run('PutObject', { Bucket, Key: 'secret', Body: randomBytes(300_000), ServerSideEncryption: 'AES256' }));
+  await own.put(Bucket, 'small', randomBytes(1000));
+  const clean = await own.store.scrub();
+  assert.equal(clean.files, 2);
+  assert.ok(clean.bytes > 600_000);
+  assert.deepEqual(own.errors, []);
+  // It keeps to its speed.
+  const started = performance.now();
+  await own.store.scrub({ bytesPerSecond: 2 * mib });
+  assert.ok(performance.now() - started > 200);
+  await flip(plain, 1);
+  await flip(secret, 250_000);
+  assert.equal((await own.store.scrub()).files, 2);
+  const messages = own.errors.splice(0).map(({ message }) => message);
+  assert.equal(messages.length, 2);
+  for (const key of ['plain', 'secret']) assert.ok(messages.some((message) => new RegExp(`integrity check: the file .+ of "${key}" does not match its CRCs`, 'u').test(message)), key);
+  assert.equal(own.store.scrubCounts().damagedFiles, 2);
+  // A file that is gone is left out.
+  await rm(plain);
+  assert.equal((await own.store.scrub()).files, 1);
+  own.errors.splice(0);
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(own.store.scrub({ signal: stop.signal }), { name: 'AbortError' });
 });

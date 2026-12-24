@@ -1,8 +1,10 @@
 import cluster from 'node:cluster';
 import { once } from 'node:events';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import { availableParallelism } from 'node:os';
+import { join } from 'node:path';
 import type { ClusterNode, Leadership } from '../cluster/node.js';
 import { clientOf, Gateway } from '../cluster/gateway.js';
 import type { ClusterConfiguration } from '../cluster/transport.js';
@@ -67,6 +69,8 @@ interface Configuration {
   readonly lifecycleIntervalMs: number | undefined;
   readonly lifecycleDayMs: number | undefined;
   readonly accessLogIntervalMs: number | undefined;
+  readonly scrubIntervalMs: number;
+  readonly scrubBytesPerSecond: number;
 }
 
 async function loadConfiguration(options: CommandOptions): Promise<Configuration> {
@@ -88,7 +92,81 @@ async function loadConfiguration(options: CommandOptions): Promise<Configuration
     replicationTargets: await loadReplicationTargets(options, authenticator),
     directory: options.text('data-dir') ?? './data', cluster: cluster as ClusterConfiguration | undefined, workers, adminPort: options.number('admin-port', 0, 65_535), requestLog: options.flag('request-log'),
     lifecycleIntervalMs: milliseconds('lifecycle-interval'), lifecycleDayMs: milliseconds('lifecycle-day'), accessLogIntervalMs: milliseconds('access-log-interval'),
+    scrubIntervalMs: (options.number('scrub-interval', 0, 24 * 24) ?? 168) * 3_600_000, scrubBytesPerSecond: (options.number('scrub-rate', 1, 1_000_000) ?? 64) * 1024 ** 2,
   };
+}
+
+/** The first scrub starts this long after the server, unless they are meant to be closer together. */
+const firstScrubMs = 3_600_000;
+
+/** How often the scrub notes where it is, so that it goes on from there after a restart. */
+const scrubNoteMs = 60_000;
+
+/**
+ * Compares the data files with their CRCs now and then, slowly, and has damaged ones repaired. Every node of a cluster checks
+ * its own, and of processes that share a directory only one.
+ */
+class Scrubber implements Service {
+  private readonly stopping = new AbortController();
+  private readonly schedule: Schedule;
+  private readonly file: string;
+  private saving: Promise<void> = Promise.resolve();
+
+  constructor(private readonly store: FileObjectStore, private readonly intervalMs: number, private readonly bytesPerSecond: number) {
+    this.file = join(store.directory, 'scrub.json');
+    this.schedule = new Schedule(() => this.pass(), intervalMs, report);
+  }
+
+  /** Where the last pass stopped, or when it ended. */
+  private async state(): Promise<{ after?: string; finished?: number }> {
+    try {
+      const { after, finished } = JSON.parse(await readFile(this.file, 'utf8')) as { after?: unknown; finished?: unknown };
+      return { ...(typeof after === 'string' ? { after } : {}), ...(typeof finished === 'number' ? { finished } : {}) };
+    } catch { return {}; }
+  }
+
+  private save(state: { after?: string; finished?: number }): Promise<void> {
+    return this.saving = this.saving.then(async () => {
+      await writeFile(`${this.file}.new`, JSON.stringify(state), { mode: 0o600 });
+      await rename(`${this.file}.new`, this.file);
+    }).catch(report);
+  }
+
+  private async pass(): Promise<void> {
+    const claim = this.store.claim('scrub');
+    if (!claim) return;
+    try {
+      const { after } = await this.state();
+      let [noted, last] = [Date.now(), after];
+      const progress = (file: string) => {
+        last = file;
+        if (Date.now() - noted < scrubNoteMs) return;
+        noted = Date.now();
+        void this.save({ after: file });
+      };
+      try {
+        await this.store.scrub({ bytesPerSecond: this.bytesPerSecond, signal: this.stopping.signal, progress, ...(after === undefined ? {} : { after }) });
+      } catch (error) {
+        if (!this.stopping.signal.aborted) throw error;
+        if (last !== undefined) await this.save({ after: last });
+        return;
+      }
+      await this.save({ finished: Date.now() });
+    } finally { claim.release(); }
+  }
+
+  async start(): Promise<void> {
+    if (this.intervalMs <= 0) return;
+    const { after, finished } = await this.state();
+    const due = after === undefined && finished !== undefined ? finished + this.intervalMs - Date.now() : 0;
+    this.schedule.start(Math.max(due, Math.min(this.intervalMs, firstScrubMs)));
+  }
+
+  async stop(): Promise<void> {
+    this.stopping.abort();
+    await this.schedule.stop();
+    await this.saving;
+  }
 }
 
 /** Something that runs until it is told to stop. */
@@ -156,6 +234,15 @@ class Endpoint implements Service {
   force(): void { this.server.closeAllConnections(); }
 }
 
+function scrubMetrics(store: FileObjectStore): string {
+  const { scrubbedBytes, damagedFiles, repairedFiles } = store.scrubCounts();
+  return [
+    '# HELP s3_scrubbed_bytes_total Bytes of data files that the scrub compared with their CRCs.', '# TYPE s3_scrubbed_bytes_total counter', `s3_scrubbed_bytes_total ${scrubbedBytes}`,
+    '# HELP s3_damaged_files_total Damaged data files that the scrub found, or in a cluster also a read.', '# TYPE s3_damaged_files_total counter', `s3_damaged_files_total ${damagedFiles}`,
+    '# HELP s3_repaired_files_total Damaged data files that this node of a cluster replaced with good copies.', '# TYPE s3_repaired_files_total counter', `s3_repaired_files_total ${repairedFiles}`,
+  ].join('\n') + '\n';
+}
+
 /** The health check and metrics, on a port that need not be reachable for clients. */
 class AdminServer implements Service {
   private readonly server: Server;
@@ -168,7 +255,10 @@ class AdminServer implements Service {
       void (async () => {
         const path = request.url?.replace(/\?.*$/u, '');
         if (path === '/health') { await store.check(); await check(); response.setHeader('content-type', 'text/plain').end('ok\n'); }
-        else if (path === '/metrics') { const text = await (await metrics()).render(store, replicator()?.progress()) + await details(); response.setHeader('content-type', 'text/plain; version=0.0.4').end(text); }
+        else if (path === '/metrics') {
+          const text = await (await metrics()).render(store, replicator()?.progress()) + scrubMetrics(store) + await details();
+          response.setHeader('content-type', 'text/plain; version=0.0.4').end(text);
+        }
         else if (path === '/leader' && store.cluster) {
           response.statusCode = store.cluster.leads ? 200 : 503;
           response.setHeader('content-type', 'text/plain').end(`${store.cluster.leader ?? 'nobody'}\n`);
@@ -276,7 +366,8 @@ async function serveWithStore(configuration: Configuration, store: FileObjectSto
     };
     admin = new AdminServer(configuration, store, () => Promise.resolve(), () => Promise.resolve(metrics), () => replicator);
   }
-  await run(store, [front, background, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
+  const scrubber = new Scrubber(store, configuration.scrubIntervalMs, configuration.scrubBytesPerSecond);
+  await run(store, [front, background, scrubber, admin], () => { console.log(`S3 endpoint listening on ${listener.tls ? 'https' : 'http'}://${address}`); });
 }
 
 const maximumRecordBytes = 16 * 1024 ** 2;
@@ -435,7 +526,8 @@ async function serveInCluster(configuration: Configuration, store: FileObjectSto
     process.exit(1);
   });
   // When the server stops, the cluster still works for the requests that are under way.
-  await run(store, [{ start: () => {}, stop: () => gateway.leave() }, endpoint, services, admin], () => { console.log(`S3 endpoint listening on ${configuration.listener.tls ? 'https' : 'http'}://${endpoint.address}`); });
+  const scrubber = new Scrubber(store, configuration.scrubIntervalMs, configuration.scrubBytesPerSecond);
+  await run(store, [{ start: () => {}, stop: () => gateway.leave() }, endpoint, services, scrubber, admin], () => { console.log(`S3 endpoint listening on ${configuration.listener.tls ? 'https' : 'http'}://${endpoint.address}`); });
 }
 
 /** Runs the endpoint with all its services until the process is told to stop. */

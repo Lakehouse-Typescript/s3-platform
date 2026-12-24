@@ -75,7 +75,7 @@ export class FileCopyThread {
         for (const { reject } of calls.values()) reject(error);
         calls.clear();
         done();
-        if (!this.closed) this.worker?.postMessage({ type: 'abort', id } satisfies CopyMessage);
+        if (!this.closed) this.start().postMessage({ type: 'abort', id, file, term, nodes } satisfies CopyMessage);
       },
     };
   }

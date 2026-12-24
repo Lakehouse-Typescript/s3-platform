@@ -90,7 +90,7 @@ test('addresses of nodes have a host and a port', () => {
 });
 
 test('a thread sends the copies of files, and nothing waits for it after a failure', async (t) => {
-  const [ports, received] = [{ a: await freePort(), b: await freePort(), c: await freePort() }, new Map()];
+  const [ports, received, dropped] = [{ a: await freePort(), b: await freePort(), c: await freePort() }, new Map(), []];
   const nodes = Object.fromEntries(Object.entries(ports).map(([name, port]) => [name, `127.0.0.1:${port}`]));
   let answer = 200;
   const nobody = () => {};
@@ -98,7 +98,7 @@ test('a thread sends the copies of files, and nothing waits for it after a failu
     request: async (request, response, node) => {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
-      received.set(request.url, { node, data: Buffer.concat(chunks) });
+      if (request.method === 'DELETE') dropped.push(request.url); else received.set(request.url, { node, data: Buffer.concat(chunks) });
       response.writeHead(answer).end();
     },
     forwarded: nobody, message: nobody, alive: nobody, refused: nobody, state: () => ({ life: 'b' }),
@@ -115,12 +115,17 @@ test('a thread sends the copies of files, and nothing waits for it after a failu
   await copy.write([data.subarray(1_000_001)]);
   await copy.finish();
   assert.deepEqual(received.get('/files/ab/0123?term=7'), { node: 'a', data });
+  // The file could not be finished here after all, so the others are told that it is not used.
+  copy.abort();
+  await eventually(() => assert.deepEqual(dropped, ['/files/ab/0123?term=7']));
 
   // Too few nodes take it.
   answer = 503;
   const refused = copies.copy('ab/4567', 7, ['b', 'c'], 1);
   await refused.write([data]);
   await assert.rejects(refused.finish(), (error) => error.code === 'ServiceUnavailable');
+  refused.abort();
+  await eventually(() => assert.deepEqual(dropped, ['/files/ab/0123?term=7', '/files/ab/4567?term=7']));
 
   // Nothing that was asked waits after the copy has been given up.
   const given = copies.copy('ab/89ab', 7, ['b', 'c'], 2);

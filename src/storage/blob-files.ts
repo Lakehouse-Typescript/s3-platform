@@ -225,6 +225,8 @@ export class BlobWriter {
   private chunks: Uint8Array[] = [];
   private bytes = 0;
   private flight: Promise<void> | undefined;
+  /** Of the bytes in the file, encrypted or not, so that a copy can be checked without a key. */
+  private readonly crcs = new BlockCrcs();
 
   constructor(
     readonly file: string, private readonly handle: FileHandle, private readonly directory: Promise<void>,
@@ -232,6 +234,7 @@ export class BlobWriter {
   ) { if (sealer) this.queue(sealer.salt); }
 
   private queue(bytes: Uint8Array): void {
+    this.crcs.update(bytes);
     this.chunks.push(bytes);
     this.bytes += bytes.byteLength;
   }
@@ -266,7 +269,7 @@ export class BlobWriter {
   }
 
   /** Makes the file durable. It still needs to be published in the database. Returns the term that this has to happen in. */
-  async finish(): Promise<{ file: string; term?: number }> {
+  async finish(): Promise<{ file: string; term?: number; crcs: Uint8Array }> {
     if (this.sealer) for (const piece of this.sealer.finish()) this.queue(piece);
     await this.flight;
     await this.flush();
@@ -276,7 +279,7 @@ export class BlobWriter {
     await this.handle.close();
     await this.directory;
     await copied;
-    return { file: this.file, ...(this.copy ? { term: this.copy.term } : {}) };
+    return { file: this.file, ...(this.copy ? { term: this.copy.term } : {}), crcs: this.crcs.finish() };
   }
 
   async abort(): Promise<void> {
@@ -406,21 +409,43 @@ export async function* readPlain(source: BlobSource, start: number, end: number,
     for (let position = from; position < to; position += readBytes) yield { position, length: Math.min(readBytes, to - position) };
   }
   let position = from;
-  for await (let data of readAhead(source, pieces())) {
-    if (check) {
-      const block = damagedBlock(await blockCrcs(data, blockBytes), check, position);
-      if (block !== undefined) {
-        const valid = async (piece: Uint8Array) => piece.byteLength === data.byteLength && damagedBlock(await blockCrcs(piece, blockBytes), check, position) === undefined;
-        const other = await check.again?.(position, data.byteLength, valid);
-        if (!other) throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32${check.again ? ' on any node' : ''}`);
-        readBuffers.give(data);
-        data = other;
+  const valid = (length: number) => async (piece: Uint8Array) => piece.byteLength === length && damagedBlock(await blockCrcs(piece, blockBytes), check!, position) === undefined;
+  const here = readAhead(source, pieces());
+  // After a file here could not be read, such as one that is too short, the rest comes from another node.
+  let failure: { error: unknown } | undefined;
+  try {
+    while (position < to) {
+      let data: Uint8Array | undefined;
+      if (!failure) {
+        try {
+          const next = await here.next();
+          if (next.done) break;
+          data = next.value;
+        } catch (error) {
+          if (!check?.again) throw error;
+          failure = { error };
+        }
       }
+      if (data === undefined) {
+        const length = Math.min(readBytes, to - position);
+        data = await check!.again!(position, length, valid(length));
+        if (!data) throw failure!.error;
+      } else if (check) {
+        const block = damagedBlock(await blockCrcs(data, blockBytes), check, position);
+        if (block !== undefined) {
+          const other = await check.again?.(position, data.byteLength, valid(data.byteLength));
+          if (!other) throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32${check.again ? ' on any node' : ''}`);
+          readBuffers.give(data);
+          data = other;
+        }
+      }
+      const piece = position >= start && position + data.byteLength <= end ? data
+        : data.subarray(Math.max(0, start - position), Math.min(data.byteLength, end - position));
+      position += data.byteLength;
+      yield piece;
     }
-    const piece = position >= start && position + data.byteLength <= end ? data
-      : data.subarray(Math.max(0, start - position), Math.min(data.byteLength, end - position));
-    position += data.byteLength;
-    yield piece;
+  } finally {
+    await here.return(undefined);
   }
 }
 

@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, realpath, stat } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, join, resolve } from 'node:path';
 import { logFile } from '../cluster/log.js';
 import { ClusterNode } from '../cluster/node.js';
@@ -11,8 +12,9 @@ import { createChecksum, multipartChecksumType, type ChecksumAlgorithm, type Che
 import { digestStream } from '../protocol/digest-stream.js';
 import { S3Error } from '../protocol/errors.js';
 import {
-  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isLocal, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter, type BlockCheck,
+  BlobFiles, blockBytes, blocksOf, InlineSource, isLocal, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter, type BlockCheck,
 } from './blob-files.js';
+import { blockCrcs } from './block-check.js';
 import { Claim, InstanceLock } from './instance-lock.js';
 import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
 import { idSequence, nextSequence, sequencedId, type StagedBlob } from './records.js';
@@ -33,6 +35,8 @@ const defaultChecksum: ChecksumAlgorithm = 'crc64nvme';
 const defaultInlineBytes = 65_536;
 /** Multipart objects with more parts than this in the requested range take a lease instead of opening every file. */
 const maxOpenSegments = 16;
+/** The scrub reads files in pieces of this size, a multiple of the size of a block. */
+const scrubBytes = 512 * 1024;
 
 /** Settings of a file store. */
 export interface FileObjectStoreOptions {
@@ -87,6 +91,13 @@ export class FileObjectStore implements ObjectStore {
   private closing = false;
   /** Damaged files that this node of a cluster replaces with copies of others. */
   private readonly repairs = new Map<string, Promise<void>>();
+  /** Files that are being compared with their CRCs, because their data did not decrypt. */
+  private readonly checking = new Map<string, Promise<void>>();
+  /** Ends repairs and checks when the store closes. */
+  private readonly stopping = new AbortController();
+  private scrubbedBytes = 0;
+  private damagedFiles = 0;
+  private repairedFiles = 0;
   /** The data file behind an opened object, for copies that never pass through this process. */
   private readonly fileOf = new WeakMap<OpenObject, string>();
 
@@ -131,7 +142,7 @@ export class FileObjectStore implements ObjectStore {
       const reader = new MetadataReader(directory);
       node = cluster && new ClusterNode({
         configuration: cluster, directory, writer, files: () => files, onGarbage: () => { store.scheduleGarbage(); }, onError: (error) => { store.report(error); },
-        resync: (bucket) => store.replicateAgain(bucket), missing: { list: (after, limit) => reader.missingFiles(after, limit), has: (file) => reader.isMissing(file) }, settled: async () => { await store.garbageFlight?.catch(() => {}); },
+        resync: (bucket) => store.replicateAgain(bucket), verify: (file) => store.verifyFetched(file), missing: { list: (after, limit) => reader.missingFiles(after, limit), has: (file) => reader.isMissing(file) }, settled: async () => { await store.garbageFlight?.catch(() => {}); },
       });
       const files = new BlobFiles(join(directory, 'blobs'), {
         reserve: async (file) => { await writer.call('reserve', { file, instance: lock.id }); },
@@ -281,11 +292,11 @@ export class FileObjectStore implements ObjectStore {
     if (blob.startsWith('u:')) return this.openSegments(info, blob.slice(2));
     const source = await this.source(blob);
     if (!source) return;
-    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums, info.size);
+    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums);
     let closed = false;
     const opened: OpenObject = {
       info,
-      read: (range, dataKey) => readRange(source, info.size, range, dataKey, checks),
+      read: (range, dataKey) => info.encryption ? this.watched(blob, source, readRange(source, info.size, range, dataKey)) : readRange(source, info.size, range, dataKey, checks),
       recycle,
       close: async () => { if (!closed) { closed = true; await source.close(); } },
     };
@@ -294,26 +305,153 @@ export class FileObjectStore implements ObjectStore {
   }
 
   /** What reads of the data behind a reference compare it with. */
-  private checks(blob: string, name: string, checksums: Checksums | undefined, size: number): Checks {
+  private checks(blob: string, name: string, checksums: Checksums | undefined): Checks {
     const again = this.cluster && blob.startsWith('f:') ? (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>, local: boolean) => {
       // A node that does not have the file yet fetches it anyway.
-      if (local) this.repair(blob.slice(2), size, name);
+      if (local) this.repair(blob.slice(2), name, false);
       return this.cluster!.readElsewhere(blob.slice(2), position, length, valid);
     } : undefined;
     return { name, checksums, blocks: (first, last) => this.reader.blockCrcs(blob, first, last), ...(again ? { again } : {}) };
   }
 
-  /** Replaces a file that is damaged on this node with the copy of another one. */
-  private repair(file: string, size: number, name: string): void {
+  /**
+   * Replaces a file that is damaged on this node with the copy of another one. Unless the file has just been compared with
+   * its CRCs, it is compared first: a read may have come from a file that has been replaced since.
+   */
+  private repair(file: string, name: string, compared: boolean): void {
     if (this.repairs.has(file) || this.closing) return;
-    this.report(new Error(`The data of ${name} is damaged on this node. It is read from another node, and the file ${file} is repaired`));
     const release = this.keep([file]);
     const flight = (async () => {
-      const crcs = this.reader.blockCrcs('f:' + file, 0, Math.ceil(size / blockBytes) - 1);
-      if (crcs) await this.cluster!.replace(file, size, crcs);
-    })().then(() => { this.report(new Error(`The file ${file} of ${name} is repaired`)); }, (error: unknown) => { if (!this.closing) this.report(error); })
-      .finally(() => { release(); this.repairs.delete(file); });
+      const crcs = this.reader.allCrcs('f:' + file);
+      if (!crcs) return;
+      if (!compared && (await this.compare(file, crcs, () => Promise.resolve()))?.damaged !== true) return;
+      this.damagedFiles++;
+      this.report(new Error(`The data of ${name} is damaged on this node, and the file ${file} is replaced with the copy of another node`));
+      await this.cluster!.replace(file, crcs, this.stopping.signal);
+      this.repairedFiles++;
+      this.report(new Error(`The file ${file} of ${name} is repaired`));
+    })().catch((error: unknown) => { if (!this.closing) this.report(error); }).finally(() => { release(); this.repairs.delete(file); });
     this.repairs.set(file, flight);
+  }
+
+  /** Data that does not decrypt may be damaged on disk. A node of a cluster then checks its file, and has it repaired. */
+  private async *watched(blob: string, source: BlobSource, data: AsyncGenerator<Uint8Array>): AsyncGenerator<Uint8Array> {
+    try { yield* data; } catch (error) {
+      if (this.cluster && blob.startsWith('f:') && isLocal(source)) this.examine(blob.slice(2));
+      throw error;
+    }
+  }
+
+  /** Compares a file with its CRCs once, whoever asks meanwhile. */
+  private examine(file: string): void {
+    if (this.checking.has(file) || this.closing) return;
+    const flight = this.scrubFile(file, () => Promise.resolve()).then(() => {}, (error: unknown) => { if (!this.closing) this.report(error); });
+    this.checking.set(file, flight.finally(() => { this.checking.delete(file); }));
+  }
+
+  /**
+   * Compares all data files of this node with the CRCs of their blocks, at most so many bytes a second. A damaged one is
+   * replaced with the copy of another node in a cluster, and reported otherwise. Files written before there were CRCs are left out.
+   */
+  async scrub({ bytesPerSecond = Infinity, signal, after: from = '', progress }: {
+    readonly bytesPerSecond?: number; readonly signal?: AbortSignal;
+    /** Begins after the file of this name, where an earlier pass stopped. */
+    readonly after?: string;
+    /** Learns of each file that has been checked. */
+    readonly progress?: (file: string) => void;
+  } = {}): Promise<{ files: number; bytes: number }> {
+    const started = performance.now();
+    let [files, bytes, read] = [0, 0, 0];
+    const pace = async (count: number) => {
+      signal?.throwIfAborted();
+      read += count;
+      const wait = started + read / bytesPerSecond * 1000 - performance.now();
+      if (wait > 0) await sleep(wait, undefined, { signal });
+    };
+    for (let after = from; ;) {
+      const batch = this.reader.crcFiles(after, 100);
+      if (!batch.length) return { files, bytes };
+      for (const file of batch) {
+        signal?.throwIfAborted();
+        const size = await this.scrubFile(file, pace);
+        if (size !== undefined) { files++; bytes += size; }
+        progress?.(file);
+      }
+      after = batch.at(-1)!;
+    }
+  }
+
+  /** Gives the size of the file, or undefined if it has no CRCs or is not here. */
+  private async scrubFile(file: string, pace: (bytes: number) => Promise<void>): Promise<number | undefined> {
+    const crcs = this.reader.allCrcs('f:' + file);
+    if (!crcs || this.repairs.has(file)) return;
+    const release = this.keep([file]);
+    try {
+      const result = await this.compare(file, crcs, pace);
+      // If its object has gone meanwhile, so have the CRCs.
+      if (result?.damaged && this.reader.allCrcs('f:' + file)) {
+        const owners = this.reader.owners('f:' + file);
+        const name = owners.length ? owners.join(', ') : `the file ${file}`;
+        if (this.cluster) this.repair(file, name, true);
+        else {
+          this.damagedFiles++;
+          this.report(new Error(`The stored data failed its integrity check: the file ${file} of ${name} does not match its CRCs`));
+        }
+      }
+      return result?.size;
+    } finally { release(); }
+  }
+
+  /** Reads a file of this node and compares it with its CRCs. A file that cannot be read is damaged. Undefined if it is not here. */
+  private async compare(file: string, crcs: Uint8Array, pace: (bytes: number) => Promise<void>): Promise<{ size: number; damaged: boolean } | undefined> {
+    let source: BlobSource;
+    let size: number;
+    // Files do not change. A repair puts the same bytes in their place.
+    try { size = (await stat(this.files.path(file))).size; source = await this.files.open(file); }
+    catch (error) { if (isMissing(error)) return; throw error; }
+    try {
+      const expected = Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength);
+      if (Math.ceil(size / blockBytes) !== crcs.byteLength / 4) return { size, damaged: true };
+      for (let position = 0; position < size; position += scrubBytes) {
+        this.stopping.signal.throwIfAborted();
+        let piece: Uint8Array;
+        try { piece = await source.read(position, Math.min(scrubBytes, size - position)); }
+        catch { return { size, damaged: true }; }
+        const length = piece.byteLength;
+        const found = await blockCrcs(piece, blockBytes);
+        readBuffers.give(piece);
+        this.scrubbedBytes += length;
+        for (let index = 0; index < found.length; index++) if (found[index] !== expected.readUInt32BE((position / blockBytes + index) * 4)) return { size, damaged: true };
+        await pace(length);
+      }
+      return { size, damaged: false };
+    } finally { await source.close(); }
+  }
+
+  /** A file that this node has fetched from another one has to match its CRCs, or is fetched again from one whose copy does. */
+  private async verifyFetched(file: string): Promise<void> {
+    const crcs = this.reader.allCrcs('f:' + file);
+    if (!crcs) return;
+    const release = this.keep([file]);
+    try {
+      if ((await this.compare(file, crcs, () => Promise.resolve()))?.damaged !== true) return;
+      this.damagedFiles++;
+      this.report(new Error(`The file ${file} that this node fetched is damaged, and is fetched again from another node`));
+      try {
+        await this.cluster!.replace(file, crcs, this.stopping.signal);
+        this.repairedFiles++;
+      } catch (error) {
+        // Reads and the scrub try again later. Fetching it again and again would not help if no copy is good.
+        if (this.stopping.signal.aborted) throw error;
+        this.report(error);
+      }
+    } finally { release(); }
+  }
+
+  /** For monitoring. */
+  scrubCounts(): { readonly scrubbedBytes: number; readonly damagedFiles: number; readonly repairedFiles: number } {
+    const { scrubbedBytes, damagedFiles, repairedFiles } = this;
+    return { scrubbedBytes, damagedFiles, repairedFiles };
   }
 
   /** Keeps files on this node until the function that it returns is called. The node has to be the only process here. */
@@ -372,8 +510,9 @@ export class FileObjectStore implements ObjectStore {
         if (segment.start >= end || segment.start + segment.size <= start) continue;
         const source = opened.get(segment.blob) ?? await this.source(segment.blob);
         if (!source) throw new Error('A part of the object is missing');
-        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums, segment.size);
-        try { yield* readSegment(source, segment, start, end, dataKey, checks); }
+        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums);
+        const data = readSegment(source, segment, start, end, dataKey, checks);
+        try { yield* info.encryption ? this.watched(segment.blob, source, data) : data; }
         finally { if (!opened.has(segment.blob)) await source.close(); }
       }
     }.bind(this);
@@ -400,12 +539,10 @@ export class FileObjectStore implements ObjectStore {
     let size = 0;
     let chunks: Uint8Array[] = [];
     let file: BlobWriter | undefined;
-    const crcs = dataKey ? undefined : new BlockCrcs();
     try {
       if ((body.size ?? 0) > this.inlineBytes) file = await this.files.create(dataKey);
       for await (const chunk of body) {
         size += chunk.byteLength;
-        crcs?.update(chunk);
         if (file) { await file.write(chunk); continue; }
         chunks.push(chunk);
         if (size <= this.inlineBytes) continue;
@@ -413,7 +550,7 @@ export class FileObjectStore implements ObjectStore {
         for (const earlier of chunks) await file.write(earlier);
         chunks = [];
       }
-      if (file) return { blob: { ...await file.finish(), ...(crcs ? { crcs: crcs.finish() } : {}) }, size };
+      if (file) return { blob: await file.finish(), size };
     } catch (error) {
       await file?.abort().catch((failure: unknown) => this.report(failure));
       throw error;
@@ -462,7 +599,7 @@ export class FileObjectStore implements ObjectStore {
       catch (error) { if (!isMissing(error)) throw error; }
       if (file !== undefined) {
         // The copy has the same bytes, and so the same CRCs.
-        const crcs = this.reader.blockCrcs('f:' + blob, 0, Math.ceil(info.size / blockBytes) - 1);
+        const crcs = this.reader.allCrcs('f:' + blob);
         const staged = { file, ...(crcs ? { crcs } : {}) };
         return this.publish(staged, () => this.write('publishObject', {
           bucket: input.bucket, key: input.key, attributes: attributesOnly(input), size: info.size, etag: info.etag,
@@ -704,6 +841,7 @@ export class FileObjectStore implements ObjectStore {
   close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight;
     this.closing = true;
+    this.stopping.abort();
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
     this.closeFlight = (async () => {
       await this.recoveryFlight;
@@ -711,6 +849,7 @@ export class FileObjectStore implements ObjectStore {
       await this.files.close();
       if (!this.inspecting) await this.collectGarbage().catch((error: unknown) => this.report(error));
       await this.cluster?.close();
+      await Promise.all(this.checking.values());
       await Promise.all(this.repairs.values());
       this.reader.close();
       await this.scanner.call('close', undefined).catch((error: unknown) => this.report(error));

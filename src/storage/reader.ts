@@ -52,6 +52,28 @@ export class MetadataReader {
   private row(text: string, ...values: SQLInputValue[]): Row | undefined { return this.sql(text).get(...values) as Row | undefined; }
   private rows(text: string, ...values: SQLInputValue[]): Row[] { return this.sql(text).all(...values) as Row[]; }
 
+  /** The CRC-32 of every block of the file behind a reference, if they are known. */
+  allCrcs(blob: string): Uint8Array | undefined {
+    const rows = this.rows('SELECT data FROM crcs WHERE blob=? ORDER BY first', blob);
+    return rows.length ? Buffer.concat(rows.map(({ data }) => data as Uint8Array)) : undefined;
+  }
+
+  /** Files with CRCs, in the order of their names. */
+  crcFiles(after: string, limit: number): string[] {
+    // ';' follows ':'.
+    return this.rows("SELECT DISTINCT blob FROM crcs WHERE blob>? AND blob<'f;' ORDER BY blob LIMIT ?", 'f:' + after, limit).map(({ blob }) => String(blob).slice(2));
+  }
+
+  /** Names of the objects and parts whose data a reference is, for messages. Looks at every object. */
+  owners(blob: string): string[] {
+    const rows = this.rows(`SELECT key, NULL AS number FROM objects WHERE blob=?1 UNION ALL SELECT key, NULL FROM versions WHERE blob=?1
+      UNION ALL SELECT uploads.key, parts.number FROM parts JOIN uploads ON uploads.id=parts.upload WHERE parts.blob=?1 LIMIT 3`, blob);
+    return rows.map(({ key, number }) => {
+      const name = JSON.stringify(Buffer.from(key as Uint8Array).toString('utf8'));
+      return number === null ? name : `part ${String(number)} of ${name}`;
+    });
+  }
+
   /** The CRC-32 of the blocks first to last of the data behind a reference, four bytes each. Undefined if some of them are not known. */
   blockCrcs(blob: string, first: number, last: number): Uint8Array | undefined {
     const rows = this.rows('SELECT first,data FROM crcs WHERE blob=? AND first>? AND first<=? ORDER BY first', blob, first - crcRowBlocks, last);

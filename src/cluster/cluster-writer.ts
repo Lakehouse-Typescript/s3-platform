@@ -12,6 +12,7 @@ import { serializeError, type WriterMessage, type WriterOperation, type WriterRe
 /** The tables that are the same on every node. The others say what a node has on disk, and what it does with that. */
 const sharedTables = ['buckets', 'usage', 'objects', 'versions', 'inline_blobs', 'uploads', 'parts', 'documents', 'crcs'] as const;
 const isShared = (table: string): boolean => (sharedTables as readonly string[]).includes(table);
+const [omit, replace, abort, notFound, conflict] = [0, 1, 2, 2, 3];
 const localOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>(['reserve', 'release', 'lease', 'endLease', 'recover', 'garbage', 'forget', 'arrived']);
 
 const tickMs = 50;
@@ -303,8 +304,12 @@ export class ClusterWriter extends MetadataWriter {
     this.begin(entries.some((entry) => entry.members) ? 'FULL' : 'NORMAL');
     try {
       for (const { index, term, data, published = [], discarded = [], members: next } of entries) {
-        // There must be no conflict, since every node has applied the same entries before.
-        if (data && !this.db.applyChangeset(data, { filter: isShared, onConflict: () => 2 })) throw new DivergedError(`Entry ${index} of the cluster does not fit to ${metadataFile}`);
+        // There must be no conflict, since every node has applied the same entries before. Only a node of an earlier
+        // version left out the CRCs, and may not have those that are removed now. Changes come table by table.
+        let table = '';
+        const filter = (name: string) => { table = name; return isShared(name); };
+        const onConflict = (type: number) => table !== 'crcs' ? abort : type === notFound ? omit : type === conflict ? replace : abort;
+        if (data && !this.db.applyChangeset(data, { filter, onConflict })) throw new DivergedError(`Entry ${index} of the cluster does not fit to ${metadataFile}`);
         for (const file of published) if (this.keep(file)) files = true;
         for (const file of discarded) this.dispose(file);
         files ||= discarded.length > 0;

@@ -14,7 +14,7 @@ export type Row = Record<string, string | number | bigint | Uint8Array | null>;
  */
 export type BlobReference = string;
 
-/** crcs holds the CRC-32 of each block of plain data, four bytes each. Encrypted data proves itself. */
+/** crcs holds the CRC-32 of each block of the data as stored, encrypted or not, four bytes each. Plain reads compare with them, and checks of the files. */
 export type StagedBlob = ({ readonly inline: Uint8Array } | { readonly file: string; readonly term?: number }) & { readonly crcs?: Uint8Array };
 
 /** The JSON column of an object row. */

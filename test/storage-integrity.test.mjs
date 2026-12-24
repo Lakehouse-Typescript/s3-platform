@@ -41,11 +41,16 @@ test('detects truncated and modified stored objects on full reads', async () => 
   await flip(file, 77_777);
   const { status, text } = await get(Bucket, 'a');
   assert.deepEqual([status, errorCode(text)], [500, 'InternalError']);
-  logged(/integrity check: the \w+ checksum of "a" does not match/u);
+  logged(/integrity check: block 1 of "a" does not match its CRC-32/u);
   await assert.rejects(s3.run('CopyObject', { Bucket, Key: 'copy', CopySource: `${Bucket}/a`, ChecksumAlgorithm: 'SHA256' }));
   logged(/integrity check/u);
-  // A range has no checksum of its own.
-  assert.equal((await get(Bucket, 'a', { range: 'bytes=0-9' })).status, 206);
+  // A range is checked too, but only the blocks that it touches.
+  assert.ok((await get(Bucket, 'a', { range: 'bytes=0-9' })).bytes.equals(body.subarray(0, 10)));
+  assert.ok((await get(Bucket, 'a', { range: 'bytes=131072-131100' })).bytes.equals(body.subarray(131072, 131101)));
+  for (const range of ['bytes=77777-77777', 'bytes=65535-65536', 'bytes=-150000']) {
+    assert.equal((await get(Bucket, 'a', { range })).status, 500, range);
+    logged(/block 1 of "a"/u);
+  }
   await flip(file, 77_777);
   assert.ok((await get(Bucket, 'a')).bytes.equals(body));
   await writeFile(file, Buffer.concat([body, Buffer.from('extra')]));
@@ -55,15 +60,21 @@ test('detects truncated and modified stored objects on full reads', async () => 
   logged(/shorter/u);
 });
 
-test('never completes the download of a large object that is damaged', async () => {
+test('never sends a damaged block of a large object', async () => {
   const Bucket = await s3.bucket();
   const body = randomBytes(5 * mib);
   for (const ChecksumAlgorithm of ['CRC32', 'CRC32C', 'CRC64NVME', 'SHA1', 'SHA256']) {
     const [file] = await created(() => s3.put(Bucket, ChecksumAlgorithm, body, { ChecksumAlgorithm }));
     assert.ok((await get(Bucket, ChecksumAlgorithm)).bytes.equals(body));
+    // In the first block, the client gets an error. Later, the answer breaks off before the block.
     await flip(file, 5);
+    const { status, text } = await get(Bucket, ChecksumAlgorithm);
+    assert.deepEqual([status, errorCode(text)], [500, 'InternalError']);
+    logged(/block 0 of/u);
+    await flip(file, 5);
+    await flip(file, 4 * mib + 5);
     await assert.rejects(get(Bucket, ChecksumAlgorithm));
-    logged(/integrity check/u);
+    logged(/block 64 of/u);
   }
 });
 
@@ -85,11 +96,59 @@ test('checks the parts of an object, also when a range covers only some', async 
     assert.ok((await get(Bucket, ChecksumType)).bytes.equals(Buffer.concat(bodies)));
     await flip(second, 99_999);
     await assert.rejects(get(Bucket, ChecksumType));
-    logged(/crc32c checksum of part 2 of "\w+" does not match/u);
+    logged(/block 1 of part 2 of "\w+" does not match/u);
     assert.equal((await s3.raw('GET', `/${Bucket}/${ChecksumType}?partNumber=2`)).status, 500);
     logged(/part 2/u);
     assert.ok((await s3.raw('GET', `/${Bucket}/${ChecksumType}?partNumber=1`)).bytes.equals(bodies[0]));
   }
+});
+
+test('checks ranges of every block, also the last one that is shorter', async () => {
+  const Bucket = await s3.bucket();
+  const body = randomBytes(3 * 65_536 + 1000);
+  const [file] = await created(() => s3.put(Bucket, 'a', body));
+  for (const [start, end] of [[0, 0], [65_535, 65_536], [196_607, 197_607], [196_608, 197_607], [1, 197_000]]) {
+    assert.ok((await get(Bucket, 'a', { range: `bytes=${start}-${end}` })).bytes.equals(body.subarray(start, end + 1)), `${start}-${end}`);
+  }
+  await flip(file, 197_600);
+  assert.ok((await get(Bucket, 'a', { range: 'bytes=0-196607' })).bytes.equals(body.subarray(0, 196_608)));
+  assert.equal((await get(Bucket, 'a', { range: 'bytes=196608-196608' })).status, 500);
+  logged(/block 3 of "a"/u);
+});
+
+test('compares data from before there were CRCs of blocks with the checksum of the object', async () => {
+  const Bucket = await s3.bucket();
+  const body = randomBytes(300_000);
+  const [file] = await created(() => s3.put(Bucket, 'old', body));
+  const database = new DatabaseSync(join(s3.store.directory, 'metadata.sqlite'));
+  try {
+    database.exec('PRAGMA busy_timeout=30000');
+    assert.equal(database.prepare('DELETE FROM crcs WHERE blob=?').run('f:' + file.split('/blobs/')[1]).changes, 1);
+  } finally { database.close(); }
+  assert.ok((await get(Bucket, 'old')).bytes.equals(body));
+  await flip(file, 5);
+  assert.equal((await get(Bucket, 'old', { range: 'bytes=0-9' })).status, 206);
+  assert.equal((await get(Bucket, 'old')).status, 500);
+  logged(/the crc32 checksum of "old" does not match/u);
+});
+
+test('a copy keeps the CRCs of its source, and deleting data takes them away', async () => {
+  const Bucket = await s3.bucket();
+  const body = randomBytes(300_000);
+  await s3.put(Bucket, 'a', body);
+  const count = () => {
+    const database = new DatabaseSync(join(s3.store.directory, 'metadata.sqlite'), { readOnly: true });
+    try { return database.prepare('SELECT count(*) AS n FROM crcs').get().n; } finally { database.close(); }
+  };
+  const before = count();
+  const [copy] = await created(() => s3.run('CopyObject', { Bucket, Key: 'b', CopySource: `${Bucket}/a` }));
+  assert.equal(count(), before + 1);
+  assert.ok((await get(Bucket, 'b')).bytes.equals(body));
+  await flip(copy, 200_000);
+  assert.equal((await get(Bucket, 'b')).status, 500);
+  logged(/block 3 of "b"/u);
+  for (const Key of ['a', 'b']) await s3.run('DeleteObject', { Bucket, Key });
+  assert.equal(count(), before - 1);
 });
 
 test('checks small objects in the database as well', async () => {

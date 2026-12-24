@@ -7,11 +7,11 @@ import { ClusterNode } from '../cluster/node.js';
 import type { ClusterConfiguration } from '../cluster/transport.js';
 import { sealBuffer, sealedSize } from '../crypto/sealed-stream.js';
 import { objectBody, type ObjectBody } from '../protocol/body.js';
-import { multipartChecksumType, type ChecksumAlgorithm, type Checksums } from '../protocol/checksums.js';
+import { createChecksum, multipartChecksumType, type ChecksumAlgorithm, type Checksums } from '../protocol/checksums.js';
 import { digestStream } from '../protocol/digest-stream.js';
 import { S3Error } from '../protocol/errors.js';
 import {
-  BlobFiles, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter,
+  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter,
 } from './blob-files.js';
 import { Claim, InstanceLock } from './instance-lock.js';
 import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
@@ -279,15 +279,21 @@ export class FileObjectStore implements ObjectStore {
     if (blob.startsWith('u:')) return this.openSegments(info, blob.slice(2));
     const source = await this.source(blob);
     if (!source) return;
+    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums);
     let closed = false;
     const opened: OpenObject = {
       info,
-      read: (range, dataKey) => readRange(source, info.size, range, dataKey, info.checksumType === 'COMPOSITE' || info.encryption ? undefined : { name: JSON.stringify(info.key), checksums: info.checksums }),
+      read: (range, dataKey) => readRange(source, info.size, range, dataKey, checks),
       recycle,
       close: async () => { if (!closed) { closed = true; await source.close(); } },
     };
     if (blob.startsWith('f:')) this.fileOf.set(opened, blob.slice(2));
     return opened;
+  }
+
+  /** What reads of the data behind a reference compare it with. */
+  private checks(blob: string, name: string, checksums: Checksums | undefined): Checks {
+    return { name, checksums, blocks: (first, last) => this.reader.blockCrcs(blob, first, last) };
   }
 
   /** Keeps files on this node until the function that it returns is called. The node has to be the only process here. */
@@ -346,8 +352,8 @@ export class FileObjectStore implements ObjectStore {
         if (segment.start >= end || segment.start + segment.size <= start) continue;
         const source = opened.get(segment.blob) ?? await this.source(segment.blob);
         if (!source) throw new Error('A part of the object is missing');
-        const expected = info.encryption ? undefined : { name: `part ${segment.number} of ${JSON.stringify(info.key)}`, checksums: segment.checksums };
-        try { yield* readSegment(source, segment, start, end, dataKey, expected); }
+        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums);
+        try { yield* readSegment(source, segment, start, end, dataKey, checks); }
         finally { if (!opened.has(segment.blob)) await source.close(); }
       }
     }.bind(this);
@@ -374,10 +380,12 @@ export class FileObjectStore implements ObjectStore {
     let size = 0;
     let chunks: Uint8Array[] = [];
     let file: BlobWriter | undefined;
+    const crcs = dataKey ? undefined : new BlockCrcs();
     try {
       if ((body.size ?? 0) > this.inlineBytes) file = await this.files.create(dataKey);
       for await (const chunk of body) {
         size += chunk.byteLength;
+        crcs?.update(chunk);
         if (file) { await file.write(chunk); continue; }
         chunks.push(chunk);
         if (size <= this.inlineBytes) continue;
@@ -385,12 +393,13 @@ export class FileObjectStore implements ObjectStore {
         for (const earlier of chunks) await file.write(earlier);
         chunks = [];
       }
-      if (file) return { blob: await file.finish(), size };
+      if (file) return { blob: { ...await file.finish(), ...(crcs ? { crcs: crcs.finish() } : {}) }, size };
     } catch (error) {
       await file?.abort().catch((failure: unknown) => this.report(failure));
       throw error;
     }
     const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, size);
+    // Small data is compared with the checksum of the object.
     return { blob: { inline: dataKey ? sealBuffer(dataKey, data) : data }, size };
   }
 
@@ -432,7 +441,9 @@ export class FileObjectStore implements ObjectStore {
       try { file = await this.files.clone(blob); }
       catch (error) { if (!isMissing(error)) throw error; }
       if (file !== undefined) {
-        const staged = { file };
+        // The copy has the same bytes, and so the same CRCs.
+        const crcs = this.reader.blockCrcs('f:' + blob, 0, Math.ceil(info.size / blockBytes) - 1);
+        const staged = { file, ...(crcs ? { crcs } : {}) };
         return this.publish(staged, () => this.write('publishObject', {
           bucket: input.bucket, key: input.key, attributes: attributesOnly(input), size: info.size, etag: info.etag,
           checksums: { [checksum]: info.checksums![checksum]! }, checksumType: 'FULL_OBJECT', blob: staged, conditions: input.conditions ?? {},
@@ -715,16 +726,37 @@ async function* checkedData(data: AsyncIterable<Uint8Array>, size: number, { nam
   } finally { digests.close(); }
 }
 
-/** Reads a range. If that is all of the data, it is compared with the checksum. Encrypted data proves itself piece by piece. */
-function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array, expected?: Expected): AsyncGenerator<Uint8Array> {
-  const { start, end } = checkedRange(range, size);
-  if (dataKey) return readSealed(source, dataKey, size, start, end);
-  const data = readPlain(source, start, end);
-  return expected && size > 0 && end - start === size ? checkedData(data, size, expected) : data;
+/** What the data behind a reference has to match. Data from before there were CRCs of blocks has only the checksum of all of it. */
+interface Checks extends Expected {
+  blocks(first: number, last: number): Uint8Array | undefined;
 }
 
-function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array, expected?: Expected): AsyncGenerator<Uint8Array> {
+/** Reads a range. Encrypted data proves itself piece by piece, and plain data block by block. */
+function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array, checks?: Checks): AsyncGenerator<Uint8Array> {
+  const { start, end } = checkedRange(range, size);
+  if (dataKey) return readSealed(source, dataKey, size, start, end);
+  if (!checks || start === end) return readPlain(source, start, end);
+  if (source instanceof InlineSource) return readInline(source, start, end, checks);
+  const { first, last } = blocksOf(start, end);
+  const crcs = checks.blocks(first, last);
+  if (crcs) return readPlain(source, start, end, { size, first, crcs, name: checks.name });
+  const data = readPlain(source, start, end);
+  return end - start === size ? checkedData(data, size, checks) : data;
+}
+
+/** Small data is in memory. Checking all of it costs less than finding CRCs of blocks would. */
+async function* readInline(source: InlineSource, start: number, end: number, { name, checksums }: Expected): AsyncGenerator<Uint8Array> {
+  const [algorithm, expected] = Object.entries(checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
+  if (algorithm !== undefined) {
+    const checksum = createChecksum(algorithm);
+    checksum.update(source.data);
+    if (checksum.digest().toString('base64') !== expected) throw new Error(`The stored data failed its integrity check: the ${algorithm} checksum of ${name} does not match`);
+  }
+  yield* readPlain(source, start, end);
+}
+
+function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array, checks?: Checks): AsyncGenerator<Uint8Array> {
   return readRange(source, segment.size, {
     start: Math.max(0, start - segment.start), end: Math.min(segment.size, end - segment.start),
-  }, dataKey, expected);
+  }, dataKey, checks);
 }

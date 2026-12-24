@@ -10,7 +10,7 @@ import { MetadataWriter } from '../storage/writer.js';
 import { serializeError, type WriterMessage, type WriterOperation, type WriterReply } from '../storage/writer-protocol.js';
 
 /** The tables that are the same on every node. The others say what a node has on disk, and what it does with that. */
-const sharedTables = ['buckets', 'usage', 'objects', 'versions', 'inline_blobs', 'uploads', 'parts', 'documents'] as const;
+const sharedTables = ['buckets', 'usage', 'objects', 'versions', 'inline_blobs', 'uploads', 'parts', 'documents', 'crcs'] as const;
 const isShared = (table: string): boolean => (sharedTables as readonly string[]).includes(table);
 const localOperations: ReadonlySet<WriterOperation> = new Set<WriterOperation>(['reserve', 'release', 'lease', 'endLease', 'recover', 'garbage', 'forget', 'arrived']);
 
@@ -425,7 +425,11 @@ export class ClusterWriter extends MetadataWriter {
       this.members = JSON.parse(String(state.members)) as Members;
       try {
         this.alone(() => {
-          for (const table of [...sharedTables, 'sqlite_sequence']) this.db.exec(`DELETE FROM main.${table}; INSERT INTO main.${table} SELECT * FROM copy.${table}`);
+          for (const table of [...sharedTables, 'sqlite_sequence']) {
+            this.db.exec(`DELETE FROM main.${table}`);
+            // A node of an earlier version has no CRCs.
+            if (this.row("SELECT 1 FROM copy.sqlite_master WHERE type='table' AND name=?", table)) this.db.exec(`INSERT INTO main.${table} SELECT * FROM copy.${table}`);
+          }
           this.compareFiles();
           this.settle(Number(state!.applied), Number(state!.term));
         }, 'FULL');

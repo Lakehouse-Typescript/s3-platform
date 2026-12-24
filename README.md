@@ -284,7 +284,7 @@ The first report comes within minutes. `manifest.json` names its files.
 
 Metadata is in a SQLite database. Objects up to 64 KiB are stored in it too, larger ones in files that never change. A write goes to a new file, is flushed, and becomes visible in one database transaction that also checks conditions such as `If-None-Match`. Concurrent requests share a flush. Reads keep the version they started with while it is replaced or deleted.
 
-Whoever reads all of an object, or all of a part, gets data that matches its checksum. If the disk has damaged it, the request fails with `InternalError`, or the connection breaks before the last piece, and the log names the object. A range of an object that was not encrypted is sent without that check.
+No read trusts the disk. Each block of 64 KiB of a file has its CRC-32 in the database, and a read compares every block that it touches before it sends any byte of it, for whole objects and for ranges. Objects up to 64 KiB, which are in the database, are compared with their checksum. Encrypted data proves itself with its authentication tags. If something does not match, the request fails with `InternalError`, or the connection breaks off before the damaged block, and the log names the object. Data written by earlier versions has no CRCs of blocks, and is compared with its checksum when somebody reads all of it.
 
 `npm run test:power` checks this against power failures. It records what the server flushes, stops it at a random moment, and starts it again from a copy of the disk that holds only the flushed data, or that and a random part of the rest. Every acknowledged change has to be there, and no other file may be left over. Disks that report a flush before it is done are outside what software can check.
 
@@ -299,31 +299,31 @@ Compared with MinIO on the same machine, one server at a time, with [warp](https
 | | One process | Two processes | MinIO |
 | --- | ---: | ---: | ---: |
 | Upload 1 KiB | **6,380/s** | 6,190/s | 3,240/s |
-| Download 1 KiB | 8,230/s | **13,390/s** | 11,280/s |
+| Download 1 KiB | 8,110/s | **14,260/s** | 10,420/s |
 | Upload 64 KiB | **167 MiB/s** | 162 MiB/s | 142 MiB/s |
-| Download 64 KiB | 289 MiB/s | 363 MiB/s | **521 MiB/s** |
+| Download 64 KiB | 265 MiB/s | 499 MiB/s | **502 MiB/s** |
 | Upload 1 MiB | 499 MiB/s | 508 MiB/s | **615 MiB/s** |
-| Download 1 MiB | 1,390 MiB/s | 1,810 MiB/s | **2,870 MiB/s** |
+| Download 1 MiB | 1,480 MiB/s | 2,310 MiB/s | **2,670 MiB/s** |
 | Upload 16 MiB | 637 MiB/s | 652 MiB/s | **869 MiB/s** |
-| Download 16 MiB | 1,880 MiB/s | 2,530 MiB/s | **4,610 MiB/s** |
-| Mixed, 128 KiB | 3,390/s | 3,850/s | **5,010/s** |
+| Download 16 MiB | 2,430 MiB/s | 3,230 MiB/s | **4,770 MiB/s** |
+| Mixed, 128 KiB | 3,380/s | 4,210/s | **4,910/s** |
 | List | 119,000 objects/s | **121,000 objects/s** | 89,000 objects/s |
 | Metadata (HEAD) | 11,600/s | **21,460/s** | 14,260/s |
 | Peak memory | **0.8 GB** | 1.3 GB | 1.2 GB |
 
-Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Both servers compare downloads with a checksum, which takes about half of the time for large objects here. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
+Four virtual cores, shared with the load generator, one local ext4 disk, Node.js 24.24, MinIO from February 2026 on a single drive. More than two processes gained little there, because the load generator needs cores as well. Both servers check what they read against checksums, which costs a third of the speed of large downloads here. Uploads of large objects are limited by how fast Node.js reads HTTP bodies.
 
 A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the same way, with the requests spread over all nodes:
 
 | | Cluster | MinIO, three nodes | For comparison: one server |
 | --- | ---: | ---: | ---: |
 | Upload 4 KiB | **1,640/s** | 750/s | 4,480/s |
-| Download 4 KiB | **7,080/s** | 4,870/s | 7,090/s |
+| Download 4 KiB | **7,290/s** | 4,990/s | 7,910/s |
 | Upload 1 MiB | 162 MiB/s | **382 MiB/s** | 405 MiB/s |
-| Download 1 MiB | 1,490 MiB/s | **1,620 MiB/s** | 1,360 MiB/s |
+| Download 1 MiB | **1,740 MiB/s** | 1,650 MiB/s | 1,580 MiB/s |
 | Upload 16 MiB | 230 MiB/s | **716 MiB/s** | 595 MiB/s |
-| Download 16 MiB | 2,480 MiB/s | **3,450 MiB/s** | 1,980 MiB/s |
-| Mixed, 128 KiB | 1,500/s | **2,270/s** | 3,270/s |
+| Download 16 MiB | 2,940 MiB/s | **3,480 MiB/s** | 2,240 MiB/s |
+| Mixed, 128 KiB | 1,630/s | **2,160/s** | 3,240/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
 All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, encrypted, and onto the disks of all nodes, while MinIO stores one and a half times the data on three nodes.

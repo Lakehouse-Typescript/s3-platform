@@ -16,7 +16,7 @@ import {
   jobKind, queueName, refusedJobKind, replicationRule, replicationTargets, scanKind, type ReplicationConfiguration, type ReplicationJob,
   type ReplicationResult, type ReplicationScan,
 } from './replication.js';
-import { metadataFile, prepareDatabase } from './schema.js';
+import { crcRowBlocks, metadataFile, prepareDatabase } from './schema.js';
 import { WriteTurn } from './write-turn.js';
 import type {
   BucketChange, BucketInfo, ChangeOrigin, CompleteUploadInput, DeleteObjectInput, DeleteObjectResult, MultipartUploadInfo, ObjectAddress, ObjectChange,
@@ -290,19 +290,28 @@ export class MetadataWriter {
   }
 
   private adopt(blob: StagedBlob): string {
+    let reference: string;
     if ('inline' in blob) {
       // Node.js 22 stores empty data that comes from another thread as NULL.
       const data = blob.inline.byteLength ? blob.inline : new Uint8Array();
-      return 'i:' + this.sql('INSERT INTO inline_blobs(data) VALUES(?)').run(data).lastInsertRowid;
+      reference = 'i:' + this.sql('INSERT INTO inline_blobs(data) VALUES(?)').run(data).lastInsertRowid;
+    } else {
+      if (this.run('DELETE FROM pending WHERE file=?', blob.file) !== 1) throw new Error('The staged file is no longer available');
+      this.files.published.push(blob.file);
+      reference = 'f:' + blob.file;
     }
-    if (this.run('DELETE FROM pending WHERE file=?', blob.file) !== 1) throw new Error('The staged file is no longer available');
-    this.files.published.push(blob.file);
-    return 'f:' + blob.file;
+    const { crcs } = blob;
+    const rowBytes = crcRowBlocks * 4;
+    for (let offset = 0; crcs && offset < crcs.byteLength; offset += rowBytes) {
+      this.run('INSERT INTO crcs(blob,first,data) VALUES(?,?,?)', reference, offset / 4, crcs.subarray(offset, offset + rowBytes));
+    }
+    return reference;
   }
 
   /** Drops the data behind a blob reference. Files are removed later, once the transaction is durable. */
   private discard(reference: string): void {
     const target = reference.slice(2);
+    if (!reference.startsWith('u:')) this.run('DELETE FROM crcs WHERE blob=?', reference);
     if (reference.startsWith('i:')) this.run('DELETE FROM inline_blobs WHERE id=?', Number(target));
     else if (reference.startsWith('f:')) {
       this.run('INSERT INTO garbage(file) VALUES(?)', target);

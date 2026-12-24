@@ -372,7 +372,7 @@ test('verification checks the parts of an object whose checksum is made of their
     const bytes = await readFile(file);
     bytes[77_777] ^= 1;
     await writeFile(file, bytes);
-    assert.match((await other.verify()).damaged[0].reason, /checksum of part \d of "key" does not match/u);
+    assert.match((await other.verify()).damaged[0].reason, /block \d+ of part \d of "key" does not match its CRC-32/u);
     bytes[77_777] ^= 1;
     await writeFile(file, bytes);
   }

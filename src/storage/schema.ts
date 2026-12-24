@@ -67,6 +67,9 @@ export const clusterSchema = `
 export const identitiesDocument = ['iam', 'identities'] as const;
 /** The one that holds the secret behind session tokens. */
 export const sessionSecretDocument = ['iam', 'session-secret'] as const;
+/** The CRC-32 of every block of the data of an object or part, in rows of up to crcRowBlocks blocks, so that no read has to trust the disk. Stores made before have none. */
+const crcTable = 'CREATE TABLE IF NOT EXISTS crcs (blob TEXT NOT NULL, first INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(blob, first)) WITHOUT ROWID';
+export const crcRowBlocks = 2048;
 const identitiesIndex = `CREATE INDEX IF NOT EXISTS identities ON documents(kind, name, revision) WHERE kind='${identitiesDocument[0]}'`;
 
 export function assertWalVersion(version: string): void {
@@ -95,6 +98,7 @@ export function prepareDatabase(db: DatabaseSync): void {
     if (current === 0) db.exec(definition + `PRAGMA user_version=${schemaVersion};`);
     // The first stores of version 2 were made without these.
     db.exec(identitiesIndex);
+    db.exec(crcTable);
     db.prepare('INSERT OR IGNORE INTO documents(kind,name,revision,value) VALUES (?,?,1,?)').run(...sessionSecretDocument, randomBytes(32).toString('base64url'));
     db.exec('COMMIT');
   } catch (error) {

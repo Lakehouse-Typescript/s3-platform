@@ -10,6 +10,7 @@ import type { RequestRecord, S3ServerOptions } from '../http/options.js';
 import { attachS3Handler, createS3RequestHandler, type S3RequestHandler } from '../http/server.js';
 import { createStaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 import { limitDigestThreads } from '../protocol/digest-stream.js';
+import { limitCrcThreads } from '../storage/block-check.js';
 import { limitQueryThreads } from '../select/query-threads.js';
 import { AccessLogWriter } from '../services/access-logs.js';
 import { findBucket } from '../services/deliveries.js';
@@ -441,6 +442,7 @@ async function serveInCluster(configuration: Configuration, store: FileObjectSto
 export async function serve(options: CommandOptions): Promise<void> {
   const configuration = await loadConfiguration(options);
   limitDigestThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
+  limitCrcThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
   limitQueryThreads(Math.floor(availableParallelism() / 2 / configuration.workers));
   if (cluster.isWorker) return serveAsWorker(configuration);
   const { directory, cluster: nodes } = configuration;

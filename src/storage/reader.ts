@@ -4,7 +4,7 @@ import {
   bucketFromRow, idSequence, keyBytes, keyString, noSuchBucket, noSuchKey, noSuchUpload, noSuchVersion, nullVersion, prefixEnd,
   sequenceSlack, uploadFromRow, versionFromRow, versionSequence, type Row,
 } from './records.js';
-import { identitiesDocument, metadataFile } from './schema.js';
+import { crcRowBlocks, identitiesDocument, metadataFile } from './schema.js';
 import type { Checksums } from '../protocol/checksums.js';
 import type {
   BucketInfo, BucketUsage, ListEntry, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
@@ -51,6 +51,22 @@ export class MetadataReader {
 
   private row(text: string, ...values: SQLInputValue[]): Row | undefined { return this.sql(text).get(...values) as Row | undefined; }
   private rows(text: string, ...values: SQLInputValue[]): Row[] { return this.sql(text).all(...values) as Row[]; }
+
+  /** The CRC-32 of the blocks first to last of the data behind a reference, four bytes each. Undefined if some of them are not known. */
+  blockCrcs(blob: string, first: number, last: number): Uint8Array | undefined {
+    const rows = this.rows('SELECT first,data FROM crcs WHERE blob=? AND first>? AND first<=? ORDER BY first', blob, first - crcRowBlocks, last);
+    const result = Buffer.allocUnsafe((last - first + 1) * 4);
+    let next = first;
+    for (const row of rows) {
+      const start = Number(row.first);
+      const data = row.data as Uint8Array;
+      if (start > next) return;
+      const from = (next - start) * 4;
+      const to = Math.min(data.byteLength, (last + 1 - start) * 4);
+      if (to > from) { result.set(data.subarray(from, to), (next - first) * 4); next += (to - from) / 4; }
+    }
+    return next > last ? result : undefined;
+  }
 
   /** Runs several statements against one state of the database, so a concurrent change is seen entirely or not at all. */
   snapshot<T>(action: () => T): T {

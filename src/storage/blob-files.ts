@@ -2,11 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, copyFile, mkdir, open, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { crc32 } from 'node:zlib';
+import { blockCrcs } from './block-check.js';
 import { readBuffers } from './read-buffers.js';
 import { Sealer, sealedChunkBytes, sealedOffset, sealedSaltBytes, sealedSize, sealedTagBytes, Unsealer } from '../crypto/sealed-stream.js';
 
 const flushBytes = 1024 ** 2;
 const readBytes = 512 * 1024;
+/** Plain data is checked in blocks of this size. Reads of a range cover whole blocks. */
+export const blockBytes = 64 * 1024;
 const filesPerDirectory = 4096;
 const reservedFiles = 32;
 
@@ -306,7 +310,7 @@ class FileSource implements BlobSource {
 }
 
 export class InlineSource implements BlobSource {
-  constructor(private readonly data: Uint8Array) {}
+  constructor(readonly data: Uint8Array) {}
 
   read(position: number, length: number): Uint8Array {
     if (position + length > this.data.byteLength) throw new Error('The stored object data is shorter than its metadata says');
@@ -340,11 +344,69 @@ async function* readAhead(
   }
 }
 
-export async function* readPlain(source: BlobSource, start: number, end: number): AsyncGenerator<Uint8Array> {
-  function* pieces() {
-    for (let position = start; position < end; position += readBytes) yield { position, length: Math.min(readBytes, end - position) };
+/** Computes the CRC-32 of each block of data that comes in pieces of any size. */
+export class BlockCrcs {
+  private readonly done: number[] = [];
+  private current = 0;
+  private filled = 0;
+
+  update(bytes: Uint8Array): void {
+    for (let offset = 0; offset < bytes.byteLength;) {
+      const take = Math.min(blockBytes - this.filled, bytes.byteLength - offset);
+      this.current = crc32(bytes.subarray(offset, offset + take), this.current);
+      this.filled += take;
+      offset += take;
+      if (this.filled === blockBytes) { this.done.push(this.current); this.current = 0; this.filled = 0; }
+    }
   }
-  yield* readAhead(source, pieces());
+
+  /** Four bytes for each block, the last one may be shorter. */
+  finish(): Uint8Array {
+    if (this.filled) this.done.push(this.current);
+    const result = Buffer.allocUnsafe(this.done.length * 4);
+    this.done.forEach((value, index) => { result.writeUInt32BE(value, index * 4); });
+    return result;
+  }
+}
+
+/** What plain data has to match. crcs begins with the block called first. */
+export interface BlockCheck {
+  readonly size: number;
+  readonly first: number;
+  readonly crcs: Uint8Array;
+  readonly name: string;
+}
+
+/** The blocks that a range of data of some size touches. */
+export function blocksOf(start: number, end: number): { first: number; last: number } {
+  return { first: Math.floor(start / blockBytes), last: Math.ceil(end / blockBytes) - 1 };
+}
+
+/** Reads a range. With a check, it reads whole blocks and compares each with its CRC-32 before it gives out any byte of it. */
+export async function* readPlain(source: BlobSource, start: number, end: number, check?: BlockCheck): AsyncGenerator<Uint8Array> {
+  if (start >= end) return;
+  const from = check ? check.first * blockBytes : start;
+  const to = check ? Math.min(check.size, end + blockBytes - 1 - (end + blockBytes - 1) % blockBytes) : end;
+  function* pieces() {
+    for (let position = from; position < to; position += readBytes) yield { position, length: Math.min(readBytes, to - position) };
+  }
+  let position = from;
+  for await (const data of readAhead(source, pieces())) {
+    if (check) {
+      const expected = Buffer.from(check.crcs.buffer, check.crcs.byteOffset, check.crcs.byteLength);
+      const found = await blockCrcs(data, blockBytes);
+      for (let index = 0; index < found.length; index++) {
+        const block = position / blockBytes + index;
+        if (found[index] !== expected.readUInt32BE((block - check.first) * 4)) {
+          throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32`);
+        }
+      }
+    }
+    const piece = position >= start && position + data.byteLength <= end ? data
+      : data.subarray(Math.max(0, start - position), Math.min(data.byteLength, end - position));
+    position += data.byteLength;
+    yield piece;
+  }
 }
 
 export async function* readSealed(

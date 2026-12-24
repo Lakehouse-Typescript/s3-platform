@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, realpath, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { createChecksum, type ChecksumAlgorithm } from '../protocol/checksums.js';
+import { checksumAlgorithm, createChecksum, type ChecksumAlgorithm } from '../protocol/checksums.js';
 import { S3Error } from '../protocol/errors.js';
 import { SqliteClient } from './sqlite-client.js';
 import type { StoredPart, UploadChecksum } from './sqlite-protocol.js';
@@ -49,15 +49,38 @@ function metadataOnly(metadata: ObjectMetadata): ObjectMetadata {
   };
 }
 
-async function* readFile(file: FileHandle, size: number, range?: ByteRange): AsyncGenerator<Buffer> {
+async function* readFile(file: FileHandle, info: Pick<ObjectInfo, 'size' | 'checksums' | 'checksumType'>, range?: ByteRange): AsyncGenerator<Buffer> {
   const start = range?.start ?? 0;
-  const end = range?.end ?? size;
-  if (start < 0 || end < start || end > size || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+  const end = range?.end ?? info.size;
+  if (start < 0 || end < start || end > info.size || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
     throw new RangeError('Invalid file range');
   }
-  if (start === end) return;
-  const stream = file.createReadStream({ autoClose: false, start, end: end - 1 });
-  for await (const chunk of stream) yield chunk as Buffer;
+  if ((await file.stat()).size !== info.size) {
+    throw new S3Error('InternalError', 'The stored object failed its integrity check');
+  }
+  const checksums = info.checksumType === 'FULL_OBJECT' && start === 0 && end === info.size
+    ? Object.entries(info.checksums ?? {}).flatMap(([name, expected]) => {
+        const algorithm = checksumAlgorithm(name);
+        return algorithm && expected ? [{ checksum: createChecksum(algorithm), expected }] : [];
+      })
+    : [];
+  let remaining = end - start;
+  let pending: Buffer | undefined;
+  if (remaining > 0) {
+    const stream = file.createReadStream({ autoClose: false, start, end: end - 1 });
+    for await (const chunk of stream) {
+      const bytes = chunk as Buffer;
+      remaining -= bytes.length;
+      for (const { checksum } of checksums) checksum.update(bytes);
+      // Hold the final chunk until integrity has been checked.
+      if (pending) yield pending;
+      pending = bytes;
+    }
+  }
+  if (remaining !== 0 || checksums.some(({ checksum, expected }) => checksum.digest().toString('base64') !== expected)) {
+    throw new S3Error('InternalError', 'The stored object failed its integrity check');
+  }
+  if (pending) yield pending;
 }
 
 function checksumType(algorithm: ChecksumAlgorithm, requested?: 'FULL_OBJECT' | 'COMPOSITE'): 'FULL_OBJECT' | 'COMPOSITE' {
@@ -262,7 +285,7 @@ export class FileObjectStore implements ObjectStore {
       info,
       read(range) {
         if (closed) throw new Error('The object is closed');
-        return readFile(file, info.size, range);
+        return readFile(file, info, range);
       },
       async close() { if (!closed) { closed = true; await file.close(); } },
     };
@@ -333,7 +356,7 @@ export class FileObjectStore implements ObjectStore {
       await this.database.call('pinPart', { bucket, key, uploadId, partNumber: part.info.partNumber,
         blobId: part.blobId, pinId, pid: process.pid, host: this.host });
       const file = await this.openPinned(part.blobId, pinId);
-      try { yield* readFile(file, part.info.size); } finally { await file.close(); }
+      try { yield* readFile(file, { ...part.info, checksumType: 'FULL_OBJECT' }); } finally { await file.close(); }
     }
   }
 

@@ -293,6 +293,9 @@ export interface BlobSource {
   close(): Promise<void>;
 }
 
+/** Whether data comes from a file of this node. */
+export const isLocal = (source: BlobSource): boolean => source instanceof FileSource;
+
 class FileSource implements BlobSource {
   constructor(private readonly handle: FileHandle) {}
 

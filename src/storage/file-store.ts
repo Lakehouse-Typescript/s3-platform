@@ -11,7 +11,7 @@ import { createChecksum, multipartChecksumType, type ChecksumAlgorithm, type Che
 import { digestStream } from '../protocol/digest-stream.js';
 import { S3Error } from '../protocol/errors.js';
 import {
-  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter, type BlockCheck,
+  BlobFiles, BlockCrcs, blockBytes, blocksOf, InlineSource, isLocal, isMissing, readPlain, readSealed, type BlobSource, type BlobWriter, type BlockCheck,
 } from './blob-files.js';
 import { Claim, InstanceLock } from './instance-lock.js';
 import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
@@ -295,8 +295,9 @@ export class FileObjectStore implements ObjectStore {
 
   /** What reads of the data behind a reference compare it with. */
   private checks(blob: string, name: string, checksums: Checksums | undefined, size: number): Checks {
-    const again = this.cluster && blob.startsWith('f:') ? (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>) => {
-      this.repair(blob.slice(2), size, name);
+    const again = this.cluster && blob.startsWith('f:') ? (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>, local: boolean) => {
+      // A node that does not have the file yet fetches it anyway.
+      if (local) this.repair(blob.slice(2), size, name);
       return this.cluster!.readElsewhere(blob.slice(2), position, length, valid);
     } : undefined;
     return { name, checksums, blocks: (first, last) => this.reader.blockCrcs(blob, first, last), ...(again ? { again } : {}) };
@@ -749,7 +750,7 @@ async function* checkedData(data: AsyncIterable<Uint8Array>, size: number, { nam
 /** What the data behind a reference has to match. Data from before there were CRCs of blocks has only the checksum of all of it. */
 interface Checks extends Expected {
   blocks(first: number, last: number): Uint8Array | undefined;
-  readonly again?: BlockCheck['again'];
+  readonly again?: (...args: [...Parameters<NonNullable<BlockCheck['again']>>, local: boolean]) => ReturnType<NonNullable<BlockCheck['again']>>;
 }
 
 /** Reads a range. Encrypted data proves itself piece by piece, and plain data block by block. */
@@ -760,7 +761,9 @@ function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?
   if (source instanceof InlineSource) return readInline(source, start, end, checks);
   const { first, last } = blocksOf(start, end);
   const crcs = checks.blocks(first, last);
-  if (crcs) return readPlain(source, start, end, { size, first, crcs, name: checks.name, ...(checks.again ? { again: checks.again } : {}) });
+  const { again } = checks;
+  const local = isLocal(source);
+  if (crcs) return readPlain(source, start, end, { size, first, crcs, name: checks.name, ...(again ? { again: (position, length, valid) => again(position, length, valid, local) } : {}) });
   const data = readPlain(source, start, end);
   return end - start === size ? checkedData(data, size, checks) : data;
 }

@@ -514,6 +514,7 @@ export class ClusterNode implements FileCopies {
         if (!source) continue;
         for (let position = 0; position < size; position += repairBytes) {
           const piece = await source.read(position, Math.min(repairBytes, size - position));
+          if (piece.byteLength !== Math.min(repairBytes, size - position)) throw new Error(`${node} sent too little`);
           const found = await blockCrcs(piece, blockBytes);
           for (let index = 0; index < found.length; index++) {
             if (found[index] !== expected.readUInt32BE((position / blockBytes + index) * 4)) throw new Error(`The copy on ${node} is damaged as well`);

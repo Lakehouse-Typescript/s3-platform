@@ -1,5 +1,6 @@
 import { brotliDecompressSync, gunzipSync, zstdDecompressSync } from 'node:zlib';
 import { Decimal } from './decimal.js';
+import { unlz4, unlz4Hadoop } from './lz4.js';
 import { HeldMemory } from './memory.js';
 import { joinStreams, PageBytes, readDeltaLengths, readDeltas, readDeltaTexts, readRuns } from './parquet-encodings.js';
 import { unsnappy } from './snappy.js';
@@ -57,6 +58,13 @@ function utf8(value: unknown): string {
 const signedInteger = (bytes: Buffer): bigint => bytes.length ? BigInt.asIntN(bytes.length * 8, BigInt('0x' + bytes.toString('hex'))) : 0n;
 const big = (value: unknown): bigint => typeof value === 'bigint' ? value : BigInt(value as number);
 const timestamp = (digits: number): Convert => (value) => Timestamp.fromUnits(big(value), digits) ?? null;
+/** The Julian day of 1970-01-01. */
+const unixJulianDay = 2_440_588n;
+/** Impala and Spark write times in 12 bytes: the nanoseconds of the day, and then the Julian day. */
+const int96: Convert = (value) => {
+  const bytes = value as Buffer;
+  return Timestamp.fromUnits((BigInt(bytes.readInt32LE(8)) - unixJulianDay) * 86_400_000_000_000n + bytes.readBigInt64LE(0), 9) ?? null;
+};
 
 /** The shortest number that is the same in 32 bits. */
 function shortFloat(value: number): number {
@@ -71,7 +79,7 @@ function converter(element: ThriftFields, physical: number): Convert {
   const type = logical?.keys().next().value;
   const details = type === undefined ? undefined : fieldsOf(logical!.get(type));
   const unsupported = (name: string) => fail('UnsupportedParquetType', `The type ${name} of a column is not supported.`);
-  if (physical === 3) return unsupported('INT96');
+  if (physical === 3) return int96;
   if (physical === 0) return (value) => value;
   if (type === 5 || converted === 5) {
     const scale = integerOf(element.get(7), integerOf(details?.get(1)));
@@ -140,11 +148,13 @@ function decompress(bytes: Buffer, codec: number, size: number): Buffer {
   switch (codec) {
     case 0: result = bytes; break;
     case 1: result = unsnappy(bytes, size); break;
+    case 5: result = unlz4Hadoop(bytes, size); break;
+    case 7: result = unlz4(bytes, size); break;
     case 2: case 4: case 6:
       try { result = codec === 2 ? gunzipSync(bytes, options) : codec === 4 ? brotliDecompressSync(bytes, options) : zstdDecompressSync(bytes, options); }
       catch { return damaged('a page cannot be decompressed'); }
       break;
-    default: return fail('ParquetUnsupportedCompressionCodec', 'Columns can be compressed with Snappy, GZIP, Brotli or ZSTD.');
+    default: return fail('ParquetUnsupportedCompressionCodec', 'Columns can be compressed with Snappy, GZIP, Brotli, ZSTD or LZ4.');
   }
   return result?.length === size ? result : damaged('a page does not have the size that it should');
 }
@@ -158,6 +168,7 @@ function plainValues(page: PageBytes, { physical, width }: SchemaNode, count: nu
     case 0: { const bytes = page.take(Math.ceil(count / 8)); return Array.from({ length: count }, (_, index) => (bytes[index >> 3]! >> (index & 7) & 1) === 1); }
     case 1: return fixed(4, (bytes, offset) => bytes.readInt32LE(offset));
     case 2: return fixed(8, (bytes, offset) => bytes.readBigInt64LE(offset));
+    case 3: return fixed(12, (bytes, offset) => bytes.subarray(offset, offset + 12));
     case 4: return fixed(4, (bytes, offset) => bytes.readFloatLE(offset));
     case 5: return fixed(8, (bytes, offset) => bytes.readDoubleLE(offset));
     case 6: return Array.from({ length: count }, () => page.take(page.integer()));

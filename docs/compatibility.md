@@ -8,7 +8,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | --- | --- | --- |
 | Buckets | Create, head, delete, list with paging, location, tags | |
 | Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Torrent, annotations, rename, adding data to an object, a change of the encryption in place |
-| Select | SQL over CSV and JSON, also with GZIP and BZIP2, and over Parquet, with scan ranges and progress. See [S3 Select](#s3-select) | The types INT96, TIME, INTERVAL, FLOAT16 and BSON of Parquet, and its codecs LZ4 and LZO |
+| Select | SQL over CSV and JSON, also with GZIP and BZIP2, and over Parquet, with scan ranges and progress. See [S3 Select](#s3-select) | The types TIME, INTERVAL, FLOAT16 and BSON of Parquet, and its codec LZO |
 | Listings | ListObjects v1 and v2, versions, uploads, parts, prefixes, delimiters, URL encoding | |
 | Conditions | `If-Match` and `If-None-Match` on writes, copies, completions and deletions, together with the change | |
 | Multipart | Create, upload, copy parts, list, complete, abort, composite and full object checksums | |
@@ -104,7 +104,8 @@ It differs from AWS in this:
 
 - `SELECT *` works for Parquet and JSON with nested data, and lists and objects can be written as CSV. They come out as JSON text.
 - JSON of the type DOCUMENT may have values of up to 16 MB. All other records have the limit of 1 MB that AWS has.
-- Parquet can also be compressed with Brotli and ZSTD.
+- Parquet can also be compressed with Brotli, ZSTD and LZ4, in a block or as Hadoop writes it.
+- Times in 12 bytes (INT96), which Spark and Impala write, come out with nanoseconds.
 - In a CSV file without header names, text in double quotation marks that can be no column counts as a string, as in Ceph. AWS wants single quotation marks.
 - The quotation mark escapes itself unless the request names another `QuoteEscapeCharacter`.
 - Divisions without an exact result have 38 digits.

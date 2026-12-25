@@ -52,8 +52,9 @@ pq.write_table(table, folder / 'snappy.parquet', compression='SNAPPY', data_page
 pq.write_table(table, folder / 'zstd.parquet', compression='ZSTD', data_page_version='2.0', data_page_size=400)
 pq.write_table(table, folder / 'gzip.parquet', compression='GZIP', use_dictionary=False, column_encoding=encodings, data_page_version='1.0')
 pq.write_table(table, folder / 'brotli.parquet', compression='BROTLI', use_dictionary=False, column_encoding={**encodings, 'text': 'DELTA_LENGTH_BYTE_ARRAY', 'long': 'BYTE_STREAM_SPLIT'}, data_page_version='2.0', use_compliant_nested_type=False)
-pq.write_table(pa.table({'time': pa.array([start], pa.timestamp('ns')), 'half': pa.array([1.5], pa.float16()), 'clock': pa.array([1], pa.time32('ms')), 'a': [1]}), folder / 'unsupported.parquet', use_deprecated_int96_timestamps=True)
-pq.write_table(pa.table({'a': [1]}), folder / 'lz4.parquet', compression='LZ4')
+# Times in 12 bytes, as Spark still writes them, and LZ4 without a frame.
+pq.write_table(table, folder / 'int96.parquet', compression='LZ4', use_deprecated_int96_timestamps=True, row_group_size=100)
+pq.write_table(pa.table({'half': pa.array([1.5], pa.float16()), 'clock': pa.array([1], pa.time32('ms')), 'a': [1]}), folder / 'unsupported.parquet')
 pq.write_table(table.slice(0, 0), folder / 'empty.parquet')
 
 # Runs of every kind, several blocks, and three files in one.

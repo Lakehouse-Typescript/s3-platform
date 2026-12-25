@@ -212,18 +212,22 @@ test('reads Parquet files of other programs', async () => {
   const rows = JSON.parse(await fixture('rows.json'));
   // JavaScript would round the largest numbers.
   const parse = (text) => JSON.parse(text, (name, item, { source }) => ['long', 'unsigned'].includes(name) && item !== null ? source : item);
-  for (const name of ['snappy', 'zstd', 'gzip', 'brotli']) {
+  for (const name of ['snappy', 'zstd', 'gzip', 'brotli', 'int96']) {
     await s3.put(Bucket, name, await fixture(`${name}.parquet`));
     const { text } = await select('SELECT * FROM S3Object', name, { input: parquet, ...json });
     const result = text.trimEnd().split('\n').map(parse);
     assert.equal(result.length, rows.length);
     result.forEach((row, index) => {
-      const expected = rows[index];
+      const expected = { ...rows[index] };
       if (row.short !== null) row.short = Math.fround(row.short);
       for (const column of ['price', 'wide']) if (expected[column] !== null) expected[column] = Number(expected[column]);
+      // Times in 12 bytes have nanoseconds.
+      if (name === 'int96' && expected.time !== null) expected.time = expected.time.replace('Z', '000Z');
       assert.deepEqual(row, expected, `${name} ${index}`);
     });
   }
+  assert.equal((await select('SELECT COUNT(*) FROM S3Object s WHERE s."time" < `1970-01-01T00:00:00Z`', 'int96', { input: parquet })).text,
+    `${rows.filter(({ time }) => time !== null && time < '1970').length}\n`);
   const run = async (expression, key = 'snappy', more = {}) => (await select(expression, key, { input: parquet, ...more })).text;
   assert.equal(await run('SELECT COUNT(*), SUM(row), MAX(s."day") > `2000T` FROM S3Object s'), '300,44850,true\n');
   assert.equal(await run('SELECT s.nested.y.z[1], _1 FROM S3Object s WHERE s.nested.x = 299'), rows[299].nested ? `${rows[299].nested.y.z[1] ?? ''},299\n` : '');
@@ -236,11 +240,30 @@ test('reads Parquet files of other programs', async () => {
   const parts = await Promise.all([{ Start: 0, End: middle }, { Start: middle + 1, End: length }].map((ScanRange) => run('SELECT COUNT(*) FROM S3Object', 'snappy', { ScanRange })));
   assert.deepEqual(parts, ['170\n', '130\n']);
   assert.equal(await query('SELECT * FROM S3Object', await fixture('empty.parquet'), { input: parquet }), '');
-  const [unsupported, lz4] = [await fixture('unsupported.parquet'), await fixture('lz4.parquet')];
+  const unsupported = await fixture('unsupported.parquet');
   assert.equal(await query('SELECT a FROM S3Object', unsupported, { input: parquet }), '1\n');
-  for (const column of ['time', 'half', 'clock']) await assert.rejects(query(`SELECT "${column}" FROM S3Object`, unsupported, { input: parquet }), fails(400, 'UnsupportedParquetType'));
-  await assert.rejects(query('SELECT a FROM S3Object', lz4, { input: parquet }), fails(400, 'ParquetUnsupportedCompressionCodec'));
+  for (const column of ['half', 'clock']) await assert.rejects(query(`SELECT "${column}" FROM S3Object`, unsupported, { input: parquet }), fails(400, 'UnsupportedParquetType'));
   await assert.rejects(run('SELECT nope FROM S3Object'), fails(400, 'EvaluatorBindingDoesNotExist'));
+});
+
+test('reads LZ4 in a block, and in blocks after their sizes as Hadoop writes them', async () => {
+  // Eight times the number 7: four bytes, and then a copy of them that overlaps itself.
+  const block = Buffer.from([0x4f, 7, 0, 0, 0, 4, 0, 9]);
+  const sizes = (...numbers) => Buffer.concat(numbers.map((number) => { const bytes = Buffer.alloc(4); bytes.writeUInt32BE(number); return bytes; }));
+  const sum = (codec, body, size = 32) => query('SELECT SUM(c0) FROM S3Object', parquetFile(8, [{ type: 1, pages: page(8, body, { size }), values: 8, codec }]), { input: parquet });
+  assert.equal(await sum(7, block), '56\n');
+  assert.equal(await sum(5, Buffer.concat([sizes(32, block.length), block])), '56\n');
+  const half = Buffer.from([0x48, 7, 0, 0, 0, 4, 0]);
+  assert.equal(await sum(5, Buffer.concat([sizes(16, half.length), half, sizes(16, half.length), half])), '56\n');
+  // Arrow also writes a plain block for this codec.
+  assert.equal(await sum(5, block), '56\n');
+  // Literals only, with a length that goes on in the next byte.
+  assert.equal(await sum(7, Buffer.concat([Buffer.from([0xf0, 17]), ...Array(8).fill(Buffer.from([7, 0, 0, 0]))])), '56\n');
+  for (const [codec, body, size] of [
+    [7, Buffer.from([0x4f, 7, 0, 0, 0, 0, 0, 9])], [7, Buffer.from([0x4f, 7, 0, 0, 0, 5, 0, 9])], [7, block, 31], [7, block, 33], [7, block.subarray(0, 6)], [7, Buffer.from([0xf0])],
+    [5, Buffer.concat([sizes(32, 9), block])], [5, Buffer.concat([sizes(31, block.length), block])],
+  ]) await assert.rejects(sum(codec, body, size), fails(400, 'ParquetParsingError'), `${codec} ${body.toString('hex')} ${size}`);
+  await assert.rejects(sum(3, block), fails(400, 'ParquetUnsupportedCompressionCodec'));
 });
 
 test('refuses damaged Parquet files', async () => {
@@ -250,10 +273,13 @@ test('refuses damaged Parquet files', async () => {
   let seed = 7;
   const random = (limit) => (seed = seed * 48271 % 2147483647) % limit;
   const known = /^(?:ParquetParsingError|InvalidTextEncoding|UnsupportedParquetType|ParquetUnsupportedCompressionCodec|OverMaxParquetBlockSize|OverMaxRecordSize)$/u;
-  for (let round = 0; round < 60; round += 1) {
-    const damaged = Buffer.from(bytes);
-    for (let change = 0; change < 3; change += 1) damaged[random(damaged.length - 8)] = random(256);
-    await query('SELECT * FROM S3Object', damaged, { input: parquet }).catch(({ name }) => { assert.match(name, known); });
+  // The second file has LZ4 and times in 12 bytes.
+  for (const file of [bytes, await fixture('int96.parquet')]) {
+    for (let round = 0; round < 60; round += 1) {
+      const damaged = Buffer.from(file);
+      for (let change = 0; change < 3; change += 1) damaged[random(damaged.length - 8)] = random(256);
+      await query('SELECT * FROM S3Object', damaged, { input: parquet }).catch(({ name }) => { assert.match(name, known); });
+    }
   }
 });
 

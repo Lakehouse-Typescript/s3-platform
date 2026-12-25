@@ -355,6 +355,25 @@ All nodes shared the four cores and the disk of one machine here, which real nod
 - New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
 - What else differs from AWS is in [docs/compatibility.md](docs/compatibility.md).
 
+## Limit replication per target
+
+```ts
+import { Replicator, type ReplicatorOptions, type ReplicationTarget } from 's3-typescript';
+
+function mirror(store: ReplicatorOptions['store'], east: ReplicationTarget, west: ReplicationTarget) {
+  return new Replicator({
+    store,
+    targets: { 'arn:aws:s3:::east': east, 'arn:aws:s3:::west': west },
+    concurrency: 2,
+  });
+}
+```
+
+Two distinct target objects can each send two versions at once, for up
+to four in flight. Reusing one target object for several bucket ARNs shares
+its two slots. Pick the per-target value with the total outbound capacity
+in mind.
+
 ## Development
 
 ```sh

@@ -158,6 +158,8 @@ export function createStaticAuthenticator(
     if (typeof account?.id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/u.test(account.id) || accounts.has(account.id)) {
       invalid('Invalid or duplicate account configuration');
     }
+    // Policies of AWS have this in place of an account ID.
+    if (account.id.toLowerCase() === 'aws') invalid('The account ID aws belongs to the managed policies of AWS');
     assertFields(account, `account ${account.id}`, ['id', 'canonicalId', 'displayName', 'email']);
     accounts.set(account.id, createAccount(account));
   }

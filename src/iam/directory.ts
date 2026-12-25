@@ -57,8 +57,8 @@ class Snapshot {
 
   managedPolicy(arn: string): Policy | undefined {
     const id = arn.split(':')[4] ?? '';
-    const account = this.accounts.byId(id);
-    const document = account ? this.identities.account(account.id).managedDocument(arn) : id === 'aws' ? awsPolicies.get(arn)?.document : undefined;
+    // No account can stand in for AWS.
+    const document = id === 'aws' ? awsPolicies.get(arn)?.document : this.accounts.byId(id) && this.identities.account(id).managedDocument(arn);
     return document === undefined ? undefined : this.parse([document])[0];
   }
 

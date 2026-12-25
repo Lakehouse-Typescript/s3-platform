@@ -148,6 +148,12 @@ test('users get sessions of their own, and federated ones with a part of their p
   await s3.put('lakehouse', 'a/2', 'x', {}, await credentials({ Action: 'GetFederationToken', Name: 'ana', Policy }, 'owner'));
   await refused('AccessDenied', 403, { Action: 'GetFederationToken', Name: 'ana', Policy }, federated);
   await refused('AccessDenied', 403, { Action: 'GetFederationToken', Name: 'ana', Policy }, 'reader');
+  // A federated user can ask who it is, and nothing else of STS, whatever its policy allows.
+  const wide = await credentials({ Action: 'GetFederationToken', Name: 'ana', Policy: JSON.stringify(document(allow('*', '*'))) }, 'owner');
+  assert.equal(element((await call({ Action: 'GetCallerIdentity' }, wide)).text, 'Arn'), `arn:aws:sts::${first}:federated-user/ana`);
+  await refused('AccessDenied', 403, { Action: 'AssumeRole', RoleArn: arn(first, 'tables'), RoleSessionName: 'job' }, wide);
+  // A session of the user itself can.
+  assert.equal(await get('a/1', await assume('tables', await credentials({ Action: 'GetSessionToken' }, catalog))), 'a/1');
 });
 
 test('refuses what it does not know, and says so in the format of the service', async () => {
@@ -293,4 +299,6 @@ test('explains mistakes in the configuration of roles', () => {
     [{ name: 'x', policy: {} }, /Invalid policy for role x/u], [{ name: 'x', trust: document(allow('sts:AssumeRole', '*')) }, /Invalid trust policy for role x/u],
   ]) assert.throws(create(role), message);
   assert.throws(() => createStaticAuthenticator({ keys: [catalog].map(({ account, ...key }) => key), roles: [{ name: 'x' }, { name: 'x' }] }), /Duplicate role/u);
+  // It would stand for the policies of AWS in their ARNs.
+  for (const id of ['aws', 'AWS']) assert.throws(() => createStaticAuthenticator({ accounts: [{ id }], keys: [{ ...catalog, account: id }] }), /belongs to the managed policies of AWS/u);
 });

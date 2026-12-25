@@ -110,6 +110,10 @@ function assertMayAssume(context: RequestContext, action: string, arn: string, t
 
 function assumeRole(call: QueryCall): string {
   const { context, parameters, issuer, temporary } = call;
+  // As at AWS, a federated user may only ask who it is.
+  if (temporary && context.principal.type === 'session' && context.principal.roleArn === undefined) {
+    throw new S3Error('AccessDenied', 'Cannot call AssumeRole with the credentials of a federated user');
+  }
   const role = parameters.required('RoleArn', roleArnPattern);
   const name = parameters.required('RoleSessionName', sessionNamePattern);
   const externalId = parameters.text('ExternalId', /^[\w+=,.@:/-]{2,1224}$/u);

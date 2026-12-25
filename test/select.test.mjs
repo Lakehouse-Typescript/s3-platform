@@ -255,13 +255,17 @@ test('reads LZ4 in a block, and in blocks after their sizes as Hadoop writes the
   assert.equal(await sum(5, Buffer.concat([sizes(32, block.length), block])), '56\n');
   const half = Buffer.from([0x48, 7, 0, 0, 0, 4, 0]);
   assert.equal(await sum(5, Buffer.concat([sizes(16, half.length), half, sizes(16, half.length), half])), '56\n');
+  // Hadoop writes a large block in chunks, after one size of the whole.
+  assert.equal(await sum(5, Buffer.concat([sizes(32, half.length), half, sizes(half.length), half])), '56\n');
   // Arrow also writes a plain block for this codec.
   assert.equal(await sum(5, block), '56\n');
   // Literals only, with a length that goes on in the next byte.
   assert.equal(await sum(7, Buffer.concat([Buffer.from([0xf0, 17]), ...Array(8).fill(Buffer.from([7, 0, 0, 0]))])), '56\n');
   for (const [codec, body, size] of [
     [7, Buffer.from([0x4f, 7, 0, 0, 0, 0, 0, 9])], [7, Buffer.from([0x4f, 7, 0, 0, 0, 5, 0, 9])], [7, block, 31], [7, block, 33], [7, block.subarray(0, 6)], [7, Buffer.from([0xf0])],
-    [5, Buffer.concat([sizes(32, 9), block])], [5, Buffer.concat([sizes(31, block.length), block])],
+    [5, Buffer.concat([sizes(32, 9), block])], [5, Buffer.concat([sizes(31, block.length), block])], [5, Buffer.concat([sizes(0, 0, 32, block.length), block])],
+    // A chunk cannot copy from the one before it.
+    [5, Buffer.concat([sizes(32, half.length), half, sizes(3), Buffer.from([0x0c, 4, 0])])], [5, Buffer.concat([sizes(32, half.length), half, sizes(0)])],
   ]) await assert.rejects(sum(codec, body, size), fails(400, 'ParquetParsingError'), `${codec} ${body.toString('hex')} ${size}`);
   await assert.rejects(sum(3, block), fails(400, 'ParquetUnsupportedCompressionCodec'));
 });

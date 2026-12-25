@@ -181,7 +181,7 @@ function describePolicies(identities: AccountIdentities) {
   const boundaries = new Map<string, number>();
   for (const { boundary } of [...identities.users, ...identities.roles]) if (boundary !== undefined) boundaries.set(boundary, (boundaries.get(boundary) ?? 0) + 1);
   const describe = (name: string, id: string, arn: string, path: string, current: string, createdAt: number, updatedAt: number) => ({
-    name, path, arn, attached: attachments.get(arn) ?? 0,
+    name, path, arn, attached: attachments.get(arn) ?? 0, boundaries: boundaries.get(arn) ?? 0,
     xml: xmlElement('PolicyName', name) + xmlElement('PolicyId', id) + xmlElement('Arn', arn) + xmlElement('Path', path) + xmlElement('DefaultVersionId', current) +
       xmlElement('AttachmentCount', attachments.get(arn) ?? 0) + xmlElement('PermissionsBoundaryUsageCount', boundaries.get(arn) ?? 0) + xmlElement('IsAttachable', true) +
       xmlElement('CreateDate', date(createdAt)) + xmlElement('UpdateDate', date(updatedAt)),
@@ -625,14 +625,18 @@ const policies: Actions = {
     },
   },
   ListPolicies: {
-    parameters: ['Scope', 'OnlyAttached', 'PathPrefix', ...paging], on: listed('policy'),
+    parameters: ['Scope', 'OnlyAttached', 'PathPrefix', 'PolicyUsageFilter', ...paging], on: listed('policy'),
     run: (request) => {
       const { parameters } = request;
       const scope = parameters.text('Scope', /^(?:All|AWS|Local)$/u) ?? 'All';
       const attached = parameters.text('OnlyAttached', /^(?:true|false)$/u) === 'true';
+      // The policies in use for permissions, or as boundaries.
+      const usage = parameters.text('PolicyUsageFilter', /^(?:PermissionsPolicy|PermissionsBoundary)$/u);
       const known = describePolicies(request.identities);
       const all = [...(scope === 'AWS' ? [] : known.own()), ...(scope === 'Local' ? [] : known.aws())];
-      const { shown, rest } = request.records(all.filter((item) => !attached || item.attached > 0));
+      const used = (item: { readonly attached: number; readonly boundaries: number }) =>
+        (!attached || item.attached > 0) && (usage === undefined || (usage === 'PermissionsBoundary' ? item.boundaries : item.attached) > 0);
+      const { shown, rest } = request.records(all.filter(used));
       return members('Policies', shown.map(({ xml }) => xml)) + rest;
     },
   },

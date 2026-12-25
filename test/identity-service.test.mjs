@@ -325,6 +325,11 @@ test('a permissions boundary limits what the policies of a user give, but not wh
   await refused('DeleteConflict', 409, 'DeletePolicy', { PolicyArn: edge });
   const entities = (PolicyUsageFilter) => iam('ListEntitiesForPolicy', { PolicyArn: edge, ...PolicyUsageFilter ? { PolicyUsageFilter } : {} }).then((text) => elements(text, 'UserName'));
   assert.deepEqual([await entities(), await entities('PermissionsBoundary'), await entities('PermissionsPolicy')], [[user.name], [user.name], []]);
+  const policies = (parameters) => iam('ListPolicies', { Scope: 'Local', ...parameters }).then((text) => elements(text, 'Arn'));
+  assert.ok((await policies({})).includes(edge));
+  assert.deepEqual([(await policies({ PolicyUsageFilter: 'PermissionsBoundary' })).includes(edge), (await policies({ PolicyUsageFilter: 'PermissionsPolicy' })).includes(edge)], [true, false]);
+  assert.equal((await policies({ OnlyAttached: 'true' })).includes(edge), false);
+  await refused('ValidationError', 400, 'ListPolicies', { PolicyUsageFilter: 'Boundary' });
   await iam('DeleteUserPermissionsBoundary', { UserName: user.name });
   assert.equal((await s3.get(Bucket, 'mine', {}, user)).bytes.toString(), 'x');
   assert.equal(element(await iam('GetUser', { UserName: user.name }), 'PermissionsBoundaryArn'), undefined);

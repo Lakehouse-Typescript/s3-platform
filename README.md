@@ -1,5 +1,8 @@
 # s3-typescript
 
+Node.js `^22.22.3 || ^24.15.0 || >=25.8.1` ·
+[`npm install s3-typescript`][lh-pkg] · [Ecosystem][lh-hub]
+
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure. It runs on one machine, or on three, five or seven that replace each other when one fails.
 
 - **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites, conditional writes, and SQL over CSV, JSON and Parquet with S3 Select. See [what is supported and how it was checked](docs/compatibility.md).
@@ -371,3 +374,6 @@ A release on GitHub with a tag such as `v0.2.0`, the version in `package.json`, 
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+[lh-pkg]: https://www.npmjs.com/package/s3-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

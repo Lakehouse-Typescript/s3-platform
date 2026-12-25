@@ -70,6 +70,7 @@ function identityCondition(principal: Principal, name: string): string | undefin
     case 'aws:principalisawsservice': return String(principal.type === 'service');
     case 'aws:userid': return principal.userId;
     case 'aws:username': return principal.type === 'user' ? principal.name : undefined;
+    case 'aws:sourceidentity': return principal.sourceIdentity;
     // Only temporary credentials have these two, and none of them is given out for a second factor.
     case 'aws:tokenissuetime': return principal.issuedAt === undefined ? undefined : new Date(principal.issuedAt).toISOString();
     case 'aws:multifactorauthpresent': return principal.issuedAt === undefined ? undefined : 'false';

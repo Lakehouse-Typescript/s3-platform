@@ -19,6 +19,10 @@ const policyArnPattern = /^arn:aws:iam::(?:aws|[\w-]{1,64}):policy\/[\u0021-\u00
 /** How many managed policies a session can have, as at AWS. */
 const maximumPolicyArns = 10;
 const sessionNamePattern = /^[\w+=,.@-]{2,64}$/u;
+/** It cannot begin with "aws:", which AWS keeps for itself, and the colon is no allowed sign anyway. */
+const sourceIdentityPattern = /^[\w+=,.@-]{2,64}$/u;
+/** The claim of a token that holds the source identity. */
+const sourceIdentityClaim = 'https://aws.amazon.com/source_identity';
 /** The claim that holds session tags. */
 const tagsClaim = 'https://aws.amazon.com/tags';
 
@@ -44,14 +48,16 @@ function credentialsXml({ accessKeyId, secretAccessKey, sessionToken, expiresAt 
 }
 
 function roleSessionXml(credentials: TemporaryCredentials): string {
-  const { arn, userId } = credentials.principal;
-  return credentialsXml(credentials) + xmlWrap('AssumedRoleUser', xmlElement('AssumedRoleId', userId) + xmlElement('Arn', arn));
+  const { arn, userId, sourceIdentity } = credentials.principal;
+  return credentialsXml(credentials) + xmlWrap('AssumedRoleUser', xmlElement('AssumedRoleId', userId) + xmlElement('Arn', arn)) +
+    (sourceIdentity === undefined ? '' : xmlElement('SourceIdentity', sourceIdentity));
 }
 
 function issue({ settings: { sessions } }: RequestContext, issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
   if (!sessions) throw new S3Error('NotImplemented', 'This server does not issue temporary credentials');
   const { policy = '', policyArns = [], tags = {} } = session.type === 'user' ? {} : session;
-  if (Buffer.byteLength(policy + policyArns.join('') + JSON.stringify(tags)) > maximumPackedBytes) {
+  const source = session.type === 'role' ? session.sourceIdentity ?? '' : '';
+  if (Buffer.byteLength(policy + policyArns.join('') + JSON.stringify(tags) + source) > maximumPackedBytes) {
     throw new S3Error('LimitExceeded', 'The policies and the tags of the session are too large together');
   }
   return sessions.issue(issuer, session, seconds);
@@ -88,15 +94,27 @@ function tagConditions({ tags, transitive }: SessionTags, resourceTags: Readonly
   };
 }
 
-/** Tags need a permission of their own. */
-const actionsFor = (action: string, { tags }: SessionTags) => Object.keys(tags).length ? [action, 'sts:TagSession'] : [action];
+/** Tags need a permission of their own, and so does a source identity, also one that the calling session hands on. */
+const actionsFor = (action: string, { tags }: SessionTags, source?: string) =>
+  [action, ...Object.keys(tags).length ? ['sts:TagSession'] : [], ...source === undefined ? [] : ['sts:SetSourceIdentity']];
+
+/**
+ * The source identity of a new session. A session that has one hands it on, and it cannot be changed.
+ * Trust policies see it in sts:SourceIdentity whether it is new or handed on, so that one which asks for it lets chains of sessions through.
+ * Policies see the one of the caller in aws:SourceIdentity.
+ */
+function sourceIdentity(principal: Principal, given: string | undefined, role: string): string | undefined {
+  const { sourceIdentity: inherited } = principal;
+  if (inherited !== undefined && given !== undefined && given !== inherited) denied(principal, 'sts:SetSourceIdentity', role);
+  return given ?? inherited;
+}
 
 /** Whether the caller may assume a role. The role has to trust them, and in another account their own policies have to agree. */
-function assertMayAssume(context: RequestContext, action: string, arn: string, tags: SessionTags, conditions: Conditions): number {
+function assertMayAssume(context: RequestContext, action: string, arn: string, tags: SessionTags, conditions: Conditions, source?: string): number {
   const { principal } = context;
   const role = context.settings.sessions?.role(arn);
   const condition = conditionValues(context, { conditions: { ...conditions, ...tagConditions(tags, { ...role?.tags, ...principal.transitiveTags }) } });
-  for (const needed of actionsFor(action, tags)) {
+  for (const needed of actionsFor(action, tags, source)) {
     const request: PolicyRequest = { principal, action: needed, resource: arn, condition, budget: context.matchingBudget };
     const trust = role ? evaluatePolicies([role.trust], request) : 'none';
     const identity = identityDecision(principal, request);
@@ -118,9 +136,13 @@ function assumeRole(call: QueryCall): string {
   const name = parameters.required('RoleSessionName', sessionNamePattern);
   const externalId = parameters.text('ExternalId', /^[\w+=,.@:/-]{2,1224}$/u);
   const tags = sessionTags(context.principal, parameters.tags(), parameters.tagKeys('TransitiveTagKeys'));
-  const maximum = assertMayAssume(context, 'sts:AssumeRole', role, tags, { 'sts:externalid': externalId, 'sts:rolesessionname': name });
+  const given = parameters.text('SourceIdentity', sourceIdentityPattern);
+  const source = sourceIdentity(context.principal, given, role);
+  const conditions = { 'sts:externalid': externalId, 'sts:rolesessionname': name, 'sts:sourceidentity': source };
+  const maximum = assertMayAssume(context, 'sts:AssumeRole', role, tags, conditions, source);
   const seconds = duration(parameters, hour, temporary ? Math.min(maximum, maximumChainedSeconds) : maximum);
-  return roleSessionXml(issue(context, issuer, { type: 'role', role, name, ...sessionPolicies(call, role.split(':')[4]!), ...tags }, seconds));
+  const session: SessionRequest = { type: 'role', role, name, ...sessionPolicies(call, role.split(':')[4]!), ...tags, ...source === undefined ? {} : { sourceIdentity: source } };
+  return roleSessionXml(issue(context, issuer, session, seconds));
 }
 
 /** Reads the session tags in a token, either from one claim or from a claim for each of them, as AWS does. */
@@ -171,8 +193,14 @@ async function assumeRoleWithWebIdentity(call: QueryCall): Promise<string> {
   context.principal = principal;
   const { items, transitive } = tokenTags(claims);
   const tags = sessionTags(principal, items, transitive);
-  const maximum = assertMayAssume(context, 'sts:AssumeRoleWithWebIdentity', role, tags, { ...tokenConditions(url, claims), 'sts:rolesessionname': name });
-  const credentials = issue(context, arn, { type: 'role', role, name, ...sessionPolicies(call, accountId), ...tags }, duration(parameters, hour, maximum));
+  const source = claims[sourceIdentityClaim];
+  if (source !== undefined && (typeof source !== 'string' || !sourceIdentityPattern.test(source))) {
+    throw new S3Error('InvalidIdentityToken', 'The web identity token has an invalid source identity');
+  }
+  const conditions = { ...tokenConditions(url, claims), 'sts:rolesessionname': name, 'sts:sourceidentity': source };
+  const maximum = assertMayAssume(context, 'sts:AssumeRoleWithWebIdentity', role, tags, conditions, source);
+  const session: SessionRequest = { type: 'role', role, name, ...sessionPolicies(call, accountId), ...tags, ...source === undefined ? {} : { sourceIdentity: source } };
+  const credentials = issue(context, arn, session, duration(parameters, hour, maximum));
   return roleSessionXml(credentials) + xmlElement('SubjectFromWebIdentityToken', sub) + xmlElement('Provider', iss) + xmlElement('Audience', audience);
 }
 
@@ -212,7 +240,8 @@ export const tokenService: QueryService = {
   },
   actions: {
     AssumeRole: {
-      parameters: ['RoleArn', 'RoleSessionName', 'DurationSeconds', 'Policy', 'PolicyArns.member', 'ExternalId', 'Tags.member', 'TransitiveTagKeys.member'], run: assumeRole,
+      parameters: ['RoleArn', 'RoleSessionName', 'DurationSeconds', 'Policy', 'PolicyArns.member', 'ExternalId', 'SourceIdentity', 'Tags.member', 'TransitiveTagKeys.member'],
+      run: assumeRole,
     },
     AssumeRoleWithWebIdentity: {
       parameters: ['RoleArn', 'RoleSessionName', 'WebIdentityToken', 'DurationSeconds', 'Policy', 'PolicyArns.member'], unsigned: true, run: assumeRoleWithWebIdentity,

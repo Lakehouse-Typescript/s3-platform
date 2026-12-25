@@ -18,7 +18,7 @@ Clusters
 API
 
 - Replication of buckets to other servers, and the IAM API with users, groups, roles, policies and permissions boundaries.
-- Temporary credentials (STS), also for tokens of identity providers, with session policies and managed policies as session policies.
+- Temporary credentials (STS), also for tokens of identity providers, with session policies and managed policies as session policies, and source identities.
 - S3 Select for CSV, JSON and Parquet, also for Parquet with times in 12 bytes, as Spark writes them, and with LZ4.
 - Inventories, request metrics, access logs and access by the tags of buckets.
 - The SHA-512, MD5 and XXHash checksums.

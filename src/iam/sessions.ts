@@ -62,6 +62,7 @@ export type SessionRequest =
     readonly tags?: Readonly<Record<string, string>>;
     /** The keys of the tags that go on to further sessions. */
     readonly transitive?: readonly string[];
+    readonly sourceIdentity?: string;
   }
   | { readonly type: 'user' }
   | { readonly type: 'federated'; readonly name: string; readonly policy?: string; readonly policyArns?: readonly string[]; readonly tags?: Readonly<Record<string, string>> };
@@ -198,7 +199,7 @@ export class SessionIssuer {
       type: 'session', account: role.account, name, issuedAt, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
       userId: `${role.id}:${name}`, policies: role.policies, tags: mergeTags(role.tags ?? {}, tags),
       transitiveTags: Object.fromEntries(Object.entries(tags).filter(([key]) => session.transitive?.includes(key))), ...(sessionPolicies ? { sessionPolicies } : {}),
-      ...(role.boundary ? { boundary: role.boundary } : {}),
+      ...(role.boundary ? { boundary: role.boundary } : {}), ...(session.sourceIdentity === undefined ? {} : { sourceIdentity: session.sourceIdentity }),
     };
   }
 }

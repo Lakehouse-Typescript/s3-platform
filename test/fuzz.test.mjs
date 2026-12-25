@@ -342,7 +342,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
     const provider = () => mostly([`arn:aws:iam::${account}:oidc-provider/id.example.test/realms/main`], ['x', `arn:aws:iam::${account}:oidc-provider/other.example`]);
     const claim = (name) => `id.example.test/realms/main:${name}`;
     /** Trusts the provider, now and then only for some of its tokens. */
-    const federated = () => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: { Federated: provider() }, Action: 'sts:AssumeRoleWithWebIdentity',
+    const federated = () => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Principal: { Federated: provider() },
+      Action: random() < 0.7 ? 'sts:AssumeRoleWithWebIdentity' : ['sts:AssumeRoleWithWebIdentity', 'sts:SetSourceIdentity'],
       ...random() < 0.5 ? { Condition: { [pick(['StringEquals', 'StringLike', 'ForAnyValue:StringEquals', 'StringNotEquals'])]: {
         [claim(pick(['sub', 'aud', 'amr']))]: pick(['user:ana', 'user:*', 'lake', ['lake', 'app'], 'user:bob']) } } } : {} }] });
     const tags = () => Object.fromEntries(some(2, (_, index) => [[`Tags.member.${index + 1}.Key`, mostly(['team', 'a'], ['', 'aws:x', 'x'.repeat(200)])],
@@ -359,7 +360,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
       GetGroup: () => ({ GroupName: group(), ...paging() }), ListGroups: () => paging(), DeleteGroup: () => ({ GroupName: group() }),
       UpdateGroup: () => ({ GroupName: group(), ...sometimes({ NewGroupName: group() }) }),
       AddUserToGroup: () => ({ GroupName: group(), UserName: user() }), RemoveUserFromGroup: () => ({ GroupName: group(), UserName: user() }),
-      CreateRole: () => ({ RoleName: role(), AssumeRolePolicyDocument: random() < 0.4 ? JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { AWS: account }, Action: 'sts:AssumeRole',
+      CreateRole: () => ({ RoleName: role(), AssumeRolePolicyDocument: random() < 0.4 ? JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { AWS: account },
+        Action: random() < 0.7 ? 'sts:AssumeRole' : ['sts:AssumeRole', 'sts:SetSourceIdentity'],
         ...random() < 0.3 ? { Condition: condition() } : {} }] }) : random() < 0.5 ? federated() : policy({ principal: true }), ...sometimes({ Path: path() }),
       ...sometimes({ MaxSessionDuration: mostly(['3600', '43200'], ['43201', '0', 'x']) }), ...sometimes({ Description: mostly(['d', ''], ['x'.repeat(2000)]) }), ...sometimes(tags()),
       ...sometimes({ PermissionsBoundary: policyArn() }) }),
@@ -402,7 +404,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
     const managedPolicies = () => sometimes(Object.fromEntries(some(3, (_, index) => [`PolicyArns.member.${mostly([index + 1], [index + 2])}.arn`, policyArn()])));
     const tokens = {
       AssumeRole: () => ({ RoleArn: roleArn(), RoleSessionName: mostly(['job', 'fuzz'], ['', 'x'.repeat(100), 'a b']), ...duration(), ...sessionPolicy(), ...managedPolicies(),
-        ...sometimes({ ExternalId: 'e' }), ...sometimes(tags()), ...sometimes({ 'TransitiveTagKeys.member.1': 'team' }) }),
+        ...sometimes({ ExternalId: 'e' }), ...sometimes(tags()), ...sometimes({ 'TransitiveTagKeys.member.1': 'team' }),
+        ...sometimes({ SourceIdentity: mostly(['ana@example.com', 'bob'], ['a', 'aws:x', 'x'.repeat(70)]) }) }),
       GetSessionToken: duration, GetCallerIdentity: () => ({}),
       GetFederationToken: () => ({ Name: mostly(['fed'], ['', 'x'.repeat(40)]), ...duration(), ...sessionPolicy(), ...managedPolicies(), ...sometimes(tags()) }),
     };
@@ -410,7 +413,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
     /** Tokens of the provider with random claims, and tokens that nobody may take for its own. */
     const webTokens = {
       good: () => issuer.token({ sub: mostly(['user:ana', 'user:bob']), aud: mostly(['lake', 'app', ['lake', 'other']]), ...sometimes({ amr: ['pwd', 'mfa'] }),
-        ...sometimes({ 'https://aws.amazon.com/tags': { principal_tags: { team: [mostly(['data', 'other'])] }, transitive_tag_keys: ['team'] } }) }),
+        ...sometimes({ 'https://aws.amazon.com/tags': { principal_tags: { team: [mostly(['data', 'other'])] }, transitive_tag_keys: ['team'] } }),
+        ...sometimes({ 'https://aws.amazon.com/source_identity': mostly(['ana@example.com'], ['', 5, 'a b']) }) }),
       expired: () => issuer.token({ iat: now() - 7200, exp: now() - 3600 }),
       later: () => issuer.token({ nbf: now() + 3600 }),
       stranger: () => issuer.token({ iss: 'https://other.example.test' }),

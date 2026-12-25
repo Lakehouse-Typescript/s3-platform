@@ -164,6 +164,26 @@ test('tokens can carry tags for policies', async () => {
   }
 });
 
+test('a token can name the source identity, which sessions of other roles keep', async () => {
+  const named = (value) => provider.token({ 'https://aws.amazon.com/source_identity': value });
+  const policy = document(allow('s3:GetObject', '*', { Condition: { StringEquals: { 'aws:SourceIdentity': 'ana@example.com' } } }), allow(['sts:AssumeRole', 'sts:SetSourceIdentity'], '*'));
+  const role = await newRole(trusting({ StringLike: { 'sts:SourceIdentity': '*@example.com' } }, [web, 'sts:SetSourceIdentity']), policy);
+  const ana = await session(ask(role, named('ana@example.com')));
+  assert.equal(element(ana.text, 'SourceIdentity'), 'ana@example.com');
+  assert.equal(await get('red/1', ana), 'red/1');
+  await assert.rejects(get('red/1', await session(ask(role, named('bob@example.com')))), denied);
+  // The role has to allow sts:SetSourceIdentity, and its trust policy can ask for one.
+  assert.match(await refused('AccessDenied', 403, ask(await newRole(trusting()), named('ana@example.com'))), /sts:SetSourceIdentity/u);
+  await refused('AccessDenied', 403, ask(role, provider.token()));
+  await refused('AccessDenied', 403, ask(role, named('ana@other.test')));
+  for (const wrong of ['a', 5, ['ana@example.com'], 'aws:ana', '']) await refused('InvalidIdentityToken', 400, ask(role, named(wrong)));
+  // A session of another role keeps it.
+  const next = await newRole({ Effect: 'Allow', Principal: { AWS: role }, Action: ['sts:AssumeRole', 'sts:SetSourceIdentity'] });
+  const chained = await session(sts({ Action: 'AssumeRole', RoleArn: next, RoleSessionName: 'next' }, ana));
+  assert.equal(element(chained.text, 'SourceIdentity'), 'ana@example.com');
+  await refused('AccessDenied', 403, sts({ Action: 'AssumeRole', RoleArn: next, RoleSessionName: 'next', SourceIdentity: 'eve@example.com' }, ana));
+});
+
 test('sessions hand on their transitive tags', async () => {
   const everyone = { Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${first}:root` }, Action: ['sts:AssumeRole', 'sts:TagSession'] };
   const policy = document(allow('s3:GetObject', 'arn:aws:s3:::lakehouse/${aws:PrincipalTag/team}/*'), allow(['sts:AssumeRole', 'sts:TagSession'], '*'));

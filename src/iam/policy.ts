@@ -60,7 +60,7 @@ const allowances: readonly PolicyDecision[] = ['none', 'delegate', 'limited', 'a
 const conditionKeys = new Set([
   'aws:currenttime', 'aws:epochtime', 'aws:multifactorauthpresent', 'aws:principalaccount', 'aws:principalarn', 'aws:principaltype',
   'aws:principalisawsservice', 'aws:principalorgid', 'aws:principalorgpaths', 'aws:referer', 'aws:requestedregion', 'aws:resourceaccount',
-  'aws:securetransport', 'aws:sourceaccount', 'aws:sourcearn', 'aws:sourceip', 'aws:sourceorgid', 'aws:sourcevpc', 'aws:sourcevpce',
+  'aws:securetransport', 'aws:sourceaccount', 'aws:sourcearn', 'aws:sourceidentity', 'aws:sourceip', 'aws:sourceorgid', 'aws:sourcevpc', 'aws:sourcevpce',
   'aws:tokenissuetime', 'aws:useragent', 'aws:userid', 'aws:username', 'aws:vpcsourceip', 'aws:viaawsservice', 'aws:tagkeys',
   's3:authtype', 's3:delimiter', 's3:if-match', 's3:if-none-match', 's3:locationconstraint', 's3:max-keys',
   's3:object-lock-legal-hold', 's3:object-lock-mode', 's3:object-lock-remaining-retention-days', 's3:object-lock-retain-until-date',

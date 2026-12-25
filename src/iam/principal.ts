@@ -42,6 +42,8 @@ export interface Principal {
   readonly issuedAt?: number;
   /** The tags that a session hands on when it assumes another role. */
   readonly transitiveTags?: Readonly<Record<string, string>>;
+  /** For a session of a role: whom the caller said it acts for. It stays the same in the sessions that this one starts. */
+  readonly sourceIdentity?: string;
 }
 
 /** The canonical ID that owns what anonymous requests create. */

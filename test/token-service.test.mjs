@@ -17,6 +17,17 @@ const roles = [
       { Effect: 'Deny', Principal: '*', Action: 'sts:AssumeRole', Condition: { StringLike: { 'sts:RoleSessionName': 'bad*' } } },
     ),
   },
+  // Wants to know whom a session acts for, and lets its sessions hand that on.
+  {
+    name: 'audited', account: first,
+    policy: document(
+      allow('s3:GetObject', 'arn:aws:s3:::lakehouse/*', { Condition: { StringEquals: { 'aws:SourceIdentity': 'ana@example.com' } } }), allow(['sts:AssumeRole', 'sts:SetSourceIdentity'], '*'),
+    ),
+    trust: document({
+      Effect: 'Allow', Principal: { AWS: `arn:aws:iam::${first}:root` }, Action: ['sts:AssumeRole', 'sts:SetSourceIdentity'], Condition: { StringLike: { 'sts:SourceIdentity': '*@example.com' } },
+    }),
+  },
+  { name: 'onward', account: first, policy: document(allow('s3:GetObject', '*')), trust: document({ Effect: 'Allow', Principal: { AWS: arn(first, 'audited') }, Action: ['sts:AssumeRole', 'sts:SetSourceIdentity'] }) },
 ];
 const keys = [
   { accessKeyId: 'CATALOGKEY', secretAccessKey: 'catalog-secret-key-123456', account: first, user: 'catalog', policy: document(allow('sts:AssumeRole', arn(first, 'tables'))) },
@@ -41,7 +52,9 @@ async function credentials(parameters, user) {
   assert.equal(status, 200, text);
   assert.equal(headers['cache-control'], 'no-store');
   const [accessKeyId, secretAccessKey, sessionToken, expiration] = ['AccessKeyId', 'SecretAccessKey', 'SessionToken', 'Expiration'].map((name) => element(text, name));
-  return { accessKeyId, secretAccessKey, sessionToken, seconds: Math.round((Date.parse(expiration) - Date.now()) / 1000), arn: element(text, 'Arn') };
+  return {
+    accessKeyId, secretAccessKey, sessionToken, seconds: Math.round((Date.parse(expiration) - Date.now()) / 1000), arn: element(text, 'Arn'), sourceIdentity: element(text, 'SourceIdentity'),
+  };
 }
 const assume = (role, user, more = {}) => credentials({ Action: 'AssumeRole', RoleArn: arn(first, role), RoleSessionName: 'job', ...more }, user);
 const refused = async (code, status, parameters, user, options) => {
@@ -223,6 +236,33 @@ test('managed policies narrow a session down as well, in the version that counts
     { 'PolicyArns.member.1.arn': `arn:aws:iam::${users.other.account}:policy/session-writes` }, { 'PolicyArns.member.2.arn': aws('AmazonS3ReadOnlyAccess') }, many,
   ]) await refused('ValidationError', 400, { ...parameters, ...wrong }, catalog);
   await refused('ValidationError', 400, { Action: 'GetFederationToken', Name: 'ana', 'PolicyArns.member.1.arn': aws('Missing') }, vendor);
+});
+
+test('a source identity is set once, and the sessions that a session starts keep it', async () => {
+  const parameters = { Action: 'AssumeRole', RoleArn: arn(first, 'audited'), RoleSessionName: 'job' };
+  const ana = await assume('audited', 'owner', { SourceIdentity: 'ana@example.com' });
+  assert.equal(ana.sourceIdentity, 'ana@example.com');
+  // Policies see it in every request of the session.
+  assert.equal(await get('a/1', ana), 'a/1');
+  assert.equal(s3.records.at(-1).principal.sourceIdentity, 'ana@example.com');
+  await assert.rejects(get('a/1', await assume('audited', 'owner', { SourceIdentity: 'bob@example.com' })), denied);
+  assert.equal((await assume('tables', 'owner')).sourceIdentity, undefined);
+  // The trust policy can ask for one, and setting one needs sts:SetSourceIdentity.
+  await refused('AccessDenied', 403, parameters, 'owner');
+  await refused('AccessDenied', 403, { ...parameters, SourceIdentity: 'ana' }, 'owner');
+  await refused('AccessDenied', 403, { ...parameters, RoleArn: arn(first, 'tables'), SourceIdentity: 'ana@example.com' }, 'owner');
+
+  // A session hands it on without being asked, and cannot change it. A trust policy that asks for one sees it.
+  assert.equal((await assume('audited', ana)).sourceIdentity, 'ana@example.com');
+  const onward = await assume('onward', ana);
+  assert.equal(onward.sourceIdentity, 'ana@example.com');
+  assert.equal(await get('b/1', onward), 'b/1');
+  assert.equal(s3.records.at(-1).principal.sourceIdentity, 'ana@example.com');
+  assert.equal((await assume('onward', ana, { SourceIdentity: 'ana@example.com' })).sourceIdentity, 'ana@example.com');
+  await refused('AccessDenied', 403, { ...parameters, RoleArn: arn(first, 'onward'), SourceIdentity: 'eve@example.com' }, ana);
+  // A role that does not allow sts:SetSourceIdentity cannot take it on.
+  await refused('AccessDenied', 403, { ...parameters, RoleArn: arn(first, 'tables') }, ana);
+  for (const SourceIdentity of ['a', 'aws:ana', 'x'.repeat(65), 'ana smith', '']) await refused('ValidationError', 400, { ...parameters, SourceIdentity }, 'owner');
 });
 
 test('tokens cannot be changed, mixed or used for longer', async (t) => {

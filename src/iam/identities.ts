@@ -37,6 +37,8 @@ export type Tags = Record<string, string>;
 export interface UserRecord extends PolicyHolder {
   tags: Tags;
   keys: AccessKeyRecord[];
+  /** The ARN of the managed policy that limits what the user's own policies give. */
+  boundary?: string;
 }
 
 export interface GroupRecord extends PolicyHolder {
@@ -50,6 +52,8 @@ export interface RoleRecord extends PolicyHolder {
   /** Who may assume the role. */
   trust: string;
   maximumSeconds: number;
+  /** The ARN of the managed policy that limits what the role's own policies give. */
+  boundary?: string;
 }
 
 export interface PolicyRecord extends IdentityRecord {
@@ -202,6 +206,13 @@ export class AccountIdentities {
     const [kind, name] = [/^arn:aws:iam::[^:]*:(user|role|policy)\//u.exec(arn)?.[1] as 'user' | 'role' | 'policy' | undefined, arn.slice(arn.lastIndexOf('/') + 1)];
     const record = kind && { user: this.users, role: this.roles, policy: this.policies }[kind].find(name);
     return record && this.arn(kind, record) === arn ? record.tags : {};
+  }
+
+  /** The permissions boundary of the user or role with an ARN. */
+  boundaryOf(arn: string): string | undefined {
+    const [kind, name] = [/^arn:aws:iam::[^:]*:(user|role)\//u.exec(arn)?.[1] as 'user' | 'role' | undefined, arn.slice(arn.lastIndexOf('/') + 1)];
+    const record = kind && (kind === 'user' ? this.users : this.roles).find(name);
+    return record && this.arn(kind, record) === arn ? record.boundary : undefined;
   }
 
   groupsOf(user: UserRecord): GroupRecord[] { return [...this.groups].filter(({ members }) => members.includes(user.id)); }

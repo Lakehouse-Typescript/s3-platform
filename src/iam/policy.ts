@@ -50,7 +50,7 @@ export interface Policy {
 }
 
 /**
- * "limited" is an allowance for the role or user behind a session, whose session policies still apply. "delegate" is one for
+ * "limited" is an allowance for the role or user behind a session, whose session policies and permissions boundary still apply. "delegate" is one for
  * a whole account, whose own policies then decide about its users.
  */
 export type PolicyDecision = 'allow' | 'limited' | 'delegate' | 'deny' | 'none';
@@ -359,8 +359,9 @@ type Allowance = Exclude<PolicyDecision, 'deny' | 'none'>;
 function principalMatch(matchers: readonly PrincipalMatcher[], principal: Principal): Allowance | undefined {
   let result: Allowance | undefined;
   // Session policies hold for what is given to somebody as whom the session acts, not for what is given to the session itself.
-  const behind = principal.sessionPolicies ? 'limited' : 'allow';
-  const itself = principal.type === 'session' ? 'allow' : behind;
+  // So does the permissions boundary of a role. That of a user does not limit what is given to the user.
+  const behind = principal.sessionPolicies || principal.boundary ? 'limited' : 'allow';
+  const itself = principal.type === 'session' || !principal.sessionPolicies ? 'allow' : 'limited';
   for (const matcher of matchers) {
     switch (matcher.type) {
       case 'everyone': return 'allow';

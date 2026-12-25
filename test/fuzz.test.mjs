@@ -352,7 +352,7 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
     const sometimes = (parameters) => random() < 0.4 ? parameters : {};
     const holder = { User: ['UserName', user], Group: ['GroupName', group], Role: ['RoleName', role] };
     const actions = {
-      CreateUser: () => ({ UserName: user(), ...sometimes({ Path: path() }), ...sometimes(tags()) }),
+      CreateUser: () => ({ UserName: user(), ...sometimes({ Path: path() }), ...sometimes(tags()), ...sometimes({ PermissionsBoundary: policyArn() }) }),
       GetUser: () => sometimes({ UserName: user() }), DeleteUser: () => ({ UserName: user() }), ListUsers: () => ({ ...sometimes({ PathPrefix: path() }), ...paging() }),
       UpdateUser: () => ({ UserName: user(), ...sometimes({ NewUserName: user() }), ...sometimes({ NewPath: path() }) }),
       ListGroupsForUser: () => ({ UserName: user(), ...paging() }), CreateGroup: () => ({ GroupName: group(), ...sometimes({ Path: path() }) }),
@@ -361,7 +361,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
       AddUserToGroup: () => ({ GroupName: group(), UserName: user() }), RemoveUserFromGroup: () => ({ GroupName: group(), UserName: user() }),
       CreateRole: () => ({ RoleName: role(), AssumeRolePolicyDocument: random() < 0.4 ? JSON.stringify({ Statement: [{ Effect: 'Allow', Principal: { AWS: account }, Action: 'sts:AssumeRole',
         ...random() < 0.3 ? { Condition: condition() } : {} }] }) : random() < 0.5 ? federated() : policy({ principal: true }), ...sometimes({ Path: path() }),
-      ...sometimes({ MaxSessionDuration: mostly(['3600', '43200'], ['43201', '0', 'x']) }), ...sometimes({ Description: mostly(['d', ''], ['x'.repeat(2000)]) }), ...sometimes(tags()) }),
+      ...sometimes({ MaxSessionDuration: mostly(['3600', '43200'], ['43201', '0', 'x']) }), ...sometimes({ Description: mostly(['d', ''], ['x'.repeat(2000)]) }), ...sometimes(tags()),
+      ...sometimes({ PermissionsBoundary: policyArn() }) }),
       GetRole: () => ({ RoleName: role() }), ListRoles: () => paging(), DeleteRole: () => ({ RoleName: role() }),
       UpdateRole: () => ({ RoleName: role(), ...sometimes({ MaxSessionDuration: mostly(['7200'], ['1']) }), ...sometimes({ Description: 'd' }) }),
       UpdateAssumeRolePolicy: () => ({ RoleName: role(), PolicyDocument: random() < 0.3 ? federated() : policy({ principal: true }) }),
@@ -373,7 +374,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
       DeletePolicyVersion: () => ({ PolicyArn: policyArn(), VersionId: mostly(['v1', 'v2', 'v3']) }),
       SetDefaultPolicyVersion: () => ({ PolicyArn: policyArn(), VersionId: mostly(['v1', 'v2', 'v3']) }),
       ListPolicyVersions: () => ({ PolicyArn: policyArn(), ...paging() }),
-      ListEntitiesForPolicy: () => ({ PolicyArn: policyArn(), ...sometimes({ EntityFilter: mostly(['User', 'Role', 'Group'], ['x']) }), ...paging() }),
+      ListEntitiesForPolicy: () => ({ PolicyArn: policyArn(), ...sometimes({ EntityFilter: mostly(['User', 'Role', 'Group'], ['x']) }),
+        ...sometimes({ PolicyUsageFilter: mostly(['PermissionsPolicy', 'PermissionsBoundary'], ['x']) }), ...paging() }),
       CreateAccessKey: () => sometimes({ UserName: user() }), ListAccessKeys: () => ({ ...sometimes({ UserName: user() }), ...paging() }),
       UpdateAccessKey: () => ({ AccessKeyId: mostly(['AKIAEXAMPLE0000000000'], ['']), Status: mostly(['Active', 'Inactive'], ['x']), ...sometimes({ UserName: user() }) }),
       DeleteAccessKey: () => ({ AccessKeyId: mostly(['AKIAEXAMPLE0000000000'], ['']), ...sometimes({ UserName: user() }) }),
@@ -390,7 +392,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
         [`List${title}Policies`, () => ({ [name]: value(), ...paging() })], [`Attach${title}Policy`, () => ({ [name]: value(), PolicyArn: policyArn() })],
         [`Detach${title}Policy`, () => ({ [name]: value(), PolicyArn: policyArn() })], [`ListAttached${title}Policies`, () => ({ [name]: value(), ...paging() })],
         ...title === 'Group' ? [] : [[`Tag${title}`, () => ({ [name]: value(), ...tags() })], [`Untag${title}`, () => ({ [name]: value(), 'TagKeys.member.1': mostly(['team', 'a']) })],
-          [`List${title}Tags`, () => ({ [name]: value(), ...paging() })]],
+          [`List${title}Tags`, () => ({ [name]: value(), ...paging() })], [`Put${title}PermissionsBoundary`, () => ({ [name]: value(), PermissionsBoundary: policyArn() })],
+          [`Delete${title}PermissionsBoundary`, () => ({ [name]: value() })]],
       ])),
     };
     const roleArn = () => mostly([`arn:aws:iam::${account}:role/r1`, `arn:aws:iam::${account}:role/r2`], [`arn:aws:iam::${account}:role/missing`, 'arn:aws:iam::222222222222:role/r1', 'x']);
@@ -463,6 +466,8 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
       } else {
         if (random() < 0.7) await call('PutUserPolicy', { UserName: 'fuzz', PolicyName: 'own', PolicyDocument: policy() });
         else await check(s3, 'PUT', `/${Bucket}?policy`, { body: policy({ principal: true }) });
+        if (random() < 0.1) await call('PutUserPermissionsBoundary', { UserName: 'fuzz', PermissionsBoundary: policyArn() });
+        else if (random() < 0.1) await call('DeleteUserPermissionsBoundary', { UserName: 'fuzz' });
         for (const make of [pick(tries), pick(tries)]) {
           const [method, target] = make();
           await check(s3, method, target, { user: pick([fuzz, fuzz, 'reader', 'guest', null]), body: method === 'PUT' ? 'x' : '',
@@ -479,7 +484,7 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
   }
 });
 
-test('a statement that denies never grants, and only a public statement lets anybody in', async (t) => {
+test('a statement that denies never grants, a permissions boundary never adds, and only a public statement lets anybody in', async (t) => {
   const numbers = generator(firstSeed + 4);
   const { random, pick, some } = numbers;
   const { statement, policy } = policies(numbers);
@@ -516,8 +521,8 @@ test('a statement that denies never grants, and only a public statement lets any
       ...random() < 0.6 ? some(2, () => statement()) : [],
     ] });
     const statements = (text) => text ? [JSON.parse(text).Statement].flat() : [];
-    const compared = { deny: 0, allow: 0, all: 0 };
-    let grants = 0;
+    const compared = { deny: 0, allow: 0, all: 0, boundary: 0, open: 0, closed: 0 };
+    let [grants, boundaries] = [0, 0];
     for (let round = 0; round < 150 * rounds; round++) {
       const user = userPolicy();
       if ((await iam('PutUserPolicy', { UserName: 'fuzz', PolicyName: 'own', PolicyDocument: user })).status !== 200) continue;
@@ -532,6 +537,28 @@ test('a statement that denies never grants, and only a public statement lets any
       // Nobody gets in without a statement for everybody.
       if (!bucket || !isPublic(bucket)) {
         for (const request of tried) assert.ok(await denied(request, null), `${request.method} ${request.path} without a signature, with the bucket policy ${bucket}`);
+      }
+
+      // A permissions boundary only takes away: one that allows everything changes nothing, and one that denies everything leaves nothing.
+      if (random() < 0.25) {
+        // In turns, since there are few of these rounds.
+        const kind = ['boundary', 'open', 'boundary', 'closed'][boundaries++ % 4];
+        const boundary = { open: JSON.stringify({ Version: '2012-10-17', Statement: { Effect: 'Allow', Action: '*', Resource: '*' } }),
+          closed: JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }, { Effect: 'Deny', Action: 's3:*', Resource: '*' }] }) }[kind] ?? userPolicy();
+        const created = await iam('CreatePolicy', { PolicyName: 'edge', PolicyDocument: boundary });
+        if (created.status !== 200) continue;
+        const PermissionsBoundary = element(created.text, 'Arn');
+        assert.equal((await iam('PutUserPermissionsBoundary', { UserName: 'fuzz', PermissionsBoundary })).status, 200);
+        for (const [index, request] of tried.entries()) {
+          if (kind === 'boundary' && !before[index]) continue;
+          compared[kind]++;
+          const now = await denied(request, fuzz);
+          assert.equal(now, kind === 'open' ? before[index] : true, `${request.method} ${request.path} was ${before[index] ? 'refused' : 'allowed'}, and is ${now ? 'refused' : 'allowed'} `
+            + `with the permissions boundary ${boundary}. User ${user}, bucket ${bucket}`);
+        }
+        assert.equal((await iam('DeleteUserPermissionsBoundary', { UserName: 'fuzz' })).status, 200);
+        assert.equal((await iam('DeletePolicy', { PolicyArn: PermissionsBoundary })).status, 200);
+        continue;
       }
 
       // One more statement, in the policy of the user or of the bucket. One that denies takes nothing away, one that allows adds nothing.
@@ -556,7 +583,8 @@ test('a statement that denies never grants, and only a public statement lets any
       }
     }
     t.diagnostic(`${JSON.stringify(compared)} compared, ${grants} requests allowed`);
-    assert.ok(compared.deny > 5 * rounds && compared.allow > 2 * rounds && compared.all > 5 * rounds && grants > 10 * rounds, `${JSON.stringify(compared)} compared, ${grants} requests allowed`);
+    assert.ok(compared.deny > 5 * rounds && compared.allow > 2 * rounds && compared.all > 5 * rounds && compared.boundary > rounds && compared.open > 2 * rounds
+      && compared.closed > 2 * rounds && grants > 10 * rounds, `${JSON.stringify(compared)} compared, ${grants} requests allowed`);
   } finally {
     report(t);
     await s3.stop();

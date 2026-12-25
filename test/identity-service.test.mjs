@@ -293,6 +293,104 @@ test('a role acts for whoever it trusts, until it changes', async () => {
   assert.ok(elements(await iam('ListRoles', { PathPrefix: '/jobs' }), 'RoleName').includes(RoleName));
 });
 
+test('a permissions boundary limits what the policies of a user give, but not what a bucket gives to the user', async () => {
+  const readOnly = aws('AmazonS3ReadOnlyAccess');
+  const user = await newUser({ policy: document(allow('s3:*', '*')), PermissionsBoundary: readOnly });
+  assert.equal(await get(user), 'content');
+  await assert.rejects(s3.put('lakehouse', 'b', 'x', {}, user), denied);
+  assert.equal(element(await iam('GetUser', { UserName: user.name }), 'PermissionsBoundaryArn'), readOnly);
+  assert.equal(element(await iam('GetUser', { UserName: user.name }), 'PermissionsBoundaryType'), 'PermissionsBoundaryPolicy');
+  // Its own policies allow everything, but not as far as IAM.
+  await refused('AccessDenied', 403, 'GetUser', {}, user);
+  assert.equal(element(await iam('ListUsers'), 'PermissionsBoundaryArn'), undefined);
+  assert.equal(element(await iam('GetPolicy', { PolicyArn: readOnly }), 'PermissionsBoundaryUsageCount'), '1');
+
+  const Bucket = unique('boundaries');
+  await s3.run('CreateBucket', { Bucket });
+  const grant = (Principal, Action = 's3:PutObject') => s3.run('PutBucketPolicy', { Bucket, Policy: document({ Effect: 'Allow', Principal, Action, Resource: `arn:aws:s3:::${Bucket}/*` }) });
+  await grant({ AWS: arn(`user/${user.name}`) });
+  await s3.put(Bucket, 'mine', 'x', {}, user);
+  // For the account, the policies of the user decide, and with them the boundary.
+  await grant({ AWS: first });
+  await assert.rejects(s3.put(Bucket, 'mine', 'x', {}, user), denied);
+
+  // A denial in a boundary counts for whatever gives the permission.
+  const created = await iam('CreatePolicy', { PolicyName: unique('edge'), PolicyDocument: document(allow('s3:*', '*'), { Effect: 'Deny', Action: 's3:GetObject', Resource: `arn:aws:s3:::${Bucket}/*` }) });
+  const edge = element(created, 'Arn');
+  await iam('PutUserPermissionsBoundary', { UserName: user.name, PermissionsBoundary: edge });
+  await s3.put('lakehouse', 'b', 'x', {}, user);
+  await grant({ AWS: arn(`user/${user.name}`) }, 's3:GetObject');
+  await assert.rejects(s3.get(Bucket, 'mine', {}, user), denied);
+  assert.equal(element(await iam('GetPolicy', { PolicyArn: readOnly }), 'PermissionsBoundaryUsageCount'), '0');
+  await refused('DeleteConflict', 409, 'DeletePolicy', { PolicyArn: edge });
+  const entities = (PolicyUsageFilter) => iam('ListEntitiesForPolicy', { PolicyArn: edge, ...PolicyUsageFilter ? { PolicyUsageFilter } : {} }).then((text) => elements(text, 'UserName'));
+  assert.deepEqual([await entities(), await entities('PermissionsBoundary'), await entities('PermissionsPolicy')], [[user.name], [user.name], []]);
+  await iam('DeleteUserPermissionsBoundary', { UserName: user.name });
+  assert.equal((await s3.get(Bucket, 'mine', {}, user)).bytes.toString(), 'x');
+  assert.equal(element(await iam('GetUser', { UserName: user.name }), 'PermissionsBoundaryArn'), undefined);
+  await iam('DeletePolicy', { PolicyArn: edge });
+  await s3.run('DeleteBucketPolicy', { Bucket });
+});
+
+test('a permissions boundary limits the sessions of a role, also what a bucket gives to the role', async () => {
+  const caller = await newUser({ policy: document(allow('sts:AssumeRole', '*')) });
+  const RoleName = unique('role');
+  const RoleArn = arn(`role/${RoleName}`);
+  const created = await iam('CreateRole', { RoleName, AssumeRolePolicyDocument: trusting(arn(`user/${caller.name}`)), PermissionsBoundary: aws('AmazonS3ReadOnlyAccess') });
+  assert.equal(element(created, 'PermissionsBoundaryArn'), aws('AmazonS3ReadOnlyAccess'));
+  await iam('AttachRolePolicy', { RoleName, PolicyArn: aws('AmazonS3FullAccess') });
+  const session = await assume(RoleArn, caller);
+  assert.equal(await get(session), 'content');
+  await assert.rejects(s3.put('lakehouse', 'c', 'x', {}, session), denied);
+
+  const Bucket = unique('boundaries');
+  await s3.run('CreateBucket', { Bucket });
+  const grant = (AWS) => s3.run('PutBucketPolicy', { Bucket, Policy: document({ Effect: 'Allow', Principal: { AWS }, Action: 's3:PutObject', Resource: `arn:aws:s3:::${Bucket}/*` }) });
+  await grant(RoleArn);
+  await assert.rejects(s3.put(Bucket, 'x', 'x', {}, session), denied);
+  // What a bucket gives to the session itself goes past the boundary.
+  await grant(`arn:aws:sts::${first}:assumed-role/${RoleName}/job`);
+  await s3.put(Bucket, 'x', 'x', {}, session);
+
+  await iam('DeleteRolePermissionsBoundary', { RoleName });
+  await grant(RoleArn);
+  await s3.put(Bucket, 'y', 'x', {}, session);
+  await s3.put('lakehouse', 'c', 'x', {}, session);
+  await iam('PutRolePermissionsBoundary', { RoleName, PermissionsBoundary: aws('AmazonS3ReadOnlyAccess') });
+  await assert.rejects(s3.put('lakehouse', 'c', 'x', {}, session), denied);
+  assert.equal(element(await iam('GetRole', { RoleName }), 'PermissionsBoundaryArn'), aws('AmazonS3ReadOnlyAccess'));
+  assert.equal(element(await iam('ListRoles'), 'PermissionsBoundaryArn'), undefined);
+  await s3.run('DeleteBucketPolicy', { Bucket });
+});
+
+test('an administrator can be made to give every new user a boundary', async () => {
+  const boundary = aws('AmazonS3ReadOnlyAccess');
+  const bounded = { Condition: { StringEquals: { 'iam:PermissionsBoundary': boundary } } };
+  const admin = await newUser({ policy: document(
+    allow(['iam:CreateUser', 'iam:PutUserPermissionsBoundary', 'iam:PutUserPolicy', 'iam:AttachUserPolicy'], '*', bounded),
+    allow(['iam:DeleteUserPermissionsBoundary', 'iam:GetUser'], '*'),
+    { Effect: 'Deny', Action: 'iam:DeleteUserPermissionsBoundary', Resource: '*', ...bounded },
+  ) });
+  await refused('AccessDenied', 403, 'CreateUser', { UserName: unique('free') }, admin);
+  await refused('AccessDenied', 403, 'CreateUser', { UserName: unique('free'), PermissionsBoundary: aws('AdministratorAccess') }, admin);
+  const name = unique('bounded');
+  await iam('CreateUser', { UserName: name, PermissionsBoundary: boundary }, admin);
+  await iam('PutUserPolicy', { UserName: name, PolicyName: 'all', PolicyDocument: document(allow('*', '*')) }, admin);
+  await refused('AccessDenied', 403, 'DeleteUserPermissionsBoundary', { UserName: name }, admin);
+  await refused('AccessDenied', 403, 'PutUserPermissionsBoundary', { UserName: name, PermissionsBoundary: aws('AdministratorAccess') }, admin);
+  // A user without a boundary is beyond reach for policies.
+  const other = unique('other');
+  await iam('CreateUser', { UserName: other });
+  await refused('AccessDenied', 403, 'PutUserPolicy', { UserName: other, PolicyName: 'all', PolicyDocument: document(allow('*', '*')) }, admin);
+  // Only the boundary that the user has counts, not one that a call names besides.
+  await refused('ValidationError', 400, 'PutUserPolicy', { UserName: other, PolicyName: 'all', PolicyDocument: document(allow('*', '*')), PermissionsBoundary: boundary }, admin);
+  await iam('PutUserPermissionsBoundary', { UserName: other, PermissionsBoundary: boundary }, admin);
+  await iam('AttachUserPolicy', { UserName: other, PolicyArn: aws('AdministratorAccess') }, admin);
+  const key = await newKey(other);
+  await assert.rejects(s3.put('lakehouse', 'd', 'x', {}, key), denied);
+  await refused('AccessDenied', 403, 'CreateUser', { UserName: unique('x') }, key);
+});
+
 test('the root of an account has keys as well', async () => {
   const key = await newKey(undefined, 'other');
   assert.equal(element(await iam('GetUser', {}, key), 'Arn'), arn('root', users.other.account));
@@ -403,8 +501,11 @@ test('what a call asks for has to make sense', async () => {
     ['ValidationError', 400, 'CreateUser', { UserName: 'x', 'Tags.member.1.Key': 'aws:a', 'Tags.member.1.Value': '' }],
     ['ValidationError', 400, 'CreateUser', { UserName: 'x', 'Tags.member.1.Key': 'a', 'Tags.member.2.Key': 'A' }],
     ['ValidationError', 400, 'CreateUser', { UserName: 'x', 'Tags.member.2.Key': 'a' }],
-    // Ignoring this would give more permissions than asked for.
-    ['ValidationError', 400, 'CreateUser', { UserName: 'x', PermissionsBoundary: aws('AmazonS3ReadOnlyAccess') }],
+    ['NoSuchEntity', 404, 'CreateUser', { UserName: 'x', PermissionsBoundary: aws('Missing') }],
+    ['ValidationError', 400, 'CreateRole', { RoleName: 'x', AssumeRolePolicyDocument: trusting(roleArn), PermissionsBoundary: 'boundary' }],
+    ['ValidationError', 400, 'PutUserPermissionsBoundary', { UserName }],
+    ['NoSuchEntity', 404, 'PutRolePermissionsBoundary', { RoleName: 'missing', PermissionsBoundary: aws('AmazonS3ReadOnlyAccess') }],
+    ['ValidationError', 400, 'ListEntitiesForPolicy', { PolicyArn: aws('AmazonS3ReadOnlyAccess'), PolicyUsageFilter: 'Boundary' }],
     ['MalformedPolicyDocument', 400, 'PutUserPolicy', { UserName, PolicyName: 'p', PolicyDocument: '{' }],
     ['MalformedPolicyDocument', 400, 'PutUserPolicy', { UserName, PolicyName: 'p', PolicyDocument: trusting(roleArn) }],
     ['MalformedPolicyDocument', 400, 'CreateRole', { RoleName: 'x', AssumeRolePolicyDocument: readEverything }],

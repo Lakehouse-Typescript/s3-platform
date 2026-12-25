@@ -130,19 +130,25 @@ function resourceArn({ action, bucket, bucketName, key }: AccessRequest): string
   return 'arn:aws:s3:::' + (key === undefined ? name : name + '/' + key);
 }
 
-/** What the caller's own policies say. A session gets only what its session policies allow as well. */
+/** What the caller's own policies say. A session gets only what its session policies allow as well, and so does a user or role with a permissions boundary. */
 export function identityDecision(principal: Principal, request: PolicyRequest): 'allow' | 'deny' | 'none' {
   const identity = principal.type === 'root' ? 'allow' : evaluatePolicies(principal.policies, request);
   const session = principal.sessionPolicies ? evaluatePolicies(principal.sessionPolicies, request) : 'allow';
-  return identity === 'deny' || session === 'deny' ? 'deny' : identity === 'allow' && session === 'allow' ? 'allow' : 'none';
+  const boundary = principal.boundary ? evaluatePolicies([principal.boundary], request) : 'allow';
+  const all = [identity, session, boundary];
+  return all.includes('deny') ? 'deny' : all.every((decision) => decision === 'allow') ? 'allow' : 'none';
 }
 
 /**
- * Whether the policy of a resource is enough for a caller of the same account. Session policies limit what it gives to the
- * role or user behind a session. They do not limit what it gives to the session itself or to everyone.
+ * Whether the policy of a resource is enough for a caller of the same account. Session policies and the permissions boundary
+ * of a role limit what it gives to the role or user behind a session. They do not limit what it gives to the session itself, to
+ * a user or to everyone. A denial in them counts in any case, through identityDecision().
  */
 export function resourceAllows(decision: PolicyDecision, principal: Principal, request: PolicyRequest): boolean {
-  return decision === 'allow' || decision === 'limited' && evaluatePolicies(principal.sessionPolicies ?? [], request) === 'allow';
+  if (decision === 'allow') return true;
+  if (decision !== 'limited') return false;
+  const { sessionPolicies, boundary } = principal;
+  return (!sessionPolicies || evaluatePolicies(sessionPolicies, request) === 'allow') && (!boundary || evaluatePolicies([boundary], request) === 'allow');
 }
 
 /** Whether the request may proceed, and whether only an access control list lets it. */

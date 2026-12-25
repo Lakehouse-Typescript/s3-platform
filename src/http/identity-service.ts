@@ -27,6 +27,11 @@ const documentPattern = /^[\t\n\r\u0020-\u00ff]{1,131072}$/u;
 const providerArnPattern = /^arn:aws:iam::[\w-]{1,64}:oidc-provider\/[\u0021-\u007e]{1,255}$/u;
 const clientPattern = /^[^\p{Cc}]{1,255}$/u;
 const textPattern = /^[\t\n\r\u0020-\u007e\u00a1-\u00ff]{0,1000}$/u;
+/** Actions that tell policies the permissions boundary that they set, or that the user or role has, as iam:PermissionsBoundary. */
+const boundaryActions = new Set([
+  'CreateUser', 'CreateRole', 'PutUserPermissionsBoundary', 'PutRolePermissionsBoundary', 'DeleteUserPermissionsBoundary', 'DeleteRolePermissionsBoundary',
+  'AttachUserPolicy', 'DetachUserPolicy', 'PutUserPolicy', 'DeleteUserPolicy', 'AttachRolePolicy', 'DetachRolePolicy', 'PutRolePolicy', 'DeleteRolePolicy',
+].map((name) => 'iam:' + name));
 /** How long policies may be, without white space. */
 const policySizes = { user: 2048, group: 5120, role: 10_240, policy: 6144, trust: 2048 } as const;
 
@@ -47,6 +52,7 @@ class IdentityRequest {
     const conditions: Record<string, string | string[] | undefined> = {
       'aws:resourceaccount': this.identities.id, 'iam:policyarn': this.parameters.text('PolicyArn', policyArnPattern),
     };
+    if (boundaryActions.has(action)) conditions['iam:permissionsboundary'] = this.parameters.text('PermissionsBoundary', policyArnPattern) ?? this.identities.boundaryOf(resource);
     for (const [key, value] of Object.entries(this.identities.tagsOf(resource))) conditions['aws:resourcetag/' + key] = conditions['iam:resourcetag/' + key] = value;
     const requested = this.parameters.tags();
     for (const [key, value] of requested) conditions['aws:requesttag/' + key] = value;
@@ -65,6 +71,15 @@ class IdentityRequest {
   policyArn(): string { return this.parameters.required('PolicyArn', policyArnPattern); }
   /** A policy of this account, which can be changed. */
   policy(): PolicyRecord { return this.identities.findPolicy(this.policyArn()) ?? unknownPolicy(this.policyArn()); }
+
+  /** The managed policy that a call sets as a permissions boundary, if any. */
+  boundary(required: true): string;
+  boundary(required?: false): string | undefined;
+  boundary(required = false): string | undefined {
+    const arn = required ? this.parameters.required('PermissionsBoundary', policyArnPattern) : this.parameters.text('PermissionsBoundary', policyArnPattern);
+    if (arn !== undefined && this.identities.managedDocument(arn) === undefined) unknownPolicy(arn);
+    return arn;
+  }
 
   /** The name that a call is about, which is the caller's own if it names nobody. Undefined for the root of the account. */
   userName(): string | undefined {
@@ -152,6 +167,9 @@ const userXml = (identities: AccountIdentities, user: UserRecord) => xmlElement(
   xmlElement('UserId', user.id) + xmlElement('Arn', identities.arn('user', user)) + xmlElement('CreateDate', date(user.createdAt));
 const groupXml = (identities: AccountIdentities, group: GroupRecord) => xmlElement('Path', group.path) + xmlElement('GroupName', group.name) +
   xmlElement('GroupId', group.id) + xmlElement('Arn', identities.arn('group', group)) + xmlElement('CreateDate', date(group.createdAt));
+/** Answers of GetUser and GetRole have it, those of lists do not. */
+const boundaryXml = (arn: string | undefined) => arn === undefined ? ''
+  : xmlWrap('PermissionsBoundary', xmlElement('PermissionsBoundaryType', 'PermissionsBoundaryPolicy') + xmlElement('PermissionsBoundaryArn', arn));
 const roleXml = (identities: AccountIdentities, role: RoleRecord) => xmlElement('Path', role.path) + xmlElement('RoleName', role.name) +
   xmlElement('RoleId', role.id) + xmlElement('Arn', identities.arn('role', role)) + xmlElement('CreateDate', date(role.createdAt)) +
   encodedDocument('AssumeRolePolicyDocument', role.trust) + xmlOptional('Description', role.description) + xmlElement('MaxSessionDuration', role.maximumSeconds);
@@ -160,10 +178,12 @@ const roleXml = (identities: AccountIdentities, role: RoleRecord) => xmlElement(
 function describePolicies(identities: AccountIdentities) {
   const attachments = new Map<string, number>();
   for (const { attached } of identities.holders()) for (const arn of attached) attachments.set(arn, (attachments.get(arn) ?? 0) + 1);
+  const boundaries = new Map<string, number>();
+  for (const { boundary } of [...identities.users, ...identities.roles]) if (boundary !== undefined) boundaries.set(boundary, (boundaries.get(boundary) ?? 0) + 1);
   const describe = (name: string, id: string, arn: string, path: string, current: string, createdAt: number, updatedAt: number) => ({
     name, path, arn, attached: attachments.get(arn) ?? 0,
     xml: xmlElement('PolicyName', name) + xmlElement('PolicyId', id) + xmlElement('Arn', arn) + xmlElement('Path', path) + xmlElement('DefaultVersionId', current) +
-      xmlElement('AttachmentCount', attachments.get(arn) ?? 0) + xmlElement('PermissionsBoundaryUsageCount', 0) + xmlElement('IsAttachable', true) +
+      xmlElement('AttachmentCount', attachments.get(arn) ?? 0) + xmlElement('PermissionsBoundaryUsageCount', boundaries.get(arn) ?? 0) + xmlElement('IsAttachable', true) +
       xmlElement('CreateDate', date(createdAt)) + xmlElement('UpdateDate', date(updatedAt)),
   });
   return {
@@ -228,12 +248,13 @@ function rename(request: IdentityRequest, kind: 'user' | 'group', record: UserRe
 
 const users: Actions = {
   CreateUser: {
-    parameters: ['UserName', 'Path', tagList], on: created('user'), changes: true,
+    parameters: ['UserName', 'Path', 'PermissionsBoundary', tagList], on: created('user'), changes: true,
     run: (request) => {
       const { identities } = request;
       request.assertFree('user', request.name('user'));
-      const user = identities.users.add({ ...newRecord(request, 'user'), tags: request.tags(), keys: [], policies: [], attached: [] });
-      return xmlWrap('User', userXml(identities, user) + optionalTags(user.tags));
+      const boundary = request.boundary();
+      const user = identities.users.add({ ...newRecord(request, 'user'), tags: request.tags(), keys: [], policies: [], attached: [], ...(boundary ? { boundary } : {}) });
+      return xmlWrap('User', userXml(identities, user) + boundaryXml(user.boundary) + optionalTags(user.tags));
     },
   },
   GetUser: {
@@ -242,7 +263,7 @@ const users: Actions = {
       const { identities, principal } = request;
       const name = request.userName();
       const user = name === undefined ? undefined : identities.users.find(name);
-      if (user) return xmlWrap('User', userXml(identities, user) + optionalTags(user.tags));
+      if (user) return xmlWrap('User', userXml(identities, user) + boundaryXml(user.boundary) + optionalTags(user.tags));
       // The root, and users from the configuration, can see themselves.
       if (name !== undefined && (principal.type !== 'user' || principal.name !== name)) identities.users.get(name);
       return xmlWrap('User', (name === undefined ? '' : xmlElement('Path', '/') + xmlElement('UserName', name)) + xmlElement('UserId', principal.userId) +
@@ -257,6 +278,11 @@ const users: Actions = {
     },
   },
   UpdateUser: { parameters: ['UserName', 'NewUserName', 'NewPath'], on: existing('user'), changes: true, run: (request) => { rename(request, 'user', request.user()); return undefined; } },
+  PutUserPermissionsBoundary: {
+    parameters: ['UserName', 'PermissionsBoundary'], on: existing('user'), changes: true,
+    run: (request) => { request.user().boundary = request.boundary(true); return undefined; },
+  },
+  DeleteUserPermissionsBoundary: { parameters: ['UserName'], on: existing('user'), changes: true, run: (request) => { delete request.user().boundary; return undefined; } },
   DeleteUser: {
     parameters: ['UserName'], on: existing('user'), changes: true,
     run: (request) => {
@@ -389,22 +415,28 @@ const sessionLength = (parameters: Parameters, standard: number) => parameters.i
 
 const roles: Actions = {
   CreateRole: {
-    parameters: ['RoleName', 'Path', 'AssumeRolePolicyDocument', 'Description', 'MaxSessionDuration', tagList], on: created('role'), changes: true,
+    parameters: ['RoleName', 'Path', 'AssumeRolePolicyDocument', 'Description', 'MaxSessionDuration', 'PermissionsBoundary', tagList], on: created('role'), changes: true,
     run: (request) => {
       const { identities, parameters } = request;
       request.assertFree('role', request.name('role'));
       const description = parameters.text('Description', textPattern);
+      const boundary = request.boundary();
       const role = identities.roles.add({
         ...newRecord(request, 'role'), trust: request.document('AssumeRolePolicyDocument', 'trust'), ...(description ? { description } : {}),
-        maximumSeconds: sessionLength(parameters, 3600), tags: request.tags(), policies: [], attached: [],
+        maximumSeconds: sessionLength(parameters, 3600), tags: request.tags(), policies: [], attached: [], ...(boundary ? { boundary } : {}),
       });
-      return xmlWrap('Role', roleXml(identities, role) + optionalTags(role.tags));
+      return xmlWrap('Role', roleXml(identities, role) + boundaryXml(role.boundary) + optionalTags(role.tags));
     },
   },
   GetRole: {
     parameters: ['RoleName'], on: existing('role'),
-    run: (request) => { const role = request.role(); return xmlWrap('Role', roleXml(request.identities, role) + optionalTags(role.tags)); },
+    run: (request) => { const role = request.role(); return xmlWrap('Role', roleXml(request.identities, role) + boundaryXml(role.boundary) + optionalTags(role.tags)); },
   },
+  PutRolePermissionsBoundary: {
+    parameters: ['RoleName', 'PermissionsBoundary'], on: existing('role'), changes: true,
+    run: (request) => { request.role().boundary = request.boundary(true); return undefined; },
+  },
+  DeleteRolePermissionsBoundary: { parameters: ['RoleName'], on: existing('role'), changes: true, run: (request) => { delete request.role().boundary; return undefined; } },
   ListRoles: {
     parameters: ['PathPrefix', ...paging], on: listed('role'),
     run: (request) => {
@@ -609,6 +641,9 @@ const policies: Actions = {
     run: (request) => {
       const policy = request.policy();
       if (request.identities.holders().some(({ attached }) => attached.includes(request.policyArn()))) conflict('must detach the policy from all users, groups and roles first.');
+      if ([...request.identities.users, ...request.identities.roles].some(({ boundary }) => boundary === request.policyArn())) {
+        conflict('must remove the policy as the permissions boundary of all users and roles first.');
+      }
       if (policy.versions.length > 1) conflict('must delete all versions but the default one first.');
       request.identities.policies.delete(policy);
       return undefined;
@@ -658,15 +693,19 @@ const policies: Actions = {
     },
   },
   ListEntitiesForPolicy: {
-    parameters: ['PolicyArn', 'EntityFilter', 'PathPrefix', ...paging], on: onPolicy,
+    parameters: ['PolicyArn', 'EntityFilter', 'PathPrefix', 'PolicyUsageFilter', ...paging], on: onPolicy,
     run: (request) => {
       const { identities, parameters } = request;
       readablePolicy(request);
       const filter = parameters.text('EntityFilter', /^(?:User|Role|Group|LocalManagedPolicy|AWSManagedPolicy)$/u);
+      const usage = parameters.text('PolicyUsageFilter', /^(?:PermissionsPolicy|PermissionsBoundary)$/u);
       const prefix = parameters.text('PathPrefix', prefixPattern) ?? '/';
+      const arn = request.policyArn();
       const holders = ([['Group', identities.groups], ['Role', identities.roles], ['User', identities.users]] as const).flatMap(([title, records]) =>
         filter === undefined || filter === title ? [...records].map((record) => ({ title, record })) : []);
-      const { shown, rest } = request.page(holders.filter(({ record }) => record.path.startsWith(prefix) && record.attached.includes(request.policyArn())),
+      const uses = (record: PolicyHolder & { boundary?: string }) =>
+        usage !== 'PermissionsBoundary' && record.attached.includes(arn) || usage !== 'PermissionsPolicy' && record.boundary === arn;
+      const { shown, rest } = request.page(holders.filter(({ record }) => record.path.startsWith(prefix) && uses(record)),
         ({ title, record }) => title + ' ' + record.name.toLowerCase());
       return (['Group', 'User', 'Role'] as const).map((title) => members(`Policy${title}s`, shown.filter((item) => item.title === title)
         .map(({ record }) => xmlElement(title + 'Name', record.name) + xmlElement(title + 'Id', record.id)))).join('') + rest;

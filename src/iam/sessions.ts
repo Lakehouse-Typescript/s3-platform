@@ -12,6 +12,8 @@ export interface Role {
   readonly id: string;
   readonly name: string;
   readonly policies: readonly Policy[];
+  /** Limits what the policies give to its sessions. */
+  readonly boundary?: Policy;
   /** Who may assume the role. */
   readonly trust: Policy;
   readonly maximumSeconds: number;
@@ -179,7 +181,7 @@ export class SessionIssuer {
       return {
         type: 'session', account, name, issuedAt, creatorArn: parent!.arn, arn: `arn:aws:sts::${account.id}:federated-user/${name}`, userId: `${account.id}:${name}`, tags: mergeTags(parent!.tags ?? {}, tags),
         // Without a policy, a federated user starts with no permissions.
-        policies: parent!.type === 'root' ? [everything] : parent!.policies, sessionPolicies: sessionPolicies ?? [],
+        policies: parent!.type === 'root' ? [everything] : parent!.policies, sessionPolicies: sessionPolicies ?? [], ...(parent!.boundary ? { boundary: parent!.boundary } : {}),
       };
     }
     const role = this.role(session.role);
@@ -188,6 +190,7 @@ export class SessionIssuer {
       type: 'session', account: role.account, name, issuedAt, arn: `arn:aws:sts::${role.account.id}:assumed-role/${role.name}/${name}`, roleArn: role.arn,
       userId: `${role.id}:${name}`, policies: role.policies, tags: mergeTags(role.tags ?? {}, tags),
       transitiveTags: Object.fromEntries(Object.entries(tags).filter(([key]) => session.transitive?.includes(key))), ...(sessionPolicies ? { sessionPolicies } : {}),
+      ...(role.boundary ? { boundary: role.boundary } : {}),
     };
   }
 }

@@ -17,7 +17,7 @@ Clusters
 
 API
 
-- Replication of buckets to other servers, and the IAM API with users, groups, roles and policies.
+- Replication of buckets to other servers, and the IAM API with users, groups, roles, policies and permissions boundaries.
 - Temporary credentials (STS), also for tokens of identity providers.
 - S3 Select for CSV, JSON and Parquet.
 - Inventories, request metrics, access logs and access by the tags of buckets.
@@ -27,7 +27,7 @@ API
 Security
 
 - Fixes from independent reviews of access control, the cluster and the other files.
-- `npm run test:fuzz` sends broken requests and random policies, and checks that a statement that denies never lets anybody in.
+- `npm run test:fuzz` sends broken requests and random policies, and checks that a statement that denies or a permissions boundary never lets anybody in.
 
 ## 0.1.0
 

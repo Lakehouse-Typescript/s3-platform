@@ -35,6 +35,8 @@ export interface Principal {
   readonly policies: readonly Policy[];
   /** Limits a session to what these policies allow as well. */
   readonly sessionPolicies?: readonly Policy[];
+  /** The permissions boundary of the user or role: its own policies give no more than this allows. */
+  readonly boundary?: Policy;
   readonly tags?: Readonly<Record<string, string>>;
   /** When the temporary credentials were given out, in milliseconds since the epoch. Missing for permanent ones. */
   readonly issuedAt?: number;

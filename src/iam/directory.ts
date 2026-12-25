@@ -60,7 +60,7 @@ class Snapshot {
     if (!account || !user) return account && rootPrincipal(account);
     return {
       type: 'user', account, name: user.name, arn: identities.arn('user', user), userId: user.id, tags: user.tags,
-      policies: this.parse(identities.documentsOf(user, identities.groupsOf(user))),
+      policies: this.parse(identities.documentsOf(user, identities.groupsOf(user))), ...this.boundary(identities, user.boundary),
     };
   }
 
@@ -74,8 +74,15 @@ class Snapshot {
   private describeRole(account: Account, identities: AccountIdentities, role: RoleRecord, arn: string): Role {
     return {
       arn, account, id: role.id, name: role.name, maximumSeconds: role.maximumSeconds, trust: parsePolicy(role.trust, { kind: 'trust', stored: true }), tags: role.tags,
-      policies: this.parse(identities.documentsOf(role)),
+      policies: this.parse(identities.documentsOf(role)), ...this.boundary(identities, role.boundary),
     };
+  }
+
+  /** A boundary whose policy is gone allows nothing. */
+  private boundary(identities: AccountIdentities, arn: string | undefined): { boundary?: Policy } {
+    if (arn === undefined) return {};
+    const document = identities.managedDocument(arn);
+    return { boundary: document === undefined ? { document: {}, statements: [] } : this.parse([document])[0]! };
   }
 
   private parse(documents: readonly string[]): Policy[] {

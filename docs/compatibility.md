@@ -17,7 +17,7 @@ What the server supports, how that was checked, and where it knowingly differs f
 | Object Lock | Governance, compliance, legal hold, bucket defaults | Event holds |
 | Encryption | SSE-S3, SSE-KMS with local keys, SSE-C, bucket defaults | Two layers for `aws:kms:dsse`. It is accepted, but data is encrypted once |
 | Access | Signature V4 and V2, presigned URLs, bucket and IAM policies, ACLs, ownership controls, public access block, several accounts | |
-| IAM API | Users, groups, roles, access keys, inline and managed policies with versions, tags, paths, paging. Five policies of AWS: `AdministratorAccess`, `AmazonS3FullAccess`, `AmazonS3ReadOnlyAccess`, `IAMFullAccess`, `IAMReadOnlyAccess`. OpenID Connect providers | Permission boundaries, passwords, MFA, instance profiles, SAML, when a key was last used. Calls that ask for them are refused |
+| IAM API | Users, groups, roles, access keys, inline and managed policies with versions, tags, paths, paging. Permissions boundaries, with `iam:PermissionsBoundary` in conditions. Five policies of AWS: `AdministratorAccess`, `AmazonS3FullAccess`, `AmazonS3ReadOnlyAccess`, `IAMFullAccess`, `IAMReadOnlyAccess`. OpenID Connect providers | Passwords, MFA, instance profiles, SAML, when a key was last used. Calls that ask for them are refused |
 | Temporary credentials | AssumeRole, AssumeRoleWithWebIdentity, GetSessionToken, GetFederationToken, GetCallerIdentity, trust policies, session policies, external IDs, session tags | SAML, MFA, source identities, managed policies as session policies. Requests that ask for them are refused |
 | Lifecycle | Expiration, transitions between storage classes, noncurrent versions, abandoned uploads, restore | |
 | Replication | Rules with prefixes, tags and priorities, delete markers, existing objects, changes to replicas, SSE-S3 and SSE-KMS, storage class and key of the replicas | Replication Time Control, change of the owner. It is accepted, but the owner of the destination bucket always owns the replicas |
@@ -71,7 +71,7 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 | AWS SDK for JavaScript v3 | The test suite of this repository |
 | rclone, s5cmd, s3cmd 2.4 | Copy, sync, check, server side copy, purge |
 | MinIO `mc`, minio-py | Mirror, versions, undo, retention, legal hold, lifecycle, tags, compose |
-| Terraform with the AWS provider 6.75 | Creates 38 resources of S3 and IAM, finds nothing to change in a second plan, and removes them again |
+| Terraform with the AWS provider 6.75 | Creates 38 resources of S3 and IAM, finds nothing to change in a second plan, and removes them again. Sets, changes and removes permissions boundaries of users and roles without a difference in the next plan |
 | Keycloak 26.4 with the AWS CLI | Signs in with ID and access tokens, tags from the token, and new signing keys while the server runs |
 | Credentials per table of iceberg-typescript | Assumes a role with a policy for one table, then reads and writes with it |
 | Delta Lake (delta-rs 1.7) | 40 concurrent commits with conditional writes, compaction |
@@ -87,10 +87,10 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 - every setting of buckets and objects, with its XML or JSON changed in values, elements, characters and entities
 - object and bucket requests with odd headers and query parameters
 - random SQL for S3 Select, over CSV and JSON
-- calls of IAM and STS with random parameters and policies, and requests with the keys and sessions that come out of them
+- calls of IAM and STS with random parameters, policies and permissions boundaries, and requests with the keys and sessions that come out of them
 - tokens of an identity provider with random claims, and tokens that are expired, not valid yet, from another issuer, for another audience, unsigned, signed with the public key as a secret or changed after signing
 
-None of them may end in a 5xx, an error that the server reports, or no answer within ten seconds. None of the bad tokens may get a session. A second part changes random policies of a user and a bucket and compares the answers before and after. A statement that denies never lets in a request that was refused. One that allows never refuses a request that was let in. A user who is denied everything gets nothing. Nobody without a signature gets in unless a statement of the bucket allows everybody.
+None of them may end in a 5xx, an error that the server reports, or no answer within ten seconds. None of the bad tokens may get a session. A second part changes random policies of a user and a bucket and compares the answers before and after. A statement that denies never lets in a request that was refused. One that allows never refuses a request that was let in. A user who is denied everything gets nothing. A permissions boundary never lets in a request that was refused, one that allows everything changes nothing, and one that denies everything leaves nothing. Nobody without a signature gets in unless a statement of the bucket allows everybody.
 
 `npm test` sends about 2,000 of these requests, and `npm run test:fuzz` about 100,000. Four runs of that with other seeds sent more than 400,000 without a failure.
 

@@ -76,6 +76,7 @@ These were run against the server over HTTP and over HTTPS, with transfers in bo
 | Credentials per table of iceberg-typescript | Assumes a role with a policy for one table, then reads and writes with it |
 | Delta Lake (delta-rs 1.7) | 40 concurrent commits with conditional writes, compaction |
 | PyIceberg 0.12, PyArrow 27, DuckDB 2.0, obstore 0.12, s3fs | Tables and partitioned Parquet, conditional writes, ranges |
+| Spark 4.3 with Hadoop S3A 3.4 | 2 million rows with the default committer and 700,000 with the magic committer, which leaves no `__magic` objects or open uploads, partitions, overwrite and append, a file of 170 MB in parts of 5 MB read back in ranges, renames and deletions of directories, CSV, listings v1 and v2, a versioned bucket where an old reader keeps its version |
 
 - `s3cmd cp` and `s3cmd modify` set an ACL after each copy. Buckets with default settings refuse that, like at AWS. Use `--acl-private`.
 - rclone with `provider = AWS` cannot upload over plain HTTP, because its SDK needs HTTPS for streams. `provider = Other` works with both.

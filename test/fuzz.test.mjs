@@ -521,6 +521,11 @@ test('a statement that denies never grants, a permissions boundary never adds, a
       ...random() < 0.6 ? some(2, () => statement()) : [],
     ] });
     const statements = (text) => text ? [JSON.parse(text).Statement].flat() : [];
+    /** The policy with one more statement. Its version stays, since variables are only text in the older one. */
+    const adding = (text, statement) => {
+      const { Version } = text ? JSON.parse(text) : { Version: '2012-10-17' };
+      return JSON.stringify({ ...Version === undefined ? {} : { Version }, Statement: [...statements(text), statement] });
+    };
     const compared = { deny: 0, allow: 0, all: 0, boundary: 0, open: 0, closed: 0 };
     let [grants, boundaries] = [0, 0];
     for (let round = 0; round < 150 * rounds; round++) {
@@ -566,12 +571,12 @@ test('a statement that denies never grants, a permissions boundary never adds, a
       const added = kind === 'all' ? { Effect: 'Deny', Action: '*', Resource: '*' } : statement({ effect: kind === 'deny' ? 'Deny' : 'Allow', principal: true });
       const inBucket = kind !== 'all' && random() < 0.4;
       if (inBucket) {
-        const changed = JSON.stringify({ Version: '2012-10-17', Statement: [...statements(bucket), added] });
+        const changed = adding(bucket, added);
         if ((await check(s3, 'PUT', `/${Bucket}?policy`, { body: changed })).status !== 204) continue;
         bucket = changed;
       } else {
         const { Principal, NotPrincipal, ...withoutPrincipal } = added;
-        const changed = JSON.stringify({ Version: '2012-10-17', Statement: [...statements(user), withoutPrincipal] });
+        const changed = adding(user, withoutPrincipal);
         if ((await iam('PutUserPolicy', { UserName: 'fuzz', PolicyName: 'own', PolicyDocument: changed })).status !== 200) continue;
       }
       for (const [index, request] of tried.entries()) {

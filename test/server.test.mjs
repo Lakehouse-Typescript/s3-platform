@@ -208,15 +208,18 @@ test('an upload that breaks off leaves nothing behind', async () => {
   await eventually(async () => assert.deepEqual((await s3.store.verify()).orphans, []));
 });
 
-test('a download that breaks off is no error', async () => {
-  const Bucket = await s3.bucket();
-  await s3.raw('PUT', `/${Bucket}/big`, { body: Buffer.alloc(2 * mib) });
-  const socket = connect(s3.port, '127.0.0.1');
+test('a download that breaks off is no error', async (t) => {
+  const own = await startServer();
+  t.after(async () => { await own.stop(); assert.deepEqual(own.errors, []); });
+  const Bucket = await own.bucket();
+  // More than the buffers of a connection can hold at both ends together, so that the server cannot have sent it all.
+  await own.raw('PUT', `/${Bucket}/big`, { body: Buffer.alloc(48 * mib) });
+  const socket = connect(own.port, '127.0.0.1');
   socket.on('error', () => {});
-  socket.write(Array(8).fill(signedHead('GET', `/${Bucket}/big`) + '\r\n').join(''));
+  socket.write(Array(2).fill(signedHead('GET', `/${Bucket}/big`) + '\r\n').join(''));
   await once(socket, 'data');
   socket.destroy();
-  await eventually(() => assert.equal(s3.records.findLast(({ key }) => key === 'big').completed, false));
+  await eventually(() => assert.ok(own.records.some(({ method, key, completed }) => method === 'GET' && key === 'big' && !completed)));
 });
 
 test('refuses what is not HTTP', async () => {

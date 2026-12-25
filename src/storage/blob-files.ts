@@ -424,7 +424,7 @@ export interface BlockCheck {
   /** The CRCs that are known already, beginning with the first block that the read touches. */
   readonly loaded: { readonly first: number; readonly crcs: Uint8Array };
   /** Looks up the CRCs of the blocks first to last, four bytes each, when the read gets beyond those that are loaded. */
-  readonly more: (first: number, last: number) => Uint8Array;
+  readonly more: (first: number, last: number) => Uint8Array | Promise<Uint8Array>;
   readonly name: string;
   /** Reads a piece from somewhere else that passes the test, when the one here is damaged, or could not be read if damaged is false. */
   readonly again?: (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>, damaged: boolean) => Promise<Uint8Array | undefined>;
@@ -456,16 +456,16 @@ export async function* readPlain(source: BlobSource, start: number, end: number,
   let position = from;
   let window = check?.loaded;
   /** The CRCs of the piece that begins at position, looked up in windows of many blocks. */
-  const crcsOf = (length: number) => {
+  const crcsOf = async (length: number) => {
     const first = position / blockBytes;
     const last = Math.ceil((position + length) / blockBytes) - 1;
     if (last >= window!.first + window!.crcs.byteLength / 4) {
       const until = Math.min(Math.ceil(to / blockBytes), first + crcWindowBlocks) - 1;
-      window = { first, crcs: check!.more(first, until) };
+      window = { first, crcs: await check!.more(first, until) };
     }
     return window!;
   };
-  const valid = (length: number) => async (piece: Uint8Array) => piece.byteLength === length && damagedBlock(await blockCrcs(piece, blockBytes), crcsOf(length), position) === undefined;
+  const valid = (length: number) => async (piece: Uint8Array) => piece.byteLength === length && damagedBlock(await blockCrcs(piece, blockBytes), await crcsOf(length), position) === undefined;
   const here = readAhead(source, pieces());
   // After a file here could not be read, such as one that is too short, the rest comes from another node.
   let failure: { error: unknown } | undefined;
@@ -487,7 +487,7 @@ export async function* readPlain(source: BlobSource, start: number, end: number,
         data = await check!.again!(position, length, valid(length), false);
         if (!data) throw failure!.error;
       } else if (check) {
-        const block = damagedBlock(await blockCrcs(data, blockBytes), crcsOf(data.byteLength), position);
+        const block = damagedBlock(await blockCrcs(data, blockBytes), await crcsOf(data.byteLength), position);
         if (block !== undefined) {
           const other = await check.again?.(position, data.byteLength, valid(data.byteLength), true);
           if (!other) throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32${check.again ? ' on any node' : ''}`);

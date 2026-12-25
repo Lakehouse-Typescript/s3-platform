@@ -13,6 +13,7 @@ import type { ChecksumAlgorithm } from '../protocol/checksums.js';
 import { byteRange, deleteConditions, quoteEtag, readConditions, writeConditions, type ByteRange } from '../protocol/conditions.js';
 import { S3Error } from '../protocol/errors.js';
 import { metadataHeaders } from '../protocol/object-headers.js';
+import { snapshotParts } from '../storage/parts.js';
 import { replicationStatus } from '../storage/replication.js';
 import type { BucketInfo, ObjectPart, ObjectVersion, OpenObject } from '../storage/types.js';
 
@@ -65,7 +66,7 @@ function currentCopy(info: ObjectVersion, condition: string | undefined): boolea
   return Date.parse(condition) === Math.floor(info.lastModified / 1000) * 1000;
 }
 
-async function select(context: RequestContext, bucket: BucketInfo, info: ObjectVersion): Promise<Selection> {
+function select(context: RequestContext, info: ObjectVersion): Selection {
   const number = context.query('partNumber');
   const rangeHeader = currentCopy(info, context.header('if-range')) ? context.header('range') : undefined;
   if (number === undefined) {
@@ -78,7 +79,7 @@ async function select(context: RequestContext, bucket: BucketInfo, info: ObjectV
       details: { ArgumentName: 'partNumber', ArgumentValue: number },
     });
   }
-  const parts = info.partCount === undefined ? [] : await context.store.objectParts({ bucket: bucket.name, key: info.key, versionId: info.versionId });
+  const parts = snapshotParts(info);
   const unsatisfiable = () => new S3Error('InvalidPartNumber', 'The requested partnumber is not satisfiable', {
     details: { PartNumberRequested: Number(number), ActualPartCount: Math.max(1, parts.length) },
   });
@@ -109,7 +110,7 @@ export async function readObject(context: RequestContext): Promise<void> {
       details: { ArgumentName: 'x-amz-server-side-encryption', ArgumentValue: context.option('x-amz-server-side-encryption')! },
     });
   }
-  const target = { bucket, key, versionId, actions: ['s3:GetObject', 's3:GetObjectVersion'] as const };
+  const target = { bucket, key, versionId, includeParts: context.query('partNumber') !== undefined, actions: ['s3:GetObject', 's3:GetObjectVersion'] as const };
   let opened: OpenObject | undefined;
   let info: ObjectVersion;
   if (context.method === 'HEAD') info = await findObject(context, target);
@@ -121,7 +122,7 @@ export async function readObject(context: RequestContext): Promise<void> {
       return;
     }
     if (opened) assertNotArchived(info);
-    const selection = await select(context, bucket, info);
+    const selection = select(context, info);
     const { range = { start: 0, end: info.size }, partCount } = selection;
     const headers = {
       ...await objectHeaders(context, bucket, info), ...selectedChecksums(context, info, selection), ...changed,

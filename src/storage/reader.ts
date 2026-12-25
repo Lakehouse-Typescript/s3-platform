@@ -8,7 +8,7 @@ import { crcRowBlocks, identitiesDocument, metadataFile } from './schema.js';
 import type { Checksums } from '../protocol/checksums.js';
 import type {
   BucketInfo, BucketUsage, ListEntry, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
-  ObjectAddress, ObjectVersion, PartInfo, UploadAddress,
+  ObjectAddress, ObjectRead, ObjectVersion, PartInfo, UploadAddress,
 } from './types.js';
 
 export interface LocatedObject {
@@ -152,8 +152,16 @@ export class MetadataReader {
     return { objects: Number(row?.objects ?? 0), bytes: Number(row?.bytes ?? 0) };
   }
 
-  object(address: ObjectAddress): LocatedObject {
-    return address.versionId === undefined ? this.locate(address) : this.snapshot(() => this.locate(address));
+  object(address: ObjectRead): LocatedObject {
+    if (!address.includeParts) return address.versionId === undefined ? this.locate(address) : this.snapshot(() => this.locate(address));
+    // A null version can be overwritten between statements, even with an explicit version ID.
+    return this.snapshot(() => {
+      const located = this.locate(address);
+      if (!located.blob?.startsWith('u:')) return located;
+      const parts = this.segments(located.blob.slice(2)).map(({ number, size, start, etag, checksums }) =>
+        ({ partNumber: number, size, offset: start, etag, ...(checksums ? { checksums } : {}) }));
+      return { ...located, info: { ...located.info, parts } };
+    });
   }
 
   private locate({ bucket, key, versionId }: ObjectAddress): LocatedObject {

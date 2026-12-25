@@ -72,6 +72,17 @@ test('stores small objects in the database and large ones in files', async () =>
   await assert.rejects(store.getBucket(name), { code: 'NoSuchBucket' });
 });
 
+test('closing any reader is idempotent and prevents new reads', async () => {
+  const name = await bucket();
+  for (const size of [0, 100, 900_000]) {
+    await put(name, 'k', Buffer.alloc(size));
+    const opened = await store.openObject({ bucket: name, key: 'k' });
+    await Promise.all([opened.close(), opened.close()]);
+    assert.throws(() => opened.read(), /closed/u);
+    assert.throws(() => opened.read({ start: 0, end: 0 }), /closed/u);
+  }
+});
+
 test('an open reader keeps its snapshot while the object is replaced and deleted', async () => {
   const name = await bucket();
   const first = randomBytes(900_000);

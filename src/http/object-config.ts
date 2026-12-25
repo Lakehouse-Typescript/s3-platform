@@ -13,14 +13,15 @@ import { S3Error } from '../protocol/errors.js';
 import { xmlElement, xmlWrap } from '../protocol/xml.js';
 import { parseDocument } from '../protocol/xml-documents.js';
 import { childElement, childElements, childInteger, childText, type XmlNode } from '../protocol/xml-input.js';
+import { snapshotParts } from '../storage/parts.js';
 import type { BucketInfo, ObjectVersion, Retention } from '../storage/types.js';
 
 interface Found { readonly bucket: BucketInfo; readonly key: string; readonly versionId: string | undefined; readonly info: ObjectVersion }
 
-async function find(context: RequestContext, action: ObjectAction, versionAction: ObjectAction = action): Promise<Found> {
+async function find(context: RequestContext, action: ObjectAction, versionAction: ObjectAction = action, includeParts = false): Promise<Found> {
   const bucket = await context.bucket();
   const versionId = requestedVersion(context);
-  const info = await findObject(context, { bucket, key: context.key!, versionId, actions: [action, versionAction] });
+  const info = await findObject(context, { bucket, key: context.key!, versionId, includeParts, actions: [action, versionAction] });
   return { bucket, key: context.key!, versionId, info };
 }
 
@@ -160,7 +161,7 @@ export async function getObjectAttributes(context: RequestContext): Promise<void
   const requested = (context.headers.all('x-amz-object-attributes') ?? []).join(',').split(',').map((name) => name.trim()).filter(Boolean);
   if (!requested.length) throw new S3Error('InvalidArgument', 'The x-amz-object-attributes header specifying the attributes to be retrieved is either missing or empty');
   if (requested.some((name) => !attributeNames.has(name))) throw new S3Error('InvalidArgument', 'Invalid attribute name specified.');
-  const found = await find(context, 's3:GetObject', 's3:GetObjectVersion');
+  const found = await find(context, 's3:GetObject', 's3:GetObjectVersion', requested.includes('ObjectParts'));
   const { bucket, info, versionId } = found;
   await context.authorize({ action: versionId === undefined ? 's3:GetObjectAttributes' : 's3:GetObjectVersionAttributes', bucket, key: info.key, versionId, object: info });
   await assertReadable(context, info.encryption, bucket.name, info.key);
@@ -168,7 +169,7 @@ export async function getObjectAttributes(context: RequestContext): Promise<void
   let output = '';
   if (wants.has('ETag')) output += xmlElement('ETag', info.etag);
   if (wants.has('Checksum') && info.checksums) output += xmlWrap('Checksum', checksumXml(info));
-  if (wants.has('ObjectParts') && info.partCount !== undefined) output += await partsXml(context, found);
+  if (wants.has('ObjectParts') && info.partCount !== undefined) output += partsXml(context, found);
   if (wants.has('StorageClass')) output += xmlElement('StorageClass', info.storageClass);
   if (wants.has('ObjectSize')) output += xmlElement('ObjectSize', info.size);
   context.respondXml('GetObjectAttributesResponse', output, {
@@ -176,9 +177,9 @@ export async function getObjectAttributes(context: RequestContext): Promise<void
   });
 }
 
-async function partsXml(context: RequestContext, { bucket, info }: Found): Promise<string> {
+function partsXml(context: RequestContext, { info }: Found): string {
   const count = xmlElement('PartsCount', info.partCount!);
-  const parts = await context.store.objectParts({ bucket: bucket.name, key: info.key, versionId: info.versionId });
+  const parts = snapshotParts(info);
   // S3 lists the parts only where each has its own checksum to show.
   const algorithm = Object.keys(info.checksums ?? {})[0] as 'crc32' | undefined;
   if (info.checksumType !== 'COMPOSITE' && !context.headers.has('x-amz-max-parts') && !parts.some(({ checksums }) => checksums)) return xmlWrap('ObjectParts', count);

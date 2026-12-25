@@ -36,7 +36,7 @@ export interface ExistingVersions {
   readonly next?: ReplicationScan;
 }
 
-interface Commands {
+export interface Commands {
   createBucket: { args: CreateBucketInput; result: BucketInfo };
   updateBucket: { args: { bucket: string; change: BucketChange }; result: void };
   deleteBucket: { args: { bucket: string }; result: void };

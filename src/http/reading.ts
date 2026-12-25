@@ -14,6 +14,7 @@ export function requestedVersion(context: RequestContext): string | undefined {
 }
 
 interface ReadTarget {
+  readonly includeParts?: boolean;
   readonly bucket: BucketInfo;
   readonly key: string;
   readonly versionId?: string | undefined;
@@ -52,7 +53,7 @@ async function admit(context: RequestContext, target: ReadTarget, info: ObjectVe
 /** Looks an object up and checks that the caller may see it. */
 export async function findObject(context: RequestContext, target: ReadTarget): Promise<ObjectVersion> {
   let info: ObjectVersion;
-  try { info = await context.store.getObject({ bucket: target.bucket.name, key: target.key, versionId: target.versionId }); }
+  try { info = await context.store.getObject({ bucket: target.bucket.name, key: target.key, versionId: target.versionId, includeParts: target.includeParts ?? false }); }
   catch (error) { return refuseMissing(context, target, error); }
   await admit(context, target, info);
   return info;
@@ -60,7 +61,7 @@ export async function findObject(context: RequestContext, target: ReadTarget): P
 
 export async function openForReading(context: RequestContext, target: ReadTarget): Promise<OpenObject> {
   let opened: OpenObject;
-  try { opened = await context.store.openObject({ bucket: target.bucket.name, key: target.key, versionId: target.versionId }); }
+  try { opened = await context.store.openObject({ bucket: target.bucket.name, key: target.key, versionId: target.versionId, includeParts: target.includeParts ?? false }); }
   catch (error) { return refuseMissing(context, target, error); }
   try {
     await admit(context, target, opened.info);

@@ -176,7 +176,7 @@ export class ClusterNode implements FileCopies {
 
   private post(message: ClusterCommand): void { this.options.writer.post(message); }
   private command<K extends ClusterOperation>(cluster: K, args: ClusterArgs<K>): Promise<ClusterResult<K>> {
-    return this.options.writer.send({ cluster, args }) as Promise<ClusterResult<K>>;
+    return this.options.writer.command(cluster, args);
   }
 
   status(): Promise<ClusterStatus> { return this.command('status', undefined); }

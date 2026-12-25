@@ -4,7 +4,7 @@
 
 Storage
 
-- Every block of 64 KiB of a file has its CRC-32 in the database. Every read compares the blocks that it touches, for whole objects and for ranges, before it sends any byte of them. A range whose object is replaced or deleted during the read is not sent unchecked: it fails, and the client tries again. Reads look up the CRCs in windows, so that an object of terabytes does not need all of them in memory.
+- Every block of 64 KiB of a file has its CRC-32 in the database. Every read compares the blocks that it touches, for whole objects and for ranges, before it sends any byte of them. Open readers retain the original verified ranges across overwrites and deletions. Multipart reads, attributes and replication use part boundaries from the same generation as the object. Reads look up the CRCs in windows, so that an object of terabytes does not need all of them in memory.
 - A slow scrub compares all files with their CRCs, once a week by default, encrypted files as well (`--scrub-interval`, `--scrub-rate`). Each pass ends with the file that was the last one when it began, also after a restart, so that new uploads cannot keep it from its end.
 - Uploads are hashed in threads of their own, MD5 for several uploads at once.
 

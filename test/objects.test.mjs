@@ -399,6 +399,50 @@ test('refuses what it would otherwise do in a harmful way', async () => {
   assert.equal((await s3.raw('PUT', `/${Bucket}/other`, { headers: { 'x-amz-object-lock-event-hold': 'OFF' }, body: 'x' })).status, 200);
 });
 
+test('part requests use the generation selected before an unversioned overwrite', async () => {
+  const Bucket = await s3.bucket();
+  const first = Buffer.alloc(5 * mib, 7);
+  const tail = Buffer.from('tail');
+  for (const operation of ['HeadObject', 'GetObject', 'GetObjectAttributes']) {
+    const Key = operation;
+    const { UploadId } = await s3.run('CreateMultipartUpload', { Bucket, Key, ChecksumAlgorithm: 'SHA256' });
+    const Parts = [];
+    for (const [index, Body] of [first, tail].entries()) {
+      const PartNumber = index + 1;
+      const { ETag, ChecksumSHA256 } = await s3.run('UploadPart', { Bucket, Key, UploadId, PartNumber, Body, ChecksumAlgorithm: 'SHA256' });
+      Parts.push({ PartNumber, ETag, ChecksumSHA256 });
+    }
+    const completed = await s3.run('CompleteMultipartUpload', { Bucket, Key, UploadId, MultipartUpload: { Parts } });
+    // Place the replacement between the storage lookup and HTTP response construction.
+    const method = operation === 'GetObject' ? 'openObject' : 'getObject';
+    const original = s3.store[method];
+    let replaced = false;
+    s3.store[method] = async function (address) {
+      const snapshot = await original.call(this, address);
+      if (!replaced && address.key === Key) {
+        replaced = true;
+        await s3.put(Bucket, Key, 'new');
+      }
+      return snapshot;
+    };
+    try {
+      if (operation === 'GetObjectAttributes') {
+        const result = await s3.run(operation, { Bucket, Key, ObjectAttributes: ['ObjectSize', 'ObjectParts'] });
+        assert.equal(result.ObjectSize, first.length + tail.length);
+        assert.deepEqual(result.ObjectParts.Parts.map(part => part.Size), [first.length, tail.length]);
+      } else {
+        const result = await s3.run(operation, { Bucket, Key, PartNumber: 1 });
+        assert.equal(result.ETag, completed.ETag);
+        assert.equal(result.PartsCount, 2);
+        assert.equal(result.ContentLength, first.length);
+        if (result.Body) assert.ok(first.equals(await result.Body.transformToByteArray()));
+      }
+      assert.equal(replaced, true);
+    } finally { delete s3.store[method]; }
+    assert.equal((await s3.get(Bucket, Key)).bytes.toString(), 'new');
+  }
+});
+
 test('multipart uploads assemble, list and give up parts', async () => {
   const Bucket = await s3.bucket();
   const [first, second] = [randomBytes(5 * mib), randomBytes(1000)];

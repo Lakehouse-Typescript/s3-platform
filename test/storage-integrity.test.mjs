@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,6 +7,7 @@ import { after, before, test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { LocalKeyProvider } from '../dist/index.js';
 import { BlockCrcs, InlineSource, readPlain } from '../dist/storage/blob-files.js';
+import { readRange } from '../dist/storage/integrity.js';
 import { errorCode, startServer } from './support/server.mjs';
 
 const mib = 1024 ** 2;
@@ -106,21 +107,24 @@ test('checks the parts of an object, also when a range covers only some', async 
   }
 });
 
-test('data that is replaced or deleted while somebody reads it is checked all the same, or not sent', async () => {
+test('open readers keep verified ranges across replacement and deletion', async () => {
   const Bucket = await s3.bucket();
   const collect = async (data) => { const chunks = []; for await (const chunk of data) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks); };
-  const replaced = (error) => error.code === 'InternalError' && /replaced or deleted while it was read/u.test(error.message);
   const body = randomBytes(1_300_000);
   for (const damaged of [false, true]) {
     const [file] = await created(() => s3.put(Bucket, 'one', body));
     if (damaged) await flip(file, 70_005);
     const [whole, range] = [await s3.store.openObject({ bucket: Bucket, key: 'one' }), await s3.store.openObject({ bucket: Bucket, key: 'one' })];
-    // Replacing the object takes its CRCs away. What was opened can still be read.
     await s3.put(Bucket, 'one', randomBytes(10));
-    // A whole read still has the checksum of the object, and a range has nothing else that could prove it.
-    if (damaged) await assert.rejects(collect(whole.read()), /integrity check: the crc32 checksum of "one" does not match/u);
-    else assert.ok((await collect(whole.read())).equals(body));
-    assert.throws(() => range.read({ start: 70_000, end: 70_010 }), replaced);
+    await s3.store.collectGarbage();
+    const slice = () => collect(range.read({ start: 70_000, end: 70_010 }));
+    if (damaged) {
+      await assert.rejects(collect(whole.read()), /integrity check/u);
+      await assert.rejects(slice(), /integrity check/u);
+    } else {
+      assert.ok((await collect(whole.read())).equals(body));
+      assert.deepEqual(await slice(), body.subarray(70_000, 70_010));
+    }
     await Promise.all([whole.close(), range.close()]);
   }
   // The parts of an object are looked up when the read gets to them, and the object is replaced after its first piece.
@@ -142,10 +146,10 @@ test('data that is replaced or deleted while somebody reads it is checked all th
         chunks.push(Buffer.from(chunk));
       }
     })();
-    // All of each part still has the checksum of the part.
-    if (range) await assert.rejects(reading, replaced);
-    else { await reading; assert.ok(Buffer.concat(chunks).equals(Buffer.concat(bodies))); }
+    await reading;
+    assert.ok(Buffer.concat(chunks).equals(Buffer.concat(bodies).subarray(range?.start, range?.end)));
     await opened.close();
+    assert.throws(() => opened.read(), /closed/u);
   }
   assert.deepEqual(s3.errors.splice(0), []);
 });
@@ -169,6 +173,22 @@ test('a copy of data whose object was replaced meanwhile gets CRCs all the same'
   try {
     assert.equal(reading.prepare("SELECT count(*) AS n FROM crcs WHERE blob=(SELECT blob FROM objects WHERE key=CAST('copy' AS BLOB))").get().n, 1);
   } finally { reading.close(); }
+});
+
+test('a missing CRC window is rebuilt only after the entire original part verifies', async () => {
+  const bytes = randomBytes(2 * mib);
+  const checksums = { sha256: createHash('sha256').update(bytes).digest('base64') };
+  const range = { start: 123, end: 200 };
+  const read = (checksums) => readRange(new InlineSource(bytes), bytes.length, range, undefined, {
+    known: true, name: 'original', checksums, blocks: () => undefined,
+  });
+  const chunks = [];
+  for await (const chunk of read(checksums)) chunks.push(chunk);
+  assert.deepEqual(Buffer.concat(chunks), bytes.subarray(range.start, range.end));
+  // Even damage outside the range invalidates the replacement CRCs.
+  bytes[bytes.length - 1] ^= 1;
+  await assert.rejects(read(checksums).next(), /sha256 checksum/u);
+  await assert.rejects(read(undefined).next(), /Missing block checksums/u);
 });
 
 test('a long read looks up the CRCs of its blocks in windows, and CRCs of many blocks are collected', async () => {

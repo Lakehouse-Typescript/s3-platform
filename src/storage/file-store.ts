@@ -1,32 +1,29 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, realpath, stat } from 'node:fs/promises';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { dirname, join, resolve } from 'node:path';
 import { logFile } from '../cluster/log.js';
 import { ClusterNode } from '../cluster/node.js';
 import type { ClusterConfiguration } from '../cluster/transport.js';
 import { sealBuffer, sealedSize } from '../crypto/sealed-stream.js';
 import { objectBody, type ObjectBody } from '../protocol/body.js';
-import { createChecksum, multipartChecksumType, type ChecksumAlgorithm, type Checksums } from '../protocol/checksums.js';
-import { digestStream } from '../protocol/digest-stream.js';
+import { multipartChecksumType, type ChecksumAlgorithm } from '../protocol/checksums.js';
 import { S3Error } from '../protocol/errors.js';
-import {
-  BlobFiles, BlockCrcs, blockBytes, blocksOf, CrcWindows, crcWindowBlocks, InlineSource, isLocal, isMissing, readPlain, readSealed, type BlobSource,
-  type BlobWriter, type BlockCheck,
-} from './blob-files.js';
-import { blockCrcs } from './block-check.js';
+import { BlobFiles, BlockCrcs, InlineSource, isMissing, readPlain, type BlobSource, type BlobWriter } from './blob-files.js';
+import { inlineCrcBytes, readRange } from './integrity.js';
+import { openSegments } from './multipart-reader.js';
+import { FileRepair, type ScrubOptions } from './repair.js';
 import { Claim, InstanceLock } from './instance-lock.js';
-import { MetadataReader, type LocatedObject, type Segment } from './reader.js';
+import { MetadataReader, type LocatedObject } from './reader.js';
 import { idSequence, nextSequence, sequencedId, type StagedBlob } from './records.js';
 import { readBuffers } from './read-buffers.js';
 import { replicationTargets, scanKind, type ReplicationResult, type ReplicationScan } from './replication.js';
 import { identitiesDocument, sessionSecretDocument } from './schema.js';
-import { ThreadClient } from './thread-client.js';
+import { ThreadClient, type ReaderCommands } from './thread-client.js';
 import type {
-  BucketChange, BucketInfo, BucketUsage, ByteRange, CompleteUploadInput, CopyDataInput, CreateBucketInput, CreateUploadInput,
+  BucketChange, BucketInfo, BucketUsage, CompleteUploadInput, CopyDataInput, CreateBucketInput, CreateUploadInput,
   DeleteObjectInput, DeleteObjectResult, ListObjectsInput, ListPage, ListUploadsInput, ListVersionsInput, MultipartUploadInfo,
-  NewObjectAttributes, ObjectAddress, ObjectAttributes, ObjectChange, ObjectPart, ObjectStore, ObjectVersion, OpenObject, PartInfo, PutObjectInput, UpdateObjectOptions, UploadAddress,
+  NewObjectAttributes, ObjectAddress, ObjectAttributes, ObjectChange, ObjectPart, ObjectRead, ObjectStore, ObjectVersion, OpenObject, PartInfo, PutObjectInput, UpdateObjectOptions, UploadAddress,
 } from './types.js';
 import { restoreError, type ExistingVersions, type SerializedError, type WriterArgs, type WriterOperation, type WriterResult } from './writer-protocol.js';
 
@@ -34,16 +31,6 @@ const recycle = (piece: Uint8Array): void => { readBuffers.give(piece); };
 const defaultChecksum: ChecksumAlgorithm = 'crc64nvme';
 /** Objects up to this size live inside the database, so writing one costs a share of a single disk flush. */
 const defaultInlineBytes = 65_536;
-/** Multipart objects with more parts than this in the requested range take a lease instead of opening every file. */
-const maxOpenSegments = 16;
-/** Objects in the database larger than this have CRCs of blocks, so that a range of one is checked without all of it. */
-const inlineCrcBytes = 1024 * 1024;
-/** After a repair of a file has failed, others wait this long. */
-const repairPauseMs = 60_000;
-/** Repairs and examinations of files that run at once. Up to the second number wait, and the scrub waits while that many do. */
-const [repairsAtOnce, queuedRepairs] = [2, 100];
-/** The scrub reads files in pieces of this size, a multiple of the size of a block. */
-const scrubBytes = 512 * 1024;
 
 /** Settings of a file store. */
 export interface FileObjectStoreOptions {
@@ -96,29 +83,17 @@ export class FileObjectStore implements ObjectStore {
   private recoveryTimer: NodeJS.Timeout | undefined;
   private closeFlight: Promise<void> | undefined;
   private closing = false;
-  /** Damaged files that this node of a cluster replaces with copies of others. */
-  private readonly repairs = new Map<string, Promise<void>>();
-  /** Files that are being compared with their CRCs, because their data did not decrypt. */
-  private readonly checking = new Map<string, Promise<void>>();
-  /** Ends repairs and checks when the store closes. */
-  private readonly stopping = new AbortController();
-  /** When repairs of files failed, recently. */
-  private readonly failedRepairs = new Map<string, number>();
-  /** Repairs and examinations that run now, and those that wait for one of them to end. */
-  private repairing = 0;
-  private readonly waitingRepairs: (() => void)[] = [];
   /** Garbage that could not be removed while it was in use. */
   private readonly heldBack = new Set<string>();
-  private scrubbedBytes = 0;
-  private damagedFiles = 0;
-  private repairedFiles = 0;
   /** The data file behind an opened object, for copies that never pass through this process. */
   private readonly fileOf = new WeakMap<OpenObject, { readonly file: string; readonly crcs: boolean }>();
+
+  private readonly repair: FileRepair;
 
   private constructor(
     readonly directory: string,
     private readonly writer: ThreadClient,
-    private readonly scanner: ThreadClient,
+    private readonly scanner: ThreadClient<ReaderCommands>,
     private readonly reader: MetadataReader,
     private readonly files: BlobFiles,
     private readonly instance: InstanceLock,
@@ -127,7 +102,13 @@ export class FileObjectStore implements ObjectStore {
     readonly cluster: ClusterNode | undefined,
     /** Whether somebody else looks after the directory. */
     private readonly inspecting: boolean,
-  ) {}
+  ) {
+    this.repair = new FileRepair(files, reader, scanner, cluster, files => this.keep(files), error => this.report(error));
+  }
+
+  scrub(options?: ScrubOptions) { return this.repair.scrub(options); }
+  lastScrubFile(): string | undefined { return this.repair.lastScrubFile(); }
+  scrubCounts() { return this.repair.scrubCounts(); }
 
   static async open(options: FileObjectStoreOptions): Promise<FileObjectStore> {
     if (!options.directory) throw new TypeError('A storage directory is required');
@@ -146,17 +127,17 @@ export class FileObjectStore implements ObjectStore {
     const writer = cluster
       ? new ThreadClient('../cluster/writer-thread.js', { directory, name: cluster.name, nodes: Object.keys(cluster.nodes) }, (notice) => { node?.notice(notice); })
       : new ThreadClient('./writer-thread.js', { directory });
-    let scanner: ThreadClient | undefined;
+    let scanner: ThreadClient<ReaderCommands> | undefined;
     let instance: InstanceLock | undefined;
     try {
       await writer.ready;
-      scanner = new ThreadClient('./reader-thread.js', { directory });
+      scanner = new ThreadClient<ReaderCommands>('./reader-thread.js', { directory });
       await scanner.ready;
       const lock = instance = InstanceLock.acquire(join(directory, 'instances'));
       const reader = new MetadataReader(directory);
       node = cluster && new ClusterNode({
         configuration: cluster, directory, writer, files: () => files, onGarbage: () => { store.scheduleGarbage(); }, onError: (error) => { store.report(error); },
-        resync: (bucket) => store.replicateAgain(bucket), verify: (file) => store.verifyFetched(file), missing: { list: (after, limit) => reader.missingFiles(after, limit), has: (file) => reader.isMissing(file) }, settled: async () => { await store.garbageFlight?.catch(() => {}); },
+        resync: (bucket) => store.replicateAgain(bucket), verify: (file) => store.repair.verifyFetched(file), missing: { list: (after, limit) => reader.missingFiles(after, limit), has: (file) => reader.isMissing(file) }, settled: async () => { await store.garbageFlight?.catch(() => {}); },
       });
       const files = new BlobFiles(join(directory, 'blobs'), {
         reserve: async (file) => { await writer.call('reserve', { file, instance: lock.id }); },
@@ -182,7 +163,7 @@ export class FileObjectStore implements ObjectStore {
   private write<K extends WriterOperation>(operation: K, args: WriterArgs<K>): Promise<WriterResult<K>> {
     // Other nodes keep a file only until somebody else leads.
     const term = args && typeof args === 'object' && 'blob' in args && 'file' in args.blob ? args.blob.term : undefined;
-    return this.writer.call(operation, args, term) as Promise<WriterResult<K>>;
+    return this.writer.call(operation, args, term);
   }
 
   private report(error: unknown): void {
@@ -262,24 +243,21 @@ export class FileObjectStore implements ObjectStore {
   // Listings
 
   listObjects(input: ListObjectsInput): Promise<ListPage<ObjectVersion>> {
-    return this.scanner.call('listObjects', input) as Promise<ListPage<ObjectVersion>>;
+    return this.scanner.call('listObjects', input);
   }
   listVersions(input: ListVersionsInput): Promise<ListPage<ObjectVersion>> {
-    return this.scanner.call('listVersions', input) as Promise<ListPage<ObjectVersion>>;
+    return this.scanner.call('listVersions', input);
   }
   listUploads(input: ListUploadsInput): Promise<ListPage<MultipartUploadInfo>> {
-    return this.scanner.call('listUploads', input) as Promise<ListPage<MultipartUploadInfo>>;
+    return this.scanner.call('listUploads', input);
   }
 
   // Reads
 
-  async getObject(address: ObjectAddress): Promise<ObjectVersion> { return this.reader.object(address).info; }
+  async getObject(address: ObjectRead): Promise<ObjectVersion> { return this.reader.object(address).info; }
 
   async objectParts(address: ObjectAddress): Promise<readonly ObjectPart[]> {
-    const { blob } = this.reader.object(address);
-    if (!blob?.startsWith('u:')) return [];
-    return this.reader.segments(blob.slice(2)).map(({ number, size, start, etag, checksums }) =>
-      ({ partNumber: number, size, offset: start, etag, ...(checksums ? { checksums } : {}) }));
+    return this.reader.object({ ...address, includeParts: true }).info.parts ?? [];
   }
 
   private async source(blob: string): Promise<BlobSource | undefined> {
@@ -291,265 +269,48 @@ export class FileObjectStore implements ObjectStore {
     catch (error) { if (isMissing(error)) return this.cluster?.source(blob.slice(2)); throw error; }
   }
 
-  async openObject(address: ObjectAddress): Promise<OpenObject> {
+  async openObject(address: ObjectRead): Promise<OpenObject> {
     // Replacing an object removes its old data soon afterwards. When that happens
     // between the lookup and the open, look again: the new object is already there.
     for (let attempt = 0; ; attempt++) {
       const located = this.reader.object(address);
       const opened = await this.openLocated(located);
-      if (opened) return opened;
+      if (opened) {
+        const { read, close } = opened;
+        let closing: Promise<void> | undefined;
+        opened.read = (range, dataKey) => {
+          if (closing) throw new Error('The object is closed');
+          return read(range, dataKey);
+        };
+        opened.close = () => closing ??= close();
+        return opened;
+      }
       if (attempt >= 10) throw new Error(`The data of object ${JSON.stringify(address.key)} is missing`);
     }
   }
 
   private async openLocated({ info, blob, crcs: known }: LocatedObject): Promise<OpenObject | undefined> {
     if (blob === null) return { info, read: () => readPlain(new InlineSource(new Uint8Array()), 0, 0), close: () => Promise.resolve() };
-    if (blob.startsWith('u:')) return this.openSegments(info, blob.slice(2));
+    if (blob.startsWith('u:')) return openSegments(info, blob.slice(2), {
+      reader: this.reader, repair: this.repair, clustered: !!this.cluster,
+      source: blob => this.source(blob), keep: files => this.keep(files),
+      lease: id => this.write('lease', { id, upload: blob.slice(2), instance: this.instance.id }),
+      endLease: async id => {
+        await this.write('endLease', { id });
+        this.scheduleGarbage();
+      },
+    });
+    const checks = info.encryption ? undefined : this.repair.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums, known, info.size);
     const source = await this.source(blob);
     if (!source) return;
-    const checks = info.encryption ? undefined : this.checks(blob, JSON.stringify(info.key), info.checksumType === 'COMPOSITE' ? undefined : info.checksums, known);
-    let closed = false;
     const opened: OpenObject = {
       info,
-      read: (range, dataKey) => info.encryption ? this.watched(blob, source, readRange(source, info.size, range, dataKey)) : readRange(source, info.size, range, dataKey, checks),
+      read: (range, dataKey) => info.encryption ? this.repair.watched(blob, source, readRange(source, info.size, range, dataKey)) : readRange(source, info.size, range, dataKey, checks),
       recycle,
-      close: async () => { if (!closed) { closed = true; await source.close(); } },
+      close: () => source.close(),
     };
     if (blob.startsWith('f:')) this.fileOf.set(opened, { file: blob.slice(2), crcs: known });
     return opened;
-  }
-
-  /** What reads of the data behind a reference compare it with. Known says whether it had CRCs when the object was looked up. */
-  private checks(blob: string, name: string, checksums: Checksums | undefined, known: boolean): Checks {
-    const again = this.cluster && blob.startsWith('f:') ? (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>, damaged: boolean, source: BlobSource) => {
-      // A node that does not have the file yet fetches it anyway.
-      if (isLocal(source)) this.repair(blob.slice(2), () => Promise.resolve(name), source, damaged);
-      return this.cluster!.readElsewhere(blob.slice(2), position, length, valid);
-    } : undefined;
-    return { name, checksums, known, blocks: (first, last) => this.reader.blockCrcs(blob, first, last), ...(again ? { again } : {}) };
-  }
-
-  /**
-   * Replaces a file that is damaged on this node with the copy of another one. A read says which file it found damaged:
-   * it may have been replaced since. A read that failed for another reason than a CRC that does not match says that the
-   * damage is not certain, and the file is compared first. After a repair has failed, others wait for a while.
-   */
-  private repair(file: string, name: () => Promise<string>, read?: BlobSource & { identity(): Promise<string> }, certain = true): void {
-    if (this.repairs.has(file) || this.closing || (this.failedRepairs.get(file) ?? -Infinity) > performance.now() - repairPauseMs) return;
-    // Files that were not repaired now are found again by reads and the scrub.
-    if (this.repairs.size + this.checking.size >= queuedRepairs) return;
-    const release = this.keep([file]);
-    // Before the read closes the file.
-    const damaged = read?.identity().catch(() => undefined);
-    let failed = false;
-    const flight = this.limited(async () => {
-      const crcs = this.crcsOf(file);
-      if (!crcs || this.closing) return;
-      if (damaged) {
-        const [now, identity] = await Promise.all([stat(this.files.path(file)).catch(() => undefined), damaged]);
-        if (!now || identity !== undefined && `${now.dev}:${now.ino}` !== identity) return;
-      }
-      if (!certain && (await this.compare(file, crcs, () => Promise.resolve()))?.damaged !== true) return;
-      const owner = await name();
-      this.damagedFiles++;
-      this.report(new Error(`The data of ${owner} is damaged on this node, and the file ${file} is replaced with the copy of another node`));
-      try {
-        await this.cluster!.replace(file, crcs, this.stopping.signal);
-      } catch (error) {
-        // An object that has been deleted meanwhile needs no repair.
-        if (!this.crcsOf(file)) return;
-        failed = true;
-        throw error;
-      }
-      this.repairedFiles++;
-      this.report(new Error(`The file ${file} of ${owner} is repaired`));
-    }).catch((error: unknown) => { if (!this.closing) this.report(error); }).finally(() => {
-      release();
-      this.repairs.delete(file);
-      if (!failed) return;
-      for (const [known, at] of this.failedRepairs) if (at <= performance.now() - repairPauseMs) this.failedRepairs.delete(known);
-      this.failedRepairs.set(file, performance.now());
-    });
-    this.repairs.set(file, flight);
-  }
-
-  /** Data that does not decrypt may be damaged on disk. A node of a cluster then checks its file, and has it repaired. */
-  private async *watched(blob: string, source: BlobSource, data: AsyncGenerator<Uint8Array>): AsyncGenerator<Uint8Array> {
-    try { yield* data; } catch (error) {
-      if (this.cluster && blob.startsWith('f:') && isLocal(source)) this.examine(blob.slice(2));
-      throw error;
-    }
-  }
-
-  /** Compares a file with its CRCs once, whoever asks meanwhile. */
-  private examine(file: string): void {
-    if (this.checking.has(file) || this.closing || this.repairs.size + this.checking.size >= queuedRepairs) return;
-    const flight = this.limited(() => this.scrubFile(file, () => Promise.resolve())).then(() => {}, (error: unknown) => { if (!this.closing) this.report(error); });
-    this.checking.set(file, flight.finally(() => { this.checking.delete(file); }));
-  }
-
-  /** Runs a repair or an examination once fewer than so many others run. */
-  private async limited<T>(work: () => Promise<T>): Promise<T> {
-    // A slot that ends goes straight to the next one that waits.
-    if (this.repairing < repairsAtOnce) this.repairing++;
-    else await new Promise<void>((resolve) => { this.waitingRepairs.push(resolve); });
-    try { return await work(); } finally {
-      const next = this.waitingRepairs.shift();
-      if (next) next(); else this.repairing--;
-    }
-  }
-
-  /**
-   * Compares all data files of this node with the CRCs of their blocks, at most so many bytes a second. A damaged one is
-   * replaced with the copy of another node in a cluster, and reported otherwise. Files written before there were CRCs are left out.
-   */
-  async scrub({ bytesPerSecond = Infinity, signal, after: from = '', until = this.lastScrubFile(), progress }: {
-    readonly bytesPerSecond?: number; readonly signal?: AbortSignal;
-    /** Begins after the file of this name, where an earlier pass stopped. */
-    readonly after?: string;
-    /** Ends with the file of this name. Without an end, a pass could chase new files for ever and never get back to old ones. */
-    readonly until?: string | undefined;
-    /** Learns of each file that has been checked. */
-    readonly progress?: (file: string) => void;
-  } = {}): Promise<{ files: number; bytes: number }> {
-    const started = performance.now();
-    let [files, bytes, read] = [0, 0, 0];
-    const pace = async (count: number) => {
-      signal?.throwIfAborted();
-      read += count;
-      const wait = started + read / bytesPerSecond * 1000 - performance.now();
-      if (wait > 0) await sleep(wait, undefined, { signal });
-    };
-    const stopped = signal && new Promise<void>((resolve) => { signal.addEventListener('abort', () => { resolve(); }, { once: true }); });
-    for (let after = from; until !== undefined;) {
-      const batch = this.reader.crcFiles(after, 100, until);
-      if (!batch.length) break;
-      for (const file of batch) {
-        signal?.throwIfAborted();
-        try {
-          const size = await this.scrubFile(file, pace);
-          if (size !== undefined) { files++; bytes += size; }
-        } catch (error) {
-          // One file that cannot be checked must not keep the others from being checked.
-          if (signal?.aborted || this.stopping.signal.aborted) throw error;
-          this.report(new Error(`The file ${file} could not be compared with its CRCs`, { cause: error }));
-        }
-        progress?.(file);
-        // Damaged files that wait for repairs must not pile up.
-        while (this.repairs.size + this.checking.size >= queuedRepairs && !signal?.aborted) {
-          await Promise.race([...this.repairs.values(), ...this.checking.values(), ...(stopped ? [stopped] : [])]);
-        }
-      }
-      after = batch.at(-1)!;
-    }
-    return { files, bytes };
-  }
-
-  /** The file that a scrub that begins now ends with. Files that come later have their turn in the next pass. */
-  lastScrubFile(): string | undefined { return this.reader.lastCrcFile(); }
-
-  /** Gives the size of the file, or undefined if it has no CRCs or is not here. */
-  private async scrubFile(file: string, pace: (bytes: number) => Promise<void>): Promise<number | undefined> {
-    const crcs = this.crcsOf(file);
-    if (!crcs || this.repairs.has(file)) return;
-    const release = this.keep([file]);
-    try {
-      const result = await this.compare(file, crcs, pace);
-      // If its object has gone meanwhile, so have the CRCs.
-      if (result?.damaged && this.crcsOf(file)) {
-        // Finding the names looks at every object. A repair does that when it begins.
-        if (this.cluster) this.repair(file, async () => await this.ownersOf(file) ?? `the file ${file}`);
-        else {
-          this.damagedFiles++;
-          const found = await this.ownersOf(file);
-          this.report(new Error(`The stored data failed its integrity check: the file ${file}${found ? ` of ${found}` : ''} does not match its CRCs`));
-        }
-      }
-      return result?.size;
-    } finally { release(); }
-  }
-
-  /** The names of the objects that a file belongs to, for messages. */
-  private async ownersOf(file: string): Promise<string | undefined> {
-    const owners = await (this.scanner.call('owners', 'f:' + file) as Promise<string[]>).catch((): string[] => []);
-    return owners.length ? owners.join(', ') : undefined;
-  }
-
-  /** The CRCs of the blocks of a file, if it belongs to an object. */
-  private crcsOf(file: string): CrcWindows | undefined {
-    const blocks = this.reader.crcBlocks('f:' + file);
-    return blocks === undefined ? undefined : new CrcWindows(blocks, (first, last) => this.reader.blockCrcs('f:' + file, first, last));
-  }
-
-  /**
-   * Reads a file of this node and compares it with its CRCs. A file that cannot be read is damaged. Undefined if it is not here,
-   * or if its object is gone.
-   */
-  private async compare(file: string, crcs: CrcWindows, pace: (bytes: number) => Promise<void>): Promise<{ size: number; damaged: boolean } | undefined> {
-    let source: BlobSource;
-    let size: number;
-    // Files do not change. A repair puts the same bytes in their place.
-    let before: string;
-    try {
-      const details = await stat(this.files.path(file));
-      [size, before] = [details.size, `${details.dev}:${details.ino}`];
-      source = await this.files.open(file);
-    } catch (error) { if (isMissing(error)) return; throw error; }
-    // Damage in a file that has been replaced meanwhile, by a repair, is gone.
-    const damaged = async () => {
-      const now = await stat(this.files.path(file)).catch(() => undefined);
-      return { size, damaged: now !== undefined && `${now.dev}:${now.ino}` === before };
-    };
-    try {
-      if (Math.ceil(size / blockBytes) !== crcs.blocks) return await damaged();
-      for (let position = 0; position < size; position += scrubBytes) {
-        this.stopping.signal.throwIfAborted();
-        let piece: Uint8Array;
-        try { piece = await source.read(position, Math.min(scrubBytes, size - position)); }
-        catch { return await damaged(); }
-        const length = piece.byteLength;
-        const found = await blockCrcs(piece, blockBytes);
-        readBuffers.give(piece);
-        this.scrubbedBytes += length;
-        for (let index = 0; index < found.length; index++) {
-          const expected = crcs.at(position / blockBytes + index);
-          if (expected === undefined) return;
-          if (found[index] !== expected) return await damaged();
-        }
-        await pace(length);
-      }
-      return { size, damaged: false };
-    } finally { await source.close(); }
-  }
-
-  /** A file that this node has fetched from another one has to match its CRCs, or is fetched again from one whose copy does. */
-  private async verifyFetched(file: string): Promise<void> {
-    const crcs = this.crcsOf(file);
-    if (!crcs) return;
-    await this.repairs.get(file);
-    const release = this.keep([file]);
-    const flight = (async () => {
-      if ((await this.compare(file, crcs, () => Promise.resolve()))?.damaged !== true) return;
-      this.damagedFiles++;
-      this.report(new Error(`The file ${file} that this node fetched is damaged, and is fetched again from another node`));
-      await this.cluster!.replace(file, crcs, this.stopping.signal);
-      this.repairedFiles++;
-    })();
-    this.repairs.set(file, flight.catch(() => {}));
-    try { await flight; } catch (error) {
-      // The file stays missing, and the node tries again later, less often each time.
-      if (!this.stopping.signal.aborted) this.report(error);
-      throw error;
-    } finally {
-      release();
-      this.repairs.delete(file);
-    }
-  }
-
-  /** For monitoring. */
-  scrubCounts(): { readonly scrubbedBytes: number; readonly damagedFiles: number; readonly repairedFiles: number } {
-    const { scrubbedBytes, damagedFiles, repairedFiles } = this;
-    return { scrubbedBytes, damagedFiles, repairedFiles };
   }
 
   /** Keeps files on this node until the function that it returns is called. The node has to be the only process here. */
@@ -565,72 +326,6 @@ export class FileObjectStore implements ObjectStore {
         if (this.heldBack.delete(file)) garbage = true;
       }
       if (garbage) this.scheduleGarbage();
-    };
-  }
-
-  private async openSegments(info: ObjectVersion, upload: string): Promise<OpenObject | undefined> {
-    // Opened files survive their removal. With many parts, a lease keeps the parts and their files in place instead.
-    const opened = new Map<string, BlobSource>();
-    let segments: Segment[] | undefined;
-    const closeAll = async () => { await Promise.all([...opened.values()].map((source) => source.close())); };
-    const partCount = info.partCount ?? 1;
-    let lease: string | undefined;
-    let release: (() => void) | undefined;
-    if (partCount > maxOpenSegments && this.cluster) {
-      // Any node may be reading it, and the one that leads would not know of a lease.
-      segments = this.reader.segments(upload);
-      if (!segments.length && info.size > 0) return;
-      release = this.keep(segments.flatMap(({ blob }) => blob.startsWith('f:') ? [blob.slice(2)] : []));
-      // Small parts are in memory, so there is nothing to close.
-      for (const { blob } of segments.filter(({ blob: reference }) => reference.startsWith('i:'))) {
-        const source = await this.source(blob);
-        if (!source) { release(); return; }
-        opened.set(blob, source);
-      }
-    } else if (partCount > maxOpenSegments) {
-      lease = randomUUID();
-      await this.write('lease', { id: lease, upload, instance: this.instance.id });
-      if (!this.reader.segments(upload, 0, 1).length && info.size > 0) {
-        await this.write('endLease', { id: lease });
-        return;
-      }
-    } else {
-      segments = this.reader.segments(upload);
-      try {
-        for (const segment of segments) {
-          const source = await this.source(segment.blob);
-          if (!source) { await closeAll(); return; }
-          opened.set(segment.blob, source);
-        }
-      } catch (error) { await closeAll(); throw error; }
-      if (!opened.size && info.size > 0) return;
-    }
-    const readSegments = async function* (this: FileObjectStore, range?: ByteRange, dataKey?: Uint8Array): AsyncGenerator<Uint8Array> {
-      const { start, end } = checkedRange(range, info.size);
-      if (start === end) return;
-      for (const segment of segments ?? this.reader.segments(upload, start, end)) {
-        if (segment.start >= end || segment.start + segment.size <= start) continue;
-        const source = opened.get(segment.blob) ?? await this.source(segment.blob);
-        if (!source) throw new Error('A part of the object is missing');
-        const checks = info.encryption ? undefined : this.checks(segment.blob, `part ${segment.number} of ${JSON.stringify(info.key)}`, segment.checksums, segment.crcs);
-        const data = readSegment(source, segment, start, end, dataKey, checks);
-        try { yield* info.encryption ? this.watched(segment.blob, source, data) : data; }
-        finally { if (!opened.has(segment.blob)) await source.close(); }
-      }
-    }.bind(this);
-    let closed = false;
-    return {
-      info, read: readSegments, recycle,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await closeAll();
-        release?.();
-        if (lease !== undefined) {
-          await this.write('endLease', { id: lease });
-          this.scheduleGarbage();
-        }
-      },
     };
   }
 
@@ -948,7 +643,7 @@ export class FileObjectStore implements ObjectStore {
   close(): Promise<void> {
     if (this.closeFlight) return this.closeFlight;
     this.closing = true;
-    this.stopping.abort();
+    this.repair.stop();
     if (this.recoveryTimer) clearInterval(this.recoveryTimer);
     this.closeFlight = (async () => {
       await this.recoveryFlight;
@@ -956,99 +651,11 @@ export class FileObjectStore implements ObjectStore {
       await this.files.close();
       if (!this.inspecting) await this.collectGarbage().catch((error: unknown) => this.report(error));
       await this.cluster?.close();
-      await Promise.all(this.checking.values());
-      await Promise.all(this.repairs.values());
+      await this.repair.drain();
       this.reader.close();
       await this.scanner.call('close', undefined).catch((error: unknown) => this.report(error));
       try { await this.writer.call('close', undefined); } finally { this.instance.release(); }
     })();
     return this.closeFlight;
   }
-}
-
-function checkedRange(range: ByteRange | undefined, size: number): ByteRange {
-  const { start, end } = range ?? { start: 0, end: size };
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > size) throw new RangeError('Invalid byte range');
-  return { start, end };
-}
-
-interface Expected { readonly name: string; readonly checksums: Checksums | undefined }
-
-/** Compares data with its checksum. The last piece is held back until that is done, so nobody takes damaged data for complete. */
-async function* checkedData(data: AsyncIterable<Uint8Array>, size: number, { name, checksums }: Expected): AsyncGenerator<Uint8Array> {
-  const [algorithm, expected] = Object.entries(checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
-  if (algorithm === undefined) { yield* data; return; }
-  const digests = digestStream({ size, algorithms: [algorithm], sections: false });
-  try {
-    let last: Uint8Array | undefined;
-    for await (const piece of data) {
-      await digests.update(piece);
-      if (last) yield last;
-      last = piece;
-    }
-    if ((await digests.finish()).get(algorithm)?.toString('base64') !== expected) {
-      throw new Error(`The stored data failed its integrity check: the ${algorithm} checksum of ${name} does not match`);
-    }
-    if (last) yield last;
-  } finally { digests.close(); }
-}
-
-/** What the data behind a reference has to match. Data from before there were CRCs of blocks has only the checksum of all of it. */
-interface Checks extends Expected {
-  /** Whether the data had CRCs when its object was looked up. Removing the object removes them, also while somebody reads it. */
-  readonly known: boolean;
-  blocks(first: number, last: number): Uint8Array | undefined;
-  readonly again?: (...args: [...Parameters<NonNullable<BlockCheck['again']>>, source: BlobSource]) => ReturnType<NonNullable<BlockCheck['again']>>;
-}
-
-/** Reads a range. Encrypted data proves itself piece by piece, and plain data block by block. */
-function readRange(source: BlobSource, size: number, range?: ByteRange, dataKey?: Uint8Array, checks?: Checks): AsyncGenerator<Uint8Array> {
-  const { start, end } = checkedRange(range, size);
-  if (dataKey) return readSealed(source, dataKey, size, start, end);
-  if (!checks || start === end) return readPlain(source, start, end);
-  const { first, last } = blocksOf(start, end);
-  const whole = end - start === size;
-  // Without its CRCs, only the checksum of all of the data can prove it.
-  const unchecked = () => { if (checks.known && !(whole && Object.keys(checks.checksums ?? {}).length)) throw replaced(checks.name); };
-  const more = (from: number, until: number) => checks.blocks(from, until) ?? throwing(replaced(checks.name));
-  if (source instanceof InlineSource) {
-    const crcs = !whole && size > inlineCrcBytes ? checks.blocks(first, last) : undefined;
-    if (crcs) return readPlain(source, start, end, { size, loaded: { first, crcs }, more, name: checks.name });
-    if (!whole && size > inlineCrcBytes) unchecked();
-    return readInline(source, start, end, checks);
-  }
-  const crcs = checks.blocks(first, Math.min(last, first + crcWindowBlocks - 1));
-  const { again } = checks;
-  if (crcs) {
-    return readPlain(source, start, end, {
-      size, loaded: { first, crcs }, more, name: checks.name, ...(again ? { again: (position, length, valid, damaged) => again(position, length, valid, damaged, source) } : {}),
-    });
-  }
-  unchecked();
-  const data = readPlain(source, start, end);
-  return whole ? checkedData(data, size, checks) : data;
-}
-
-/** Data whose object was replaced or deleted while it was read has no CRCs any more. A client that asks again gets what is there now. */
-function replaced(name: string): S3Error {
-  return new S3Error('InternalError', `The data of ${name} was replaced or deleted while it was read. Please try again`);
-}
-
-function throwing(error: Error): never { throw error; }
-
-/** Small data is in memory. Checking all of it costs less than finding CRCs of blocks would. */
-async function* readInline(source: InlineSource, start: number, end: number, { name, checksums }: Expected): AsyncGenerator<Uint8Array> {
-  const [algorithm, expected] = Object.entries(checksums ?? {})[0] as [ChecksumAlgorithm, string] | undefined ?? [];
-  if (algorithm !== undefined) {
-    const checksum = createChecksum(algorithm);
-    checksum.update(source.data);
-    if (checksum.digest().toString('base64') !== expected) throw new Error(`The stored data failed its integrity check: the ${algorithm} checksum of ${name} does not match`);
-  }
-  yield* readPlain(source, start, end);
-}
-
-function readSegment(source: BlobSource, segment: Segment, start: number, end: number, dataKey?: Uint8Array, checks?: Checks): AsyncGenerator<Uint8Array> {
-  return readRange(source, segment.size, {
-    start: Math.max(0, start - segment.start), end: Math.min(segment.size, end - segment.start),
-  }, dataKey, checks);
 }

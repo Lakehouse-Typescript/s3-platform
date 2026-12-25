@@ -1,4 +1,5 @@
 import { parentPort, workerData } from 'node:worker_threads';
+import type { ReaderMessage } from './thread-client.js';
 import { MetadataReader } from './reader.js';
 import { serializeError, type WriterReply } from './writer-protocol.js';
 
@@ -6,10 +7,22 @@ import { serializeError, type WriterReply } from './writer-protocol.js';
 const port = parentPort!;
 const reader = new MetadataReader((workerData as { directory: string }).directory);
 
-port.on('message', ({ id, operation, args }: { id: number; operation: 'listObjects' | 'listVersions' | 'listUploads' | 'owners' | 'check' | 'close'; args: never }) => {
+function scan({ operation, args }: ReaderMessage) {
+  switch (operation) {
+    case 'check': return;
+    case 'close': return reader.close();
+    case 'owners': return reader.owners(args);
+    case 'listObjects': return reader.listObjects(args);
+    case 'listVersions': return reader.listVersions(args);
+    case 'listUploads': return reader.listUploads(args);
+  }
+}
+
+port.on('message', (message: ReaderMessage) => {
+  const { id, operation } = message;
   let reply: WriterReply;
   try {
-    reply = { id, result: operation === 'close' ? reader.close() : operation === 'check' ? undefined : reader.snapshot(() => reader[operation](args)) };
+    reply = { id, result: operation === 'close' || operation === 'check' ? scan(message) : reader.snapshot(() => scan(message)) };
   } catch (error) {
     reply = { id, error: serializeError(error) };
   }

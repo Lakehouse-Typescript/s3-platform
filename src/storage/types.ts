@@ -139,6 +139,8 @@ export interface ObjectVersion extends ObjectAttributes {
   readonly checksumType?: ChecksumType;
   /** Set for objects that were created by a multipart upload. */
   readonly partCount?: number;
+  /** Part boundaries from this exact generation, when requested with includeParts. */
+  readonly parts?: readonly ObjectPart[];
   /** Whether replication brought the version here. */
   readonly replica?: boolean;
   /** Where replication takes the version, by the ARN of the destination. */
@@ -170,6 +172,11 @@ export interface ObjectAddress {
   readonly bucket: string;
   readonly key: string;
   readonly versionId?: string | undefined;
+}
+
+export interface ObjectRead extends ObjectAddress {
+  /** Return parts together with multipart metadata in a single snapshot. */
+  readonly includeParts?: boolean;
 }
 
 /** What can be chosen when an object is written. Only the owner is required. */
@@ -356,8 +363,8 @@ export interface ObjectStore {
   listVersions(input: ListVersionsInput): Promise<ListPage<ObjectVersion>>;
 
   /** Returns delete markers too. Fails with NoSuchKey or NoSuchVersion when there is no such version. */
-  getObject(address: ObjectAddress): Promise<ObjectVersion>;
-  openObject(address: ObjectAddress): Promise<OpenObject>;
+  getObject(address: ObjectRead): Promise<ObjectVersion>;
+  openObject(address: ObjectRead): Promise<OpenObject>;
   objectParts(address: ObjectAddress): Promise<readonly ObjectPart[]>;
   putObject(input: PutObjectInput, body: ObjectBody): Promise<ObjectVersion>;
   copyObject(input: CopyDataInput, sourceDataKey?: Uint8Array): Promise<ObjectVersion>;

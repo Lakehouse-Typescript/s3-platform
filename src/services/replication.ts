@@ -7,6 +7,7 @@ import { replicaHeaders } from '../protocol/replica-headers.js';
 import { S3Error } from '../protocol/errors.js';
 import { xmlDocument, xmlElement, xmlOptional, xmlWrap } from '../protocol/xml.js';
 import { childText, parseXml } from '../protocol/xml-input.js';
+import { snapshotParts } from '../storage/parts.js';
 import {
   jobKind, refusedJobKind, replicationRule, scanKind, type ReplicationJob, type ReplicationResult, type ReplicationRule, type ReplicationScan,
   type ReplicationTargets,
@@ -439,9 +440,13 @@ export class Replicator extends QueueService implements ReplicationTargets {
     if (!peer && !version.isLatest && await this.overtaken(target, version, address.bucket)) {
       throw new Error('The destination already has a newer version, and would take this one for the current one');
     }
-    const opened = await store.openObject(address);
-    try { return await this.sendVersion(destination, version, opened, versionHeaders(version, rule, peer), address.bucket); }
-    finally { await opened.close(); }
+    const opened = await store.openObject({ ...address, includeParts: true });
+    try {
+      // Rules can depend on tags that changed while contacting the destination.
+      const current = replicationRule(bucket, opened.info, target);
+      if (!current || opened.info.deleteMarker) return;
+      return await this.sendVersion(destination, opened, versionHeaders(opened.info, current, peer), address.bucket);
+    } finally { await opened.close(); }
   }
 
   private async arrived(destination: Destination, version: ObjectVersion): Promise<string | undefined> {
@@ -476,8 +481,9 @@ export class Replicator extends QueueService implements ReplicationTargets {
   }
 
   private async sendVersion(
-    destination: Destination, version: ObjectVersion, opened: OpenObject, headers: Record<string, string>, bucket: string,
+    destination: Destination, opened: OpenObject, headers: Record<string, string>, bucket: string,
   ): Promise<string> {
+    const { info: version } = opened;
     const { key, size, encryption, checksums, checksumType } = version;
     const dataKey = encryption && await openManagedKey(this.options.keyProvider, encryption, bucket, key);
     if (version.partCount === undefined) {
@@ -491,7 +497,7 @@ export class Replicator extends QueueService implements ReplicationTargets {
       }));
     }
     // With the same parts, the entity tag and the checksum stay the same.
-    const parts = await this.options.store.objectParts({ bucket, key, versionId: version.versionId });
+    const parts = snapshotParts(opened.info);
     let [algorithm] = Object.keys(checksums ?? {});
     let known = true;
     const create = () => destination.send('POST', key, { query: { uploads: '' }, headers: {

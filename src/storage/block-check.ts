@@ -30,7 +30,6 @@ class CrcThread {
   private readonly worker = new Worker(new URL('./block-check-thread.js', import.meta.url), { execArgv: [] });
 
   constructor(onExit: (thread: CrcThread) => void) {
-    this.worker.unref();
     this.worker.on('message', ({ id, data, crcs }: CrcReply) => {
       const waiting = this.waiting.get(id);
       if (waiting?.copied && spare.length < sparePieces) spare.push(data);
@@ -46,6 +45,8 @@ class CrcThread {
     };
     this.worker.on('error', fail);
     this.worker.on('exit', (code) => { fail(new Error(`The CRC thread stopped (${code})`)); });
+    // After the listener for messages, which would keep the process running again.
+    this.worker.unref();
   }
 
   /** Data in shared memory must not change until the promise has settled. Other data is copied. */

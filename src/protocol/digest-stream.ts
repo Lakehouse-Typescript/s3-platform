@@ -53,7 +53,6 @@ class DigestThread {
   private waiting = 0;
 
   constructor(onExit: (thread: DigestThread) => void) {
-    this.worker.unref();
     this.worker.on('message', (reply: DigestReply) => {
       recycle(reply.data);
       // An idle thread must not keep the process running.
@@ -67,6 +66,8 @@ class DigestThread {
     };
     this.worker.on('error', fail);
     this.worker.on('exit', (code) => { fail(new Error(`The digest thread stopped (${code})`)); });
+    // After the listener for messages, which would keep the process running again.
+    this.worker.unref();
   }
 
   post(message: DigestMessage): void {

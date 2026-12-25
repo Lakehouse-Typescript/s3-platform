@@ -176,3 +176,12 @@ test('hash threads do not keep a program running', async (t) => {
   const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', program], { timeout: 10_000 });
   assert.equal(stdout, `${hex('md5', Buffer.alloc(3_000_000, 1))} {"userMetadata":{}}\n`);
 });
+
+test('a thread for hashing that never got any data does not keep the process running', async () => {
+  // As when an upload breaks off before its first byte.
+  const program = `import { digestStream } from ${JSON.stringify(new URL('../dist/protocol/digest-stream.js', import.meta.url).href)};
+    digestStream({ size: 10_000_000, algorithms: ['md5'], sections: false }).close();
+    console.log('closed');`;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', program], { timeout: 10_000 });
+  assert.equal(stdout, 'closed\n');
+});

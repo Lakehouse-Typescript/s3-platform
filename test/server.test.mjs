@@ -151,6 +151,22 @@ test('reads the rest of a refused upload, so the connection can go on', async ()
   agent.destroy();
 });
 
+test('takes up to 5 GiB in one request, as AWS does, unless told otherwise', async (t) => {
+  const own = await startServer();
+  t.after(() => own.stop());
+  const Bucket = await own.bucket();
+  const ask = (size) => new Promise((resolve, reject) => {
+    const socket = connect(own.port, '127.0.0.1');
+    let text = '';
+    socket.on('data', (chunk) => { text += chunk.toString('latin1'); }).on('error', reject).on('close', () => resolve(text));
+    socket.write(signedHead('PUT', `/${Bucket}/huge`, {}, { payloadHash: 'UNSIGNED-PAYLOAD' }) + `content-length: ${size}\r\nconnection: close\r\n\r\n`);
+    // The answer comes before any of the body, or not at all.
+    setTimeout(() => { socket.destroy(); }, 1000);
+  });
+  assert.match(await ask(5 * 1024 ** 3 + 1), /<Code>EntityTooLarge<\/Code>.*<MaxSizeAllowed>5368709120<\/MaxSizeAllowed>/su);
+  assert.doesNotMatch(await ask(5 * 1024 ** 3), /EntityTooLarge/u);
+});
+
 test('limits the size of uploads', async () => {
   const Bucket = await s3.bucket();
   const large = await s3.raw('PUT', `/${Bucket}/a`, { body: Buffer.alloc(2 * mib + 1) });

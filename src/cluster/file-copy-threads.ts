@@ -23,7 +23,6 @@ export class FileCopyThread {
   private start(): Worker {
     if (this.worker) return this.worker;
     const worker = this.worker = new Worker(new URL('./file-copy-thread.js', import.meta.url), { workerData: this.configuration, execArgv: [] });
-    worker.unref();
     worker.on('message', (reply: CopyReply) => {
       if ('spare' in reply) {
         if (reply.spare.byteLength === pieceBytes && this.spare.length < sparePieces) this.spare.push(reply.spare);
@@ -44,6 +43,8 @@ export class FileCopyThread {
     };
     worker.on('error', fail);
     worker.on('exit', (code) => { fail(new Error(`The thread that sends files stopped (${code})`)); });
+    // After the listener for messages, which would keep the process running again. A call refs it.
+    worker.unref();
     return worker;
   }
 

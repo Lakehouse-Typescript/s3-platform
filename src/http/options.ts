@@ -136,7 +136,7 @@ export interface S3ServerOptions extends SignatureOptions<AccessCredential> {
   readonly trustProxy?: boolean;
   /** Knows the connections of requests that another server has passed on. For all others it returns undefined. */
   readonly clientOf?: (request: IncomingMessage) => ClientConnection | undefined;
-  /** Largest object accepted in one request, and largest part. */
+  /** Largest object accepted in one request, and largest part. 5 GiB by default, as at AWS. */
   readonly maximumObjectBytes?: number;
   /** Destinations that bucket notifications may name, by ARN. */
   readonly eventTargets?: EventTargets;

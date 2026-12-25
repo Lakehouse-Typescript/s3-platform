@@ -137,7 +137,8 @@ export class RequestContext {
       verifyChunk: () => false, verifyTrailer: () => false,
     };
     return new RequestBody(source, signature, this.headers, this.target, {
-      ...options, maximumBytes: options.maximumBytes ?? this.settings.maximumObjectBytes ?? 5 * 1024 ** 4,
+      // As at AWS. Larger objects need a multipart upload, whose parts have CRCs and copies of their own.
+      ...options, maximumBytes: options.maximumBytes ?? this.settings.maximumObjectBytes ?? 5 * 1024 ** 3,
     });
   }
 

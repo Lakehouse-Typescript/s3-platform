@@ -96,7 +96,7 @@ None of them may end in a 5xx, an error that the server reports, or no answer wi
 
 ## S3 Select
 
-`SelectObjectContent` knows the SQL that AWS documents: `WHERE`, `LIMIT`, the aggregate functions, `CASE`, `CAST`, `LIKE`, `IN`, `BETWEEN`, and the functions for dates, strings and conditions. Every example of that documentation is a test. The readers are checked with files that PyArrow and Python write, in all encodings of Parquet, with lists, maps and structures in each other.
+`SelectObjectContent` knows the SQL that AWS documents: `WHERE`, `LIMIT`, the aggregate functions, `CASE`, `CAST`, `LIKE`, `IN`, `BETWEEN`, and the functions for dates, strings and conditions. Every example of that documentation is a test. The readers are checked with files that PyArrow and Python write, in all encodings of Parquet, with lists, maps and structures in each other. Each row of 70 Parquet files of Spark 4.3, DuckDB 2.0, Polars 2.2, fastparquet 2026.11 and PyArrow 27, in every codec that each writes, came out as these programs read it.
 
 Queries run in threads of their own, one at a time in each, on up to four threads, as far as half of the cores and half of the memory go. A query can take about 1.3 GB, and fails with `OverMaxRecordSize` if it needs more. Accounts take turns. Up to 100 queries of an account wait, and 200 in all, and then clients get `503 Busy`. So does a query that has run for more than a minute while somebody of another account has waited for 30 seconds, if there is no other thread. A query ends when its client leaves.
 

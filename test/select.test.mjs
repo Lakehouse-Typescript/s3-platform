@@ -246,6 +246,19 @@ test('reads Parquet files of other programs', async () => {
   await assert.rejects(run('SELECT nope FROM S3Object'), fails(400, 'EvaluatorBindingDoesNotExist'));
 });
 
+test('reads what Spark writes, which PyArrow cannot', async () => {
+  // LZ4 of Hadoop with a block in chunks and an empty block at the end of a page, and times in 12 bytes.
+  await s3.put(Bucket, 'spark', await fixture('spark.parquet'));
+  const { text } = await select('SELECT * FROM S3Object', 'spark', { input: parquet, ...json });
+  const rows = text.trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.equal(rows.length, 4600);
+  rows.forEach((row, id) => assert.deepEqual(row, {
+    row: id,
+    text: id % 11 === 5 ? null : `${String(id).padStart(5, '0')} ${'ab'.repeat(id % 200)}`,
+    time: id % 40 === 3 ? new Date((id * 86399 - 1e9) * 1000).toISOString().replace('Z', '000000Z') : null,
+  }, `row ${id}`));
+});
+
 test('reads LZ4 in a block, and in blocks after their sizes as Hadoop writes them', async () => {
   // Eight times the number 7: four bytes, and then a copy of them that overlaps itself.
   const block = Buffer.from([0x4f, 7, 0, 0, 0, 4, 0, 9]);
@@ -255,8 +268,9 @@ test('reads LZ4 in a block, and in blocks after their sizes as Hadoop writes the
   assert.equal(await sum(5, Buffer.concat([sizes(32, block.length), block])), '56\n');
   const half = Buffer.from([0x48, 7, 0, 0, 0, 4, 0]);
   assert.equal(await sum(5, Buffer.concat([sizes(16, half.length), half, sizes(16, half.length), half])), '56\n');
-  // Hadoop writes a large block in chunks, after one size of the whole.
+  // Hadoop writes a large block in chunks, after one size of the whole, and then an empty block that ends the stream.
   assert.equal(await sum(5, Buffer.concat([sizes(32, half.length), half, sizes(half.length), half])), '56\n');
+  assert.equal(await sum(5, Buffer.concat([sizes(32, half.length), half, sizes(half.length), half, sizes(0)])), '56\n');
   // Arrow also writes a plain block for this codec.
   assert.equal(await sum(5, block), '56\n');
   // Literals only, with a length that goes on in the next byte.
@@ -264,6 +278,7 @@ test('reads LZ4 in a block, and in blocks after their sizes as Hadoop writes the
   for (const [codec, body, size] of [
     [7, Buffer.from([0x4f, 7, 0, 0, 0, 0, 0, 9])], [7, Buffer.from([0x4f, 7, 0, 0, 0, 5, 0, 9])], [7, block, 31], [7, block, 33], [7, block.subarray(0, 6)], [7, Buffer.from([0xf0])],
     [5, Buffer.concat([sizes(32, 9), block])], [5, Buffer.concat([sizes(31, block.length), block])], [5, Buffer.concat([sizes(0, 0, 32, block.length), block])],
+    [5, Buffer.concat([sizes(32, block.length), block, sizes(0, 0)])], [5, Buffer.concat([sizes(32, block.length), block, sizes(0), Buffer.from([0])])], [5, Buffer.concat([sizes(32, block.length), block, Buffer.from([0, 0])])],
     // A chunk cannot copy from the one before it.
     [5, Buffer.concat([sizes(32, half.length), half, sizes(3), Buffer.from([0x0c, 4, 0])])], [5, Buffer.concat([sizes(32, half.length), half, sizes(0)])],
   ]) await assert.rejects(sum(codec, body, size), fails(400, 'ParquetParsingError'), `${codec} ${body.toString('hex')} ${size}`);
@@ -277,8 +292,8 @@ test('refuses damaged Parquet files', async () => {
   let seed = 7;
   const random = (limit) => (seed = seed * 48271 % 2147483647) % limit;
   const known = /^(?:ParquetParsingError|InvalidTextEncoding|UnsupportedParquetType|ParquetUnsupportedCompressionCodec|OverMaxParquetBlockSize|OverMaxRecordSize)$/u;
-  // The second file has LZ4 and times in 12 bytes.
-  for (const file of [bytes, await fixture('int96.parquet')]) {
+  // The other files have LZ4 and times in 12 bytes.
+  for (const file of [bytes, await fixture('int96.parquet'), await fixture('spark.parquet')]) {
     for (let round = 0; round < 60; round += 1) {
       const damaged = Buffer.from(file);
       for (let change = 0; change < 3; change += 1) damaged[random(damaged.length - 8)] = random(256);

@@ -46,7 +46,7 @@ export function unlz4(input: Uint8Array, expected: number, output = Buffer.alloc
 /**
  * Unpacks what Hadoop writes for LZ4: blocks, each with its size unpacked in four bytes with the highest first,
  * and then one or more chunks of LZ4 that make up that size, each after its own size in the same way.
- * Some programs write a plain block instead, as Arrow knows.
+ * A size of zero ends the stream, as Hadoop writes after a large block. Some programs write a plain block instead, as Arrow knows.
  */
 export function unlz4Hadoop(input: Uint8Array, expected: number): Buffer | undefined {
   const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
@@ -55,11 +55,12 @@ export function unlz4Hadoop(input: Uint8Array, expected: number): Buffer | undef
   let position = 0;
   let written = 0;
   while (position < input.length) {
-    if (position + 8 > input.length) return plain();
+    if (position + 4 > input.length) return plain();
     const end = written + view.getUint32(position);
     position += 4;
-    // Hadoop writes no empty blocks or chunks.
-    if (end === written || end > expected) return plain();
+    // Hadoop writes an empty block only at the end, and no empty chunks.
+    if (end === written && position === input.length) break;
+    if (end === written || end > expected || position + 4 > input.length) return plain();
     while (written < end) {
       const packed = position + 4 <= input.length ? view.getUint32(position) : 0;
       position += 4;

@@ -13,7 +13,7 @@ test('the examples in the README compile', async (t) => {
   const directory = await mkdtemp(join(root, 'test', 'readme-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const examples = [...(await readFile(join(root, 'README.md'), 'utf8')).matchAll(/^```ts\n(.*?)^```$/gmsu)].map(([, code]) => code);
-  assert.equal(examples.length, 3);
+  assert.equal(examples.length, 4);
   await Promise.all(examples.map((code, index) => writeFile(join(directory, `example-${index}.mts`), code)));
   await writeFile(join(directory, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { target: 'ES2023', lib: ['ES2024', 'ESNext.Disposable'], module: 'NodeNext', types: ['node'], strict: true, noEmit: true, skipLibCheck: false },

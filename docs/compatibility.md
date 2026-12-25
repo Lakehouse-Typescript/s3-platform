@@ -58,7 +58,7 @@ In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed
 
 | Tests | Passed | Why the others fail |
 | --- | --- | --- |
-| Users of one account with their policies, and roles | 33 of 36 | Only Ceph behaves like that |
+| Users of one account with their policies, and roles | 34 of 36 | Only Ceph behaves like that: status 200 for DeleteObjectTagging, where AWS answers 204, and a bucket for a user without permissions |
 | Web identities | 19 of 27 | Tags with several values, two tags with one key, and the condition key `s3:ResourceTag`, which AWS does not have |
 
 ## Clients

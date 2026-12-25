@@ -1,7 +1,7 @@
 # s3-typescript
 
 Node.js `^22.22.3 || ^24.15.0 || >=25.8.1` ·
-[`npm install s3-typescript`][lh-pkg] · [Features](https://github.com/Lakehouse-Typescript/s3-typescript/blob/main/FEATURES.md) · [Ecosystem][lh-hub]
+[`npm install s3-typescript`][lh-pkg] · [Ecosystem][lh-hub]
 
 A self-hosted object storage server that speaks the S3 API, written in TypeScript. It needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure. It runs on one machine, or on three, five or seven that replace each other when one fails.
 
@@ -11,47 +11,51 @@ A self-hosted object storage server that speaks the S3 API, written in TypeScrip
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
 
-## Upgrading from 0.1.0
-
-Version 0.2.0 uses a new storage format. For a fresh installation, start with an empty data directory.
-
-To keep existing data, pause writes, finish multipart uploads and back up the 0.1.0 directory. Run 0.1.0 on its original directory and 0.2.0 on a separate directory and port. Create the destination buckets and use an S3 client with one connection per endpoint to read each object with `GetObject` and write it with `PutObject`. Preserve user metadata and content headers. Reapply bucket settings and access grants, then compare keys, sizes, checksums and metadata before switching clients. Keep the original directory for rollback.
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/s3-typescript/blob/main/FEATURES.md) · [Library](#library) · [Cluster](#cluster) · [Development](#development) · [License](#license)
 
 ## Quick start
 
-You need Node.js 22.22.3, 24.15.0, 25.8.1 or newer. Earlier releases contain an SQLite version with a bug that can damage a shared database, and the server refuses to run on them.
+Use a supported Node.js version with the SQLite fix for shared databases.
+Start with an empty data directory. To bring existing objects across,
+follow [Copy objects between stores](#copy-objects-between-stores).
 
 ```sh
-git clone https://github.com/Lakehouse-Typescript/s3-typescript && cd s3-typescript
-npm ci && npm run build && npm install --global .
+npm install --global s3-typescript
 export S3_ACCESS_KEY_ID=localadmin
 export S3_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
-s3-platform serve --data-dir ./data
+s3-platform serve --data-dir ./data &
+server_pid=$!
 ```
 
-The endpoint is `http://127.0.0.1:9000`. Any S3 client works with it, such as the AWS CLI:
+Wait for the server to listen on `http://127.0.0.1:9000`. In the same shell,
+use the AWS CLI to create a bucket and upload a small text file.
 
 ```sh
 export AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$S3_SECRET_ACCESS_KEY"
 export AWS_ENDPOINT_URL=http://127.0.0.1:9000 AWS_DEFAULT_REGION=us-east-1
 aws s3 mb s3://lakehouse
-aws s3 cp ./data.parquet s3://lakehouse/data.parquet
+printf 'first event\n' > event.txt
+aws s3 cp event.txt s3://lakehouse/event.txt
+aws s3 cp s3://lakehouse/event.txt -
 ```
 
-Or the AWS SDK:
+The last command prints `first event`. To read the first five bytes from
+Node.js, run `npm install @aws-sdk/client-s3`, save the following as
+`read.mjs` and run `node read.mjs` in the same shell.
 
-```ts
+```js
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const client = new S3Client({
   endpoint: 'http://127.0.0.1:9000',
   region: 'us-east-1',
   forcePathStyle: true,
-  credentials: { accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! },
 });
-const { Body } = await client.send(new GetObjectCommand({ Bucket: 'lakehouse', Key: 'data.parquet', Range: 'bytes=0-3' }));
-console.log(await Body?.transformToByteArray());
+const { Body } = await client.send(new GetObjectCommand({ Bucket: 'lakehouse', Key: 'event.txt', Range: 'bytes=0-4' }));
+console.log(await Body.transformToString()); // first
 ```
+
+Stop the background server with `kill "$server_pid"`.
 
 `s3-platform --help` lists all options. Each one can also come from the environment, such as `S3_DATA_DIR` for `--data-dir`.
 
@@ -297,6 +301,24 @@ aws s3api put-bucket-inventory-configuration --bucket lakehouse --id objects --i
 The first report comes within minutes. `manifest.json` names its files.
 
 **Backup.** Stop the server and copy the data directory, or take a snapshot of the volume, which may happen while the server runs. `s3-platform verify --data-dir ./copy` reads everything and compares it with the checksums.
+
+## Copy objects between stores
+
+Each server opens a data directory in its own storage format. To move objects
+from a store that uses a different format, copy them through the S3 API.
+
+1. Pause writes, finish multipart uploads and back up the source directory.
+2. Run the original server on its own directory. Start the destination server
+   with an empty directory on a separate port and create the destination buckets.
+3. Use a client for each endpoint. For unversioned buckets, read each object
+   with `GetObject` and write it with `PutObject`. Preserve user metadata and
+   content headers.
+4. For versioned buckets, list versions and delete markers. For each key,
+   replay writes and deletes in chronological order. Read each version by ID
+   and copy its content, headers and metadata.
+   Record the destination version IDs for clients that refer to specific versions.
+5. Reapply bucket settings and access grants. Compare keys, sizes, checksums
+   and metadata before switching clients. Keep the original store for rollback.
 
 ## How it stores data
 

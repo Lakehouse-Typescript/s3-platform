@@ -41,9 +41,9 @@ aws s3 cp s3://lakehouse/event.txt -
 
 The last command prints `first event`. To read the first five bytes from
 Node.js, run `npm install @aws-sdk/client-s3`, save the following as
-`read.mjs` and run `node read.mjs` in the same shell.
+`read.mts` and run `node --experimental-strip-types read.mts` in the same shell.
 
-```js
+```ts
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const client = new S3Client({
@@ -52,7 +52,7 @@ const client = new S3Client({
   forcePathStyle: true,
 });
 const { Body } = await client.send(new GetObjectCommand({ Bucket: 'lakehouse', Key: 'event.txt', Range: 'bytes=0-4' }));
-console.log(await Body.transformToString()); // first
+console.log(await Body?.transformToString()); // first
 ```
 
 Stop the background server with `kill "$server_pid"`.

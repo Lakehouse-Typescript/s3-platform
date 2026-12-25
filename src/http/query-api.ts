@@ -70,7 +70,7 @@ function missing(name: string): never { throw new S3Error('InvalidArgument', `Th
 export class Parameters {
   constructor(private readonly form: URLSearchParams, known: readonly string[]) {
     for (const name of form.keys()) {
-      if (name === 'Action' || name === 'Version' || known.includes(name.replace(/\.member\.\d+(?:\.(?:Key|Value))?$/u, '.member'))) continue;
+      if (name === 'Action' || name === 'Version' || known.includes(name.replace(/\.member\.\d+(?:\.(?:Key|Value|arn))?$/u, '.member'))) continue;
       // This is how clients write an empty list.
       if (known.includes(name + '.member') && !form.get(name)) continue;
       throw new S3Error('InvalidArgument', `The parameter ${name} is not supported`);

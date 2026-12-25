@@ -160,8 +160,8 @@ test('refuses what it does not know, and says so in the format of the service', 
   await refused('AuthorizationHeaderMalformed', 400, parameters, 'owner', { service: 's3' });
   for (const wrong of [
     { RoleSessionName: 'a b' }, { RoleArn: 'tables' }, { DurationSeconds: '899' }, { DurationSeconds: '7201' }, { DurationSeconds: 'x' }, { Policy: 'x'.repeat(2049) },
-    // Ignoring one of these would give more access than the caller asked for.
-    { 'PolicyArns.member.1.arn': 'arn:aws:iam::aws:policy/ReadOnlyAccess' }, { TokenCode: '123456' },
+    // Ignoring this would give more access than the caller asked for.
+    { TokenCode: '123456' },
   ]) await refused('ValidationError', 400, { ...parameters, ...wrong }, 'owner');
   await refused('ValidationError', 400, { Action: 'AssumeRole', RoleArn: parameters.RoleArn }, 'owner');
   await refused('MalformedPolicyDocument', 400, { ...parameters, Policy: '{"Statement":[]}' }, 'owner');
@@ -170,6 +170,53 @@ test('refuses what it does not know, and says so in the format of the service', 
   // Without the form, the path belongs to S3.
   assert.equal(errorCode((await s3.raw('POST', '/')).text), 'MethodNotAllowed');
   assert.equal(s3.records.findLast(({ errorCode }) => errorCode === 'MalformedPolicy').operation, 'AssumeRole');
+});
+
+test('managed policies narrow a session down as well, in the version that counts', async () => {
+  const aws = (name) => `arn:aws:iam::aws:policy/${name}`;
+  const iam = async (parameters) => {
+    const { status, text } = await call({ Version: '2010-05-08', ...parameters }, 'owner', { service: 'iam' });
+    assert.equal(status, 200, text);
+    return text;
+  };
+  const put = (Key, user) => s3.put('lakehouse', Key, 'x', {}, user);
+  const read = await assume('tables', catalog, { 'PolicyArns.member.1.arn': aws('AmazonS3ReadOnlyAccess') });
+  assert.equal(await get('a/1', read), 'a/1');
+  await assert.rejects(put('c/1', read), denied);
+  // A session gets no more than its role, whatever the managed policies allow.
+  const admin = await assume('tables', catalog, { 'PolicyArns.member.1.arn': aws('AdministratorAccess') });
+  await put('c/1', admin);
+  await assert.rejects(s3.run('ListBuckets', {}, admin), denied);
+
+  // Any of the session policies can allow.
+  const writes = (prefix) => JSON.stringify(document(allow('s3:PutObject', `arn:aws:s3:::lakehouse/${prefix}/*`)));
+  const PolicyArn = element(await iam({ Action: 'CreatePolicy', PolicyName: 'session-writes', PolicyDocument: writes('c') }), 'Arn');
+  const both = await assume('tables', catalog, { Policy: JSON.stringify(document(allow('s3:GetObject', 'arn:aws:s3:::lakehouse/a/*'))), 'PolicyArns.member.1.arn': PolicyArn });
+  assert.equal(await get('a/1', both), 'a/1');
+  await assert.rejects(get('b/1', both), denied);
+  await put('c/2', both);
+  await assert.rejects(put('d/1', both), denied);
+  // A new version counts from the next request on, and a policy that is gone allows nothing.
+  await iam({ Action: 'CreatePolicyVersion', PolicyArn, PolicyDocument: writes('d'), SetAsDefault: 'true' });
+  await put('d/1', both);
+  await assert.rejects(put('c/2', both), denied);
+  await iam({ Action: 'DeletePolicyVersion', PolicyArn, VersionId: 'v1' });
+  await iam({ Action: 'DeletePolicy', PolicyArn });
+  await assert.rejects(put('d/1', both), denied);
+  assert.equal(await get('a/1', both), 'a/1');
+
+  // A federated user gets the part of the user's permissions that the policies allow.
+  const federated = await credentials({ Action: 'GetFederationToken', Name: 'ana', 'PolicyArns.member.1.arn': aws('AmazonS3ReadOnlyAccess') }, vendor);
+  assert.equal(await get('a/1', federated), 'a/1');
+  await assert.rejects(put('c/3', federated), denied);
+
+  const parameters = { Action: 'AssumeRole', RoleArn: arn(first, 'tables'), RoleSessionName: 'job' };
+  const many = Object.fromEntries(Array.from({ length: 11 }, (_, index) => [`PolicyArns.member.${index + 1}.arn`, aws('AmazonS3ReadOnlyAccess')]));
+  for (const wrong of [
+    { 'PolicyArns.member.1.arn': aws('ReadOnlyAccess') }, { 'PolicyArns.member.1.arn': PolicyArn }, { 'PolicyArns.member.1.arn': 'policy' },
+    { 'PolicyArns.member.1.arn': `arn:aws:iam::${users.other.account}:policy/session-writes` }, { 'PolicyArns.member.2.arn': aws('AmazonS3ReadOnlyAccess') }, many,
+  ]) await refused('ValidationError', 400, { ...parameters, ...wrong }, catalog);
+  await refused('ValidationError', 400, { Action: 'GetFederationToken', Name: 'ana', 'PolicyArns.member.1.arn': aws('Missing') }, vendor);
 });
 
 test('tokens cannot be changed, mixed or used for longer', async (t) => {

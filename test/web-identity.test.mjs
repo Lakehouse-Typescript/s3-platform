@@ -79,6 +79,10 @@ test('a token of an identity provider gives a session of a role', async () => {
   // A policy takes away from the session.
   const narrow = await session(ask(role, provider.token(), { Policy: JSON.stringify(document(allow('s3:ListBucket', '*'))), DurationSeconds: '900' }));
   await assert.rejects(get('red/1', narrow), denied);
+  const managed = (name) => session(ask(role, provider.token(), { 'PolicyArns.member.1.arn': `arn:aws:iam::aws:policy/${name}` }));
+  await assert.rejects(get('red/1', await managed('IAMReadOnlyAccess')), denied);
+  assert.equal(await get('red/1', await managed('AmazonS3ReadOnlyAccess')), 'red/1');
+  await refused('ValidationError', 400, ask(role, provider.token(), { 'PolicyArns.member.1.arn': 'arn:aws:iam::aws:policy/Missing' }));
   await refused('ValidationError', 400, ask(role, provider.token(), { DurationSeconds: '3601' }));
   await refused('ValidationError', 400, ask(role, provider.token(), { ProviderId: 'www.amazon.com' }));
   await refused('ValidationError', 400, sts({ Action: 'AssumeRoleWithWebIdentity', RoleArn: role, RoleSessionName: 'job' }));

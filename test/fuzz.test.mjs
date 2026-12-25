@@ -399,11 +399,12 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
     const roleArn = () => mostly([`arn:aws:iam::${account}:role/r1`, `arn:aws:iam::${account}:role/r2`], [`arn:aws:iam::${account}:role/missing`, 'arn:aws:iam::222222222222:role/r1', 'x']);
     const duration = () => sometimes({ DurationSeconds: mostly(['900', '3600'], ['899', '129601', 'x']) });
     const sessionPolicy = () => sometimes({ Policy: policy() });
+    const managedPolicies = () => sometimes(Object.fromEntries(some(3, (_, index) => [`PolicyArns.member.${mostly([index + 1], [index + 2])}.arn`, policyArn()])));
     const tokens = {
-      AssumeRole: () => ({ RoleArn: roleArn(), RoleSessionName: mostly(['job', 'fuzz'], ['', 'x'.repeat(100), 'a b']), ...duration(), ...sessionPolicy(),
+      AssumeRole: () => ({ RoleArn: roleArn(), RoleSessionName: mostly(['job', 'fuzz'], ['', 'x'.repeat(100), 'a b']), ...duration(), ...sessionPolicy(), ...managedPolicies(),
         ...sometimes({ ExternalId: 'e' }), ...sometimes(tags()), ...sometimes({ 'TransitiveTagKeys.member.1': 'team' }) }),
       GetSessionToken: duration, GetCallerIdentity: () => ({}),
-      GetFederationToken: () => ({ Name: mostly(['fed'], ['', 'x'.repeat(40)]), ...duration(), ...sessionPolicy(), ...sometimes(tags()) }),
+      GetFederationToken: () => ({ Name: mostly(['fed'], ['', 'x'.repeat(40)]), ...duration(), ...sessionPolicy(), ...managedPolicies(), ...sometimes(tags()) }),
     };
     const now = () => Math.floor(Date.now() / 1000);
     /** Tokens of the provider with random claims, and tokens that nobody may take for its own. */
@@ -445,7 +446,7 @@ test('random calls of IAM and STS, and random policies, are refused or followed,
           if ((await call('CreateRole', { RoleName: name, AssumeRolePolicyDocument: trust })).status !== 200) await call('UpdateAssumeRolePolicy', { RoleName: name, PolicyDocument: trust });
           await call('AttachRolePolicy', { RoleName: name, PolicyArn: 'arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess' });
         }
-        const parameters = { RoleArn: roleArn(), RoleSessionName: 'job', WebIdentityToken: webTokens[kind](), ...sometimes({ Policy: policy() }) };
+        const parameters = { RoleArn: roleArn(), RoleSessionName: 'job', WebIdentityToken: webTokens[kind](), ...sometimes({ Policy: policy() }), ...managedPolicies() };
         const result = await call('AssumeRoleWithWebIdentity', parameters, null, 'sts');
         assert.ok(result.status !== 200 || kind === 'good', `a token that is ${kind} got a session: ${result.text}`);
         if (result.status === 200) {

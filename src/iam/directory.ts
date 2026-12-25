@@ -1,4 +1,5 @@
 import { Identities, type AccountIdentities, type ProviderRecord, type RoleRecord, type UserRecord } from './identities.js';
+import { awsPolicies } from './managed-policies.js';
 import { parsePolicy, type Policy } from './policy.js';
 import { rootPrincipal, type Account, type AccountDirectory, type Principal } from './principal.js';
 import type { IdentityProvider, IdentitySource, Role } from './sessions.js';
@@ -52,6 +53,13 @@ class Snapshot {
   provider(arn: string): ProviderRecord | undefined {
     const account = this.accounts.byId(arn.split(':')[4] ?? '');
     return account && this.identities.account(account.id).findProvider(arn);
+  }
+
+  managedPolicy(arn: string): Policy | undefined {
+    const id = arn.split(':')[4] ?? '';
+    const account = this.accounts.byId(id);
+    const document = account ? this.identities.account(account.id).managedDocument(arn) : id === 'aws' ? awsPolicies.get(arn)?.document : undefined;
+    return document === undefined ? undefined : this.parse([document])[0];
   }
 
   private principal(identities: AccountIdentities, user: UserRecord | undefined): Principal | undefined {
@@ -118,6 +126,7 @@ export class IdentityDirectory implements IdentitySource {
   credential(accessKeyId: string): AccessCredential | undefined { return this.snapshot().credential(accessKeyId); }
   role(arn: string): Role | undefined { return this.snapshot().role(arn); }
   provider(arn: string): IdentityProvider | undefined { return this.snapshot().provider(arn); }
+  managedPolicy(arn: string): Policy | undefined { return this.snapshot().managedPolicy(arn); }
 
   /** The identities of an account. Use change() to change them. */
   account(id: string): AccountIdentities { return this.snapshot().identities.account(id); }

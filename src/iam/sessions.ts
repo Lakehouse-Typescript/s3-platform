@@ -35,6 +35,8 @@ export interface IdentitySource {
   role(arn: string): Role | undefined;
   /** Finds an identity provider by its ARN. */
   provider(arn: string): IdentityProvider | undefined;
+  /** Finds a managed policy by its ARN, in the version that counts. Without this, sessions cannot be limited by managed policies. */
+  managedPolicy?(arn: string): Policy | undefined;
   /** Changes whenever keys, roles, providers or permissions do. */
   readonly revision: number;
 }
@@ -50,17 +52,19 @@ export interface TemporaryCredentials {
 
 /**
  * What a session is allowed to do: what a role may, what the owner of the access key may, or the part
- * of the latter that a policy names. A policy is optional for the first kind, and only takes away.
+ * of the latter that its policies name. Session policies are optional for the first kind, and only take away.
+ * A session policy is the text of one, or the ARN of a managed policy in the version that counts at the time.
  * Tags count for policies like those of the role or user, and win over them.
  */
 export type SessionRequest =
   | {
-    readonly type: 'role'; readonly role: string; readonly name: string; readonly policy?: string; readonly tags?: Readonly<Record<string, string>>;
+    readonly type: 'role'; readonly role: string; readonly name: string; readonly policy?: string; readonly policyArns?: readonly string[];
+    readonly tags?: Readonly<Record<string, string>>;
     /** The keys of the tags that go on to further sessions. */
     readonly transitive?: readonly string[];
   }
   | { readonly type: 'user' }
-  | { readonly type: 'federated'; readonly name: string; readonly policy?: string; readonly tags?: Readonly<Record<string, string>> };
+  | { readonly type: 'federated'; readonly name: string; readonly policy?: string; readonly policyArns?: readonly string[]; readonly tags?: Readonly<Record<string, string>> };
 
 /** The contents of a session token. */
 interface SessionClaims {
@@ -106,6 +110,7 @@ export class SessionIssuer {
   /** Finds a role by its ARN. */
   role(arn: string): Role | undefined { return this.source.role(arn); }
   provider(arn: string): IdentityProvider | undefined { return this.source.provider(arn); }
+  managedPolicy(arn: string): Policy | undefined { return this.source.managedPolicy?.(arn); }
 
   /** Creates credentials in the name of a permanent access key, or of an identity provider given by its ARN. The caller has checked that its owner may have them. */
   issue(issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
@@ -174,8 +179,11 @@ export class SessionIssuer {
     const parent = session.type === 'role' ? undefined : this.source.credential(issuer)?.principal;
     if (session.type !== 'role' && !parent?.account) throw invalidToken();
     if (session.type === 'user') return { ...parent!, issuedAt };
-    const { name, policy, tags = {} } = session;
-    const sessionPolicies = policy === undefined ? undefined : [parsePolicy(policy, { kind: 'identity' })];
+    const { name, policy, policyArns, tags = {} } = session;
+    // A managed policy that is gone allows nothing any more.
+    const sessionPolicies = policy === undefined && policyArns === undefined ? undefined : [
+      ...policy === undefined ? [] : [parsePolicy(policy, { kind: 'identity' })], ...(policyArns ?? []).flatMap((arn) => this.managedPolicy(arn) ?? []),
+    ];
     if (session.type === 'federated') {
       const account = parent!.account!;
       return {

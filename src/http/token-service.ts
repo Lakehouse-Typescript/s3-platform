@@ -15,15 +15,25 @@ const maximumChainedSeconds = hour;
 /** A session token holds its policy and tags, and clients send it in a header with every request. */
 const maximumPackedBytes = 6144;
 const roleArnPattern = /^arn:[\w:/+=,.@-]{16,2044}$/u;
+const policyArnPattern = /^arn:aws:iam::(?:aws|[\w-]{1,64}):policy\/[\u0021-\u007e]{1,1024}$/u;
+/** How many managed policies a session can have, as at AWS. */
+const maximumPolicyArns = 10;
 const sessionNamePattern = /^[\w+=,.@-]{2,64}$/u;
 /** The claim that holds session tags. */
 const tagsClaim = 'https://aws.amazon.com/tags';
 
 function invalidArgument(message: string): never { throw new S3Error('InvalidArgument', message); }
 
-function policyParameter(parameters: Parameters): { readonly policy?: string } {
+/** The session policies that a call names: a policy, managed policies of the account or of AWS, or both. */
+function sessionPolicies({ context, parameters }: QueryCall, account: string): { readonly policy?: string; readonly policyArns?: readonly string[] } {
   const policy = parameters.text('Policy', /^[\t\n\r\u0020-\u00ff]{1,2048}$/u);
-  return policy === undefined ? {} : { policy };
+  const policyArns = parameters.list('PolicyArns', (item) => parameters.text(item + '.arn', policyArnPattern));
+  if (policyArns.length > maximumPolicyArns) invalidArgument(`A session can have at most ${maximumPolicyArns} managed policies`);
+  for (const arn of policyArns) {
+    const owner = arn.split(':')[4];
+    if (owner !== 'aws' && owner !== account || !context.settings.sessions?.managedPolicy(arn)) invalidArgument(`Policy ${arn} does not exist or is not attachable`);
+  }
+  return { ...(policy === undefined ? {} : { policy }), ...(policyArns.length ? { policyArns } : {}) };
 }
 
 const duration = (parameters: Parameters, standard: number, maximum: number) => parameters.integer('DurationSeconds', 900, maximum, Math.min(standard, maximum));
@@ -40,8 +50,10 @@ function roleSessionXml(credentials: TemporaryCredentials): string {
 
 function issue({ settings: { sessions } }: RequestContext, issuer: string, session: SessionRequest, seconds: number): TemporaryCredentials {
   if (!sessions) throw new S3Error('NotImplemented', 'This server does not issue temporary credentials');
-  const { policy = '', tags = {} } = session.type === 'user' ? {} : session;
-  if (Buffer.byteLength(policy + JSON.stringify(tags)) > maximumPackedBytes) throw new S3Error('LimitExceeded', 'The policy and the tags of the session are too large together');
+  const { policy = '', policyArns = [], tags = {} } = session.type === 'user' ? {} : session;
+  if (Buffer.byteLength(policy + policyArns.join('') + JSON.stringify(tags)) > maximumPackedBytes) {
+    throw new S3Error('LimitExceeded', 'The policies and the tags of the session are too large together');
+  }
   return sessions.issue(issuer, session, seconds);
 }
 
@@ -96,14 +108,15 @@ function assertMayAssume(context: RequestContext, action: string, arn: string, t
   return role!.maximumSeconds;
 }
 
-function assumeRole({ context, parameters, issuer, temporary }: QueryCall): string {
+function assumeRole(call: QueryCall): string {
+  const { context, parameters, issuer, temporary } = call;
   const role = parameters.required('RoleArn', roleArnPattern);
   const name = parameters.required('RoleSessionName', sessionNamePattern);
   const externalId = parameters.text('ExternalId', /^[\w+=,.@:/-]{2,1224}$/u);
   const tags = sessionTags(context.principal, parameters.tags(), parameters.tagKeys('TransitiveTagKeys'));
   const maximum = assertMayAssume(context, 'sts:AssumeRole', role, tags, { 'sts:externalid': externalId, 'sts:rolesessionname': name });
   const seconds = duration(parameters, hour, temporary ? Math.min(maximum, maximumChainedSeconds) : maximum);
-  return roleSessionXml(issue(context, issuer, { type: 'role', role, name, ...policyParameter(parameters), ...tags }, seconds));
+  return roleSessionXml(issue(context, issuer, { type: 'role', role, name, ...sessionPolicies(call, role.split(':')[4]!), ...tags }, seconds));
 }
 
 /** Reads the session tags in a token, either from one claim or from a claim for each of them, as AWS does. */
@@ -134,7 +147,8 @@ function tokenConditions(provider: string, claims: TokenClaims): Conditions {
   }));
 }
 
-async function assumeRoleWithWebIdentity({ context, parameters }: QueryCall): Promise<string> {
+async function assumeRoleWithWebIdentity(call: QueryCall): Promise<string> {
+  const { context, parameters } = call;
   const { accounts, sessions, tokenVerifier } = context.settings;
   const role = parameters.required('RoleArn', roleArnPattern);
   const name = parameters.required('RoleSessionName', sessionNamePattern);
@@ -154,7 +168,7 @@ async function assumeRoleWithWebIdentity({ context, parameters }: QueryCall): Pr
   const { items, transitive } = tokenTags(claims);
   const tags = sessionTags(principal, items, transitive);
   const maximum = assertMayAssume(context, 'sts:AssumeRoleWithWebIdentity', role, tags, { ...tokenConditions(url, claims), 'sts:rolesessionname': name });
-  const credentials = issue(context, arn, { type: 'role', role, name, ...policyParameter(parameters), ...tags }, duration(parameters, hour, maximum));
+  const credentials = issue(context, arn, { type: 'role', role, name, ...sessionPolicies(call, accountId), ...tags }, duration(parameters, hour, maximum));
   return roleSessionXml(credentials) + xmlElement('SubjectFromWebIdentityToken', sub) + xmlElement('Provider', iss) + xmlElement('Audience', audience);
 }
 
@@ -163,7 +177,8 @@ function getSessionToken({ context, parameters, issuer, temporary }: QueryCall):
   return credentialsXml(issue(context, issuer, { type: 'user' }, duration(parameters, day / 2, 1.5 * day)));
 }
 
-function getFederationToken({ context, parameters, issuer, temporary }: QueryCall): string {
+function getFederationToken(call: QueryCall): string {
+  const { context, parameters, issuer, temporary } = call;
   const { principal } = context;
   const name = parameters.required('Name', /^[\w+=,.@-]{2,32}$/u);
   if (temporary) throw new S3Error('AccessDenied', 'Cannot call GetFederationToken with session credentials');
@@ -173,7 +188,7 @@ function getFederationToken({ context, parameters, issuer, temporary }: QueryCal
   for (const action of actionsFor('sts:GetFederationToken', tags)) {
     if (identityDecision(principal, { principal, action, resource, condition }) !== 'allow') denied(principal, action, resource);
   }
-  const credentials = issue(context, issuer, { type: 'federated', name, ...policyParameter(parameters), tags: tags.tags }, duration(parameters, day / 2, 1.5 * day));
+  const credentials = issue(context, issuer, { type: 'federated', name, ...sessionPolicies(call, principal.account!.id), tags: tags.tags }, duration(parameters, day / 2, 1.5 * day));
   const { arn, userId } = credentials.principal;
   return credentialsXml(credentials) + xmlWrap('FederatedUser', xmlElement('Arn', arn) + xmlElement('FederatedUserId', userId));
 }
@@ -192,10 +207,14 @@ export const tokenService: QueryService = {
     NotImplemented: ['InvalidAction', 400],
   },
   actions: {
-    AssumeRole: { parameters: ['RoleArn', 'RoleSessionName', 'DurationSeconds', 'Policy', 'ExternalId', 'Tags.member', 'TransitiveTagKeys.member'], run: assumeRole },
-    AssumeRoleWithWebIdentity: { parameters: ['RoleArn', 'RoleSessionName', 'WebIdentityToken', 'DurationSeconds', 'Policy'], unsigned: true, run: assumeRoleWithWebIdentity },
+    AssumeRole: {
+      parameters: ['RoleArn', 'RoleSessionName', 'DurationSeconds', 'Policy', 'PolicyArns.member', 'ExternalId', 'Tags.member', 'TransitiveTagKeys.member'], run: assumeRole,
+    },
+    AssumeRoleWithWebIdentity: {
+      parameters: ['RoleArn', 'RoleSessionName', 'WebIdentityToken', 'DurationSeconds', 'Policy', 'PolicyArns.member'], unsigned: true, run: assumeRoleWithWebIdentity,
+    },
     GetCallerIdentity: { parameters: [], run: getCallerIdentity },
-    GetFederationToken: { parameters: ['Name', 'DurationSeconds', 'Policy', 'Tags.member'], run: getFederationToken },
+    GetFederationToken: { parameters: ['Name', 'DurationSeconds', 'Policy', 'PolicyArns.member', 'Tags.member'], run: getFederationToken },
     GetSessionToken: { parameters: ['DurationSeconds'], run: getSessionToken },
   },
 };

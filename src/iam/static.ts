@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { S3Credential } from '../protocol/sigv4.js';
 import { s3Actions, type S3Action } from './actions.js';
 import { IdentityDirectory, type IdentityStore } from './directory.js';
+import { awsPolicies } from './managed-policies.js';
 import { parsePolicy, type Policy } from './policy.js';
 import { accountDirectory, rootPrincipal, type Account, type AccountDirectory, type Principal } from './principal.js';
 import { SessionIssuer, type Role } from './sessions.js';
@@ -192,6 +193,7 @@ export function createStaticAuthenticator(
   const credential = (accessKeyId: string) => entries.get(accessKeyId) ?? identities?.credential(accessKeyId);
   const sessions = new SessionIssuer({
     credential, role: (arn) => roles.get(arn) ?? identities?.role(arn), provider: (arn) => identities?.provider(arn), get revision() { return identities?.revision ?? 0; },
+    managedPolicy: (arn) => identities ? identities.managedPolicy(arn) : awsPolicy(arn),
   }, sessionSecret ?? store?.sessionSecret() ?? randomBytes(32).toString('base64url'));
   const inUse = [...entries.values(), ...roles.values()].flatMap(({ principal, account }: { principal?: Principal; account?: Account }) => principal?.account ?? account ?? []);
   return {
@@ -199,6 +201,15 @@ export function createStaticAuthenticator(
     resolveCredential: (accessKeyId, sessionToken) => credential(accessKeyId) ??
       (sessionToken === undefined ? undefined : sessions.resolve(accessKeyId, sessionToken)),
   };
+}
+
+const parsedAwsPolicies = new Map<string, Policy>();
+/** A policy of AWS, for servers without the IAM API. */
+function awsPolicy(arn: string): Policy | undefined {
+  const document = awsPolicies.get(arn)?.document;
+  if (document === undefined) return undefined;
+  if (!parsedAwsPolicies.has(arn)) parsedAwsPolicies.set(arn, parsePolicy(document, { kind: 'identity', stored: true }));
+  return parsedAwsPolicies.get(arn);
 }
 
 /** Prepares the policies of a key or role. */

@@ -374,6 +374,14 @@ to four in flight. Reusing one target object for several bucket ARNs shares
 its two slots. Pick the per-target value with the total outbound capacity
 in mind.
 
+## Own the server and store
+
+Import `createS3Server`, `createS3RequestHandler` and `attachS3Handler` from
+`s3-typescript/http`. Import `FileObjectStore` and the storage contracts from
+`s3-typescript/storage`. The application that opens a store owns it. Stop accepting
+requests and await server shutdown before `await store.close()`. A store opened
+with `await using` closes at the end of its scope.
+
 ## Development
 
 ```sh

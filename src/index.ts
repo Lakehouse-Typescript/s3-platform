@@ -1,5 +1,5 @@
-export { attachS3Handler, createS3RequestHandler, createS3Server, type S3RequestHandler } from './http/server.js';
-export type { ObjectEvent, RelatedObject, RequestRecord, S3AuthorizationRequest, S3ServerOptions } from './http/options.js';
+export * from './http-api.js';
+
 export type { S3Action } from './iam/actions.js';
 export {
   createAccount, createStaticAuthenticator, type AccessCredential, type AccessGrant, type AccountConfiguration, type AuthenticatorOptions, type RoleConfiguration,
@@ -24,8 +24,4 @@ export { assertWriteConditions } from './protocol/conditions.js';
 export type { CredentialResolver, S3Credential, SignatureOptions } from './protocol/sigv4.js';
 export type { ChecksumAlgorithm, Checksums, ChecksumType } from './protocol/checksums.js';
 export { objectBody, type BodyDigests, type ObjectBody } from './protocol/body.js';
-export { FileObjectStore, type FileObjectStoreOptions, type VerificationReport } from './storage/file-store.js';
-export type { EventTargets } from './storage/notifications.js';
-export type { ReplicationResult, ReplicationScan, ReplicationTargets } from './storage/replication.js';
-export type { ExistingVersions } from './storage/writer-protocol.js';
-export type * from './storage/types.js';
+export * from './storage-api.js';

@@ -8,12 +8,18 @@ A self-hosted object storage server that speaks the S3 API, written in TypeScrip
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
 
+## Upgrading from 0.1.0
+
+Version 0.2.0 uses a new storage format. For a fresh installation, start with an empty data directory.
+
+To keep existing data, pause writes, finish multipart uploads and back up the 0.1.0 directory. Run 0.1.0 on its original directory and 0.2.0 on a separate directory and port. Create the destination buckets and use an S3 client with one connection per endpoint to read each object with `GetObject` and write it with `PutObject`. Preserve user metadata and content headers. Reapply bucket settings and access grants, then compare keys, sizes, checksums and metadata before switching clients. Keep the original directory for rollback.
+
 ## Quick start
 
 You need Node.js 22.22.3, 24.15.0, 25.8.1 or newer. Earlier releases contain an SQLite version with a bug that can damage a shared database, and the server refuses to run on them.
 
 ```sh
-git clone https://github.com/fallintoplace/s3-typescript && cd s3-typescript
+git clone https://github.com/Lakehouse-Typescript/s3-typescript && cd s3-typescript
 npm ci && npm run build && npm install --global .
 export S3_ACCESS_KEY_ID=localadmin
 export S3_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
@@ -214,22 +220,31 @@ For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
 ## Library
 
 ```ts
-import { createS3Server, createStaticAuthenticator, FileObjectStore } from 's3-typescript';
+import { createServer } from 'node:http';
+import { attachS3Handler, createS3RequestHandler, createStaticAuthenticator, FileObjectStore } from 's3-typescript';
 
 const store = await FileObjectStore.open({ directory: './data' });
 const keys = [{ accessKeyId: 'localadmin', secretAccessKey: process.env.S3_SECRET_ACCESS_KEY! }];
-const server = createS3Server({
+const handler = createS3RequestHandler({
   store,
   region: 'us-east-1',
   // The store keeps what the IAM API creates, and the secret that session tokens are signed with.
   ...createStaticAuthenticator(keys, { store }),
   onError: (error, requestId) => console.error(requestId, error),
 });
+const server = createServer({ maxHeaderSize: 65_536 });
+attachS3Handler(server, handler);
 server.listen(9000, '127.0.0.1');
 
-process.once('SIGTERM', () => server.close(() => void store.close()));
+async function close() {
+  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  await handler.waitForIdle();
+  await store.close();
+}
+process.once('SIGTERM', () => void close());
 ```
 
+- `createS3Server(options)` creates a ready-to-use HTTP server. The example above gives you direct control over shutdown.
 - To look up keys elsewhere, pass your own `resolveCredential`. It may be asynchronous. `authorize` adds a last check to every S3 request.
 - `tokenVerifier: new TokenVerifier(['https://keycloak.example.com/realms/main'])` accepts the tokens of these identity providers. A second argument sets the `fetch` function that gets their keys.
 - `createS3RequestHandler` gives a handler for a server that you already have, and `attachS3Handler` connects it.

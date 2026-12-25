@@ -3,6 +3,10 @@
   "version": "0.2.0",
   "description": "A self-hosted S3-compatible object storage server written in TypeScript.",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/s3-typescript.git"
+  },
   "license": "Apache-2.0",
   "engines": {
     "node": "^22.22.3 || ^24.15.0 || >=25.8.1"
@@ -29,6 +33,7 @@
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.json && node scripts/prepare-bin.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:ci": "npm run build && node --test test/access.test.mjs test/body.test.mjs test/checksum.test.mjs test/interop.test.mjs test/protocol.test.mjs test/readme.test.mjs test/server.test.mjs test/signature.test.mjs test/storage.test.mjs test/storage-integrity.test.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
     "coverage": "npm run build && c8 --all --src dist --include 'dist/**/*.js' --exclude dist/http/options.js --exclude dist/services/documents.js --exclude dist/storage/types.js --reporter=text --reporter=json --check-coverage --lines 98 --statements 98 --functions 97 --branches 92 node --test test/*.test.mjs",
     "test:power": "npm run build && node --test test/power-failure/*.test.mjs",

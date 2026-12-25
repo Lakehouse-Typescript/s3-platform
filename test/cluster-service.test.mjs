@@ -610,13 +610,13 @@ test('every node scrubs its files, and repairs encrypted ones as well', async (t
   const leader = await cluster.leader();
   const follower = cluster.names.find((name) => name !== leader);
   await cluster.run(leader, 'CreateBucket', { Bucket: 'scrub' });
-  const bodies = { plain: randomBytes(400_000), secret: randomBytes(400_000) };
-  await cluster.run(leader, 'PutObject', { Bucket: 'scrub', Key: 'plain', Body: bodies.plain });
-  await cluster.run(leader, 'PutObject', { Bucket: 'scrub', Key: 'secret', Body: bodies.secret, ServerSideEncryption: 'AES256' });
-  await untilEveryNodeHasCrcs(cluster, 2);
+  // More damaged files than are repaired at once.
+  const bodies = Object.fromEntries(['plain', 'secret', 'p1', 'p2', 'p3', 'p4'].map((Key) => [Key, randomBytes(400_000)]));
+  for (const [Key, Body] of Object.entries(bodies)) await cluster.run(leader, 'PutObject', { Bucket: 'scrub', Key, Body, ...(Key === 'secret' ? { ServerSideEncryption: 'AES256' } : {}) });
+  await untilEveryNodeHasCrcs(cluster, 6);
   await cluster.settled();
   const files = await dataFiles(cluster, follower);
-  assert.equal(files.length, 2);
+  assert.equal(files.length, 6);
   const good = await Promise.all(files.map((file) => readFile(pathOf(cluster, leader, file))));
   for (const file of files) {
     const bytes = await readFile(pathOf(cluster, follower, file));
@@ -627,9 +627,9 @@ test('every node scrubs its files, and repairs encrypted ones as well', async (t
   await eventually(async () => { for (const [index, file] of files.entries()) assert.ok((await readFile(pathOf(cluster, follower, file))).equals(good[index]), file); }, 30_000);
   await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "plain" is damaged on this node/u));
   await eventually(() => assert.match(cluster.nodes.get(follower).output, /The data of "secret" is damaged on this node/u));
-  await eventually(async () => assert.equal((await cluster.metrics(follower)).s3_repaired_files_total, 2));
-  await eventually(async () => assert.ok((await cluster.metrics(follower)).s3_scrubbed_bytes_total > 800_000));
-  for (const Key of ['plain', 'secret']) {
+  await eventually(async () => assert.equal((await cluster.metrics(follower)).s3_repaired_files_total, 6));
+  await eventually(async () => assert.ok((await cluster.metrics(follower)).s3_scrubbed_bytes_total > 2_400_000));
+  for (const Key of Object.keys(bodies)) {
     const { Body } = await cluster.run(follower, 'GetObject', { Bucket: 'scrub', Key });
     assert.ok(Buffer.from(await Body.transformToByteArray()).equals(bodies[Key]), Key);
   }
@@ -681,4 +681,27 @@ test('a node that fetches a damaged copy of a file fetches a good one instead', 
   await eventually(async () => assert.ok((await readFile(pathOf(cluster, away, file))).equals(good)), 20_000);
   await cluster.settled();
   await eventually(() => assert.match(cluster.nodes.get(away).output, /that this node fetched is damaged, and is fetched again from another node/u));
+});
+
+test('a node whose fetched copy is damaged while no good one can be had keeps trying', async (t) => {
+  const cluster = await startCluster();
+  t.after(() => cluster.stop());
+  const leader = await cluster.leader();
+  const [away, other] = cluster.names.filter((name) => name !== leader);
+  await cluster.run(leader, 'CreateBucket', { Bucket: 'fetch' });
+  await cluster.settled();
+  await cluster.kill(away);
+  await cluster.run(leader, 'PutObject', { Bucket: 'fetch', Key: 'a', Body: randomBytes(1_300_000) });
+  await eventually(async () => assert.equal((await dataFiles(cluster, other)).length, 1));
+  const [file] = await dataFiles(cluster, leader);
+  const good = await readFile(pathOf(cluster, other, file));
+  const bytes = Buffer.from(good);
+  bytes[1_000_000] ^= 1;
+  await writeFile(pathOf(cluster, leader, file), bytes);
+  // The only good copy is away while the node fetches the damaged one.
+  await cluster.kill(other);
+  cluster.start(away);
+  await eventually(() => assert.match(cluster.nodes.get(away).output, /could not be repaired, because no other node has a good copy/u), 30_000);
+  cluster.start(other);
+  await eventually(async () => assert.ok((await readFile(pathOf(cluster, away, file))).equals(good)), 60_000);
 });

@@ -14,7 +14,7 @@ import type { Role } from './raft.js';
 import { Transport, type ClusterConfiguration } from './transport.js';
 import type { S3RequestHandler } from '../http/server.js';
 import { S3Error } from '../protocol/errors.js';
-import { blockBytes, isMissing, type BlobFiles, type BlobSource, type FileCopies, type FileCopy } from '../storage/blob-files.js';
+import { blockBytes, isMissing, repairOf, type BlobFiles, type BlobSource, type CrcWindows, type FileCopies, type FileCopy } from '../storage/blob-files.js';
 import { blockCrcs } from '../storage/block-check.js';
 import type { ThreadClient } from '../storage/thread-client.js';
 
@@ -27,6 +27,11 @@ const lagMs = 1000;
 /** The leader ends an upload whose client is silent for five minutes. */
 const uploadIdleMs = 360_000;
 const fetchIdleMs = 30_000;
+/** Files that could not be fetched are tried again after this. One whose copies are all damaged waits twice as long each time, up to the second number. */
+const [fetchPauseMs, longestFetchPauseMs] = [2000, 60_000];
+
+/** Every copy of a file that this node fetched was damaged. Asking again at once would not help. */
+class DamagedCopiesError extends Error {}
 const parallelFetches = 4;
 
 export interface Leadership { readonly role: Role; readonly leader?: string; readonly term: number }
@@ -135,6 +140,8 @@ export class ClusterNode implements FileCopies {
   private installing = false;
   private fetching: Promise<void> | undefined;
   private fetchWanted = false;
+  /** Files whose copies were damaged: how often in a row, and when they are tried again. */
+  private readonly failedFetches = new Map<string, { count: number; at: number }>();
   private readonly confirmation = new Rounds(() => this.command('confirm', undefined));
   private readonly approach = new Rounds(() => this.askLeader());
   private laggingUntil = -Infinity;
@@ -506,10 +513,10 @@ export class ClusterNode implements FileCopies {
   }
 
   /** Replaces a damaged file with the copy of another node, once every block of it matches its CRC. The CRCs also say how long it is, to a block. */
-  async replace(file: string, crcs: Uint8Array, signal?: AbortSignal): Promise<void> {
-    const expected = Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength);
-    const temporary = join(this.options.directory, `repairing-${randomUUID()}`);
+  async replace(file: string, crcs: CrcWindows, signal?: AbortSignal): Promise<void> {
     const target = this.options.files().path(file);
+    // In the same directory, which may be on another disk than the rest.
+    const temporary = repairOf(target);
     let failure: unknown;
     for (const node of this.holders()) {
       let source: RemoteSource | undefined;
@@ -519,7 +526,7 @@ export class ClusterNode implements FileCopies {
         head.resume();
         if (head.statusCode !== 200) continue;
         const size = Number(head.headers['content-length']);
-        if (!Number.isSafeInteger(size) || Math.ceil(size / blockBytes) !== crcs.byteLength / 4) throw new Error(`The copy on ${node} has another size`);
+        if (!Number.isSafeInteger(size) || Math.ceil(size / blockBytes) !== crcs.blocks) throw new Error(`The copy on ${node} has another size`);
         source = await RemoteSource.open(this.transport, [node], file);
         if (!source) continue;
         for (let position = 0; position < size; position += repairBytes) {
@@ -528,7 +535,9 @@ export class ClusterNode implements FileCopies {
           if (piece.byteLength !== Math.min(repairBytes, size - position)) throw new Error(`${node} sent too little`);
           const found = await blockCrcs(piece, blockBytes);
           for (let index = 0; index < found.length; index++) {
-            if (found[index] !== expected.readUInt32BE((position / blockBytes + index) * 4)) throw new Error(`The copy on ${node} is damaged as well`);
+            const expected = crcs.at(position / blockBytes + index);
+            if (expected === undefined) throw new Error(`The object of the file ${file} has been deleted`);
+            if (found[index] !== expected) throw new Error(`The copy on ${node} is damaged as well`);
           }
           for (let offset = 0; offset < piece.byteLength;) offset += (await handle.write(piece, offset, piece.byteLength - offset, position + offset)).bytesWritten;
         }
@@ -573,11 +582,23 @@ export class ClusterNode implements FileCopies {
         await this.options.settled();
         await Promise.all(Array.from({ length: parallelFetches }, async () => {
           for (let file = files.pop(); file !== undefined && !this.closing.signal.aborted; file = files.pop()) {
-            try { await this.fetch(file); } catch { failed = true; }
+            const earlier = this.failedFetches.get(file);
+            if (earlier && earlier.at > performance.now()) { failed = true; continue; }
+            try {
+              await this.fetch(file);
+              this.failedFetches.delete(file);
+            } catch (error) {
+              failed = true;
+              if (!(error instanceof DamagedCopiesError)) continue;
+              const count = (earlier?.count ?? 0) + 1;
+              this.failedFetches.set(file, { count, at: performance.now() + Math.min(longestFetchPauseMs, fetchPauseMs * 2 ** count) });
+            }
           }
         }));
         this.fetchWanted = true;
-        if (failed) await sleep(2000, undefined, { signal: this.closing.signal });
+        if (failed) await sleep(fetchPauseMs, undefined, { signal: this.closing.signal });
+        // Files that are not missing any more need no more tries.
+        for (const file of this.failedFetches.keys()) if (!this.options.missing.has(file)) this.failedFetches.delete(file);
       }
     })().catch((error: unknown) => { if (!this.closing.signal.aborted) this.options.onError(error); }).finally(() => { this.fetching = undefined; });
   }
@@ -594,8 +615,8 @@ export class ClusterNode implements FileCopies {
       if (!this.options.missing.has(file)) { response.destroy(); return; }
       await this.arrive(file, Infinity, response, fetchIdleMs);
     }
-    // The copy of the other node may have been damaged.
-    await this.options.verify?.(file);
+    // The copy of the other node may have been damaged. Then the file stays missing.
+    try { await this.options.verify?.(file); } catch (error) { throw this.closing.signal.aborted ? error : new DamagedCopiesError(String(error), { cause: error }); }
     await this.options.writer.call('arrived', { files: [file] });
   }
 

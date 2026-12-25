@@ -14,6 +14,8 @@ import type {
 export interface LocatedObject {
   readonly info: ObjectVersion;
   readonly blob: string | null;
+  /** Whether the data has CRCs of its blocks. This comes from the same lookup, so removing the object meanwhile cannot hide it. */
+  readonly crcs: boolean;
 }
 
 export interface Segment {
@@ -23,9 +25,18 @@ export interface Segment {
   readonly etag: string;
   readonly blob: string;
   readonly checksums?: Checksums;
+  /** Whether the data of the part had CRCs of its blocks when it was looked up. */
+  readonly crcs: boolean;
 }
 
 interface CachedBucket { readonly id: number; readonly revision: number; readonly info: BucketInfo }
+
+/** A column that says whether the data of a row has CRCs of its blocks. */
+const hasCrcs = (table: string) => `EXISTS (SELECT 1 FROM crcs WHERE crcs.blob=${table}.blob) AS has_crcs`;
+
+function located(row: Row, latest: boolean, key: string): LocatedObject {
+  return { info: versionFromRow(row, latest, key), blob: row.blob as string | null, crcs: row.has_crcs === 1 };
+}
 
 /** Rows of one common prefix to step over before seeking past all of it. */
 const rowsBeforeSeek = 16;
@@ -58,10 +69,22 @@ export class MetadataReader {
     return rows.length ? Buffer.concat(rows.map(({ data }) => data as Uint8Array)) : undefined;
   }
 
-  /** Files with CRCs, in the order of their names. */
-  crcFiles(after: string, limit: number): string[] {
+  /** The number of blocks of the data behind a reference that have CRCs, if they are known. */
+  crcBlocks(blob: string): number | undefined {
+    const row = this.row('SELECT first, length(data) AS bytes FROM crcs WHERE blob=? ORDER BY first DESC LIMIT 1', blob);
+    return row ? Number(row.first) + Number(row.bytes) / 4 : undefined;
+  }
+
+  /** Files with CRCs, in the order of their names, up to the one called until. */
+  crcFiles(after: string, limit: number, until: string): string[] {
+    return this.rows('SELECT DISTINCT blob FROM crcs WHERE blob>? AND blob<=? ORDER BY blob LIMIT ?', 'f:' + after, 'f:' + until, limit).map(({ blob }) => String(blob).slice(2));
+  }
+
+  /** The last file with CRCs in the order of names. */
+  lastCrcFile(): string | undefined {
     // ';' follows ':'.
-    return this.rows("SELECT DISTINCT blob FROM crcs WHERE blob>? AND blob<'f;' ORDER BY blob LIMIT ?", 'f:' + after, limit).map(({ blob }) => String(blob).slice(2));
+    const blob = this.row("SELECT max(blob) AS blob FROM crcs WHERE blob>'f:' AND blob<'f;'")?.blob;
+    return typeof blob === 'string' ? blob.slice(2) : undefined;
   }
 
   /** Names of the objects and parts whose data a reference is, for messages. Looks at every object, so only the thread for listings asks. */
@@ -136,20 +159,18 @@ export class MetadataReader {
   private locate({ bucket, key, versionId }: ObjectAddress): LocatedObject {
     const { id } = this.bucketEntry(bucket);
     const bytes = keyBytes(key);
-    const current = this.row('SELECT * FROM objects WHERE bucket=? AND key=?', id, bytes);
+    const current = this.row(`SELECT *, ${hasCrcs('objects')} FROM objects WHERE bucket=? AND key=?`, id, bytes);
     if (versionId === undefined) {
       if (!current) throw noSuchKey(key);
-      return { info: versionFromRow(current, true, key), blob: current.blob as string | null };
+      return located(current, true, key);
     }
     const sequence = versionId === nullVersion ? undefined : versionSequence(versionId);
-    if (current && (current.version ?? nullVersion) === versionId) {
-      return { info: versionFromRow(current, true, key), blob: current.blob as string | null };
-    }
+    if (current && (current.version ?? nullVersion) === versionId) return located(current, true, key);
     const row = current && (sequence === undefined
-      ? this.row('SELECT * FROM versions WHERE bucket=? AND key=? AND version IS NULL', id, bytes)
-      : this.row('SELECT * FROM versions WHERE bucket=? AND key=? AND seq BETWEEN ? AND ? AND version=?', id, bytes, sequence - sequenceSlack, sequence, versionId));
+      ? this.row(`SELECT *, ${hasCrcs('versions')} FROM versions WHERE bucket=? AND key=? AND version IS NULL`, id, bytes)
+      : this.row(`SELECT *, ${hasCrcs('versions')} FROM versions WHERE bucket=? AND key=? AND seq BETWEEN ? AND ? AND version=?`, id, bytes, sequence - sequenceSlack, sequence, versionId));
     if (!row || (row.version ?? nullVersion) !== versionId) throw noSuchVersion(key, versionId);
-    return { info: versionFromRow(row, false, key), blob: row.blob as string | null };
+    return located(row, false, key);
   }
 
   inlineData(id: number): Uint8Array | undefined {
@@ -161,10 +182,10 @@ export class MetadataReader {
   segments(upload: string, start = 0, end = Number.MAX_SAFE_INTEGER): Segment[] {
     const first = this.row('SELECT start FROM parts WHERE upload=? AND start<=? ORDER BY start DESC LIMIT 1', upload, start);
     if (!first) return [];
-    return this.rows('SELECT number,size,start,etag,blob,checksums FROM parts WHERE upload=? AND start>=? AND start<? ORDER BY start,number',
+    return this.rows(`SELECT number,size,start,etag,blob,checksums,${hasCrcs('parts')} FROM parts WHERE upload=? AND start>=? AND start<? ORDER BY start,number`,
       upload, first.start!, end).map((row) => ({
       number: Number(row.number), size: Number(row.size), start: Number(row.start), etag: String(row.etag), blob: String(row.blob),
-      ...(row.checksums ? { checksums: JSON.parse(String(row.checksums)) as Checksums } : {}),
+      ...(row.checksums ? { checksums: JSON.parse(String(row.checksums)) as Checksums } : {}), crcs: row.has_crcs === 1,
     }));
   }
 

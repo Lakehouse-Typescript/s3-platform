@@ -103,6 +103,8 @@ for (const [size, usual] of [[3, 8], [5, 5], [7, 4]]) test(`nothing that was ack
   /** For each key what its last acknowledged content is, and what else may have become of it since. */
   const state = new Map();
   let [acknowledged, refused, stopping] = [0, 0, false];
+  // Writers that went on after a failure would keep the tests from their end.
+  t.after(() => { stopping = true; });
   const problems = [];
   const writer = async (id) => {
     for (let count = 0; !stopping; count++) {

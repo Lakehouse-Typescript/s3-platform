@@ -4,7 +4,9 @@ import { readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, test } from 'node:test';
+import { crc32 } from 'node:zlib';
 import { LocalKeyProvider } from '../dist/index.js';
+import { BlockCrcs, InlineSource, readPlain } from '../dist/storage/blob-files.js';
 import { errorCode, startServer } from './support/server.mjs';
 
 const mib = 1024 ** 2;
@@ -102,6 +104,92 @@ test('checks the parts of an object, also when a range covers only some', async 
     logged(/part 2/u);
     assert.ok((await s3.raw('GET', `/${Bucket}/${ChecksumType}?partNumber=1`)).bytes.equals(bodies[0]));
   }
+});
+
+test('data that is replaced or deleted while somebody reads it is checked all the same, or not sent', async () => {
+  const Bucket = await s3.bucket();
+  const collect = async (data) => { const chunks = []; for await (const chunk of data) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks); };
+  const replaced = (error) => error.code === 'InternalError' && /replaced or deleted while it was read/u.test(error.message);
+  const body = randomBytes(1_300_000);
+  for (const damaged of [false, true]) {
+    const [file] = await created(() => s3.put(Bucket, 'one', body));
+    if (damaged) await flip(file, 70_005);
+    const [whole, range] = [await s3.store.openObject({ bucket: Bucket, key: 'one' }), await s3.store.openObject({ bucket: Bucket, key: 'one' })];
+    // Replacing the object takes its CRCs away. What was opened can still be read.
+    await s3.put(Bucket, 'one', randomBytes(10));
+    // A whole read still has the checksum of the object, and a range has nothing else that could prove it.
+    if (damaged) await assert.rejects(collect(whole.read()), /integrity check: the crc32 checksum of "one" does not match/u);
+    else assert.ok((await collect(whole.read())).equals(body));
+    assert.throws(() => range.read({ start: 70_000, end: 70_010 }), replaced);
+    await Promise.all([whole.close(), range.close()]);
+  }
+  // The parts of an object are looked up when the read gets to them, and the object is replaced after its first piece.
+  const upload = { Bucket, Key: 'parts' };
+  const bodies = [randomBytes(5 * mib), randomBytes(1_000_000)];
+  for (const range of [undefined, { start: 4 * mib, end: bodies[0].length + 400_000 }]) {
+    const { UploadId } = await s3.run('CreateMultipartUpload', { ...upload, ChecksumAlgorithm: 'CRC32C' });
+    const Parts = [];
+    for (const [index, Body] of bodies.entries()) {
+      const { ETag, ChecksumCRC32C } = await s3.run('UploadPart', { ...upload, UploadId, PartNumber: index + 1, Body, ChecksumAlgorithm: 'CRC32C' });
+      Parts.push({ ETag, ChecksumCRC32C, PartNumber: index + 1 });
+    }
+    await s3.run('CompleteMultipartUpload', { ...upload, UploadId, MultipartUpload: { Parts } });
+    const opened = await s3.store.openObject({ bucket: Bucket, key: 'parts' });
+    const chunks = [];
+    const reading = (async () => {
+      for await (const chunk of opened.read(range)) {
+        if (!chunks.length) await s3.put(Bucket, 'parts', randomBytes(10));
+        chunks.push(Buffer.from(chunk));
+      }
+    })();
+    // All of each part still has the checksum of the part.
+    if (range) await assert.rejects(reading, replaced);
+    else { await reading; assert.ok(Buffer.concat(chunks).equals(Buffer.concat(bodies))); }
+    await opened.close();
+  }
+  assert.deepEqual(s3.errors.splice(0), []);
+});
+
+test('a copy of data whose object was replaced meanwhile gets CRCs all the same', async () => {
+  const Bucket = await s3.bucket();
+  const body = randomBytes(1_300_000);
+  const [file] = await created(() => s3.put(Bucket, 'source', body));
+  const opened = await s3.store.openObject({ bucket: Bucket, key: 'source' });
+  // As when the object is replaced, before its file is removed.
+  const database = new DatabaseSync(join(s3.store.directory, 'metadata.sqlite'));
+  try {
+    database.exec('PRAGMA busy_timeout=30000');
+    assert.equal(database.prepare('DELETE FROM crcs WHERE blob=?').run('f:' + file.split('/blobs/')[1]).changes, 1);
+  } finally { database.close(); }
+  // The kernel could copy the file, but its CRCs are gone. The data is read and proven with its checksum instead.
+  await s3.store.copyObject({ bucket: Bucket, key: 'copy', metadata: { userMetadata: {} }, owner: opened.info.owner, source: opened, checksum: 'crc32' });
+  await opened.close();
+  assert.ok((await get(Bucket, 'copy')).bytes.equals(body));
+  const reading = new DatabaseSync(join(s3.store.directory, 'metadata.sqlite'), { readOnly: true });
+  try {
+    assert.equal(reading.prepare("SELECT count(*) AS n FROM crcs WHERE blob=(SELECT blob FROM objects WHERE key=CAST('copy' AS BLOB))").get().n, 1);
+  } finally { reading.close(); }
+});
+
+test('a long read looks up the CRCs of its blocks in windows, and CRCs of many blocks are collected', async () => {
+  const block = 64 * 1024;
+  const data = randomBytes(300 * block + 1000);
+  const crcs = new BlockCrcs();
+  for (let offset = 0; offset < data.length; offset += 100_000) crcs.update(data.subarray(offset, offset + 100_000));
+  const all = Buffer.from(crcs.finish());
+  assert.equal(all.length, 301 * 4);
+  for (let index = 0; index <= 300; index++) assert.equal(all.readUInt32BE(index * 4), crc32(data.subarray(index * block, (index + 1) * block)));
+  const collect = async (pieces) => { const chunks = []; for await (const piece of pieces) chunks.push(Buffer.from(piece)); return Buffer.concat(chunks); };
+  const read = (bytes, more) => collect(readPlain(new InlineSource(bytes), block + 5, 20 * block, { size: bytes.length, name: '"long"', loaded: { first: 1, crcs: all.subarray(4, 12) }, more }));
+  const asked = [];
+  const more = (first, last) => { asked.push([first, last]); return all.subarray(first * 4, (last + 1) * 4); };
+  assert.ok((await read(data, more)).equals(data.subarray(block + 5, 20 * block)));
+  // The first piece has eight blocks, and only two are known. Then the window reaches to the end of the read.
+  assert.deepEqual(asked, [[1, 19]]);
+  const damaged = Buffer.from(data);
+  damaged[15 * block + 7] ^= 1;
+  await assert.rejects(read(damaged, more), /block 15 of "long" does not match/u);
+  await assert.rejects(read(data, () => { throw new Error('gone'); }), /gone/u);
 });
 
 test('checks ranges of every block, also the last one that is shorter', async () => {
@@ -202,6 +290,11 @@ test('the scrub compares every file with its CRCs, encrypted or not, and names t
   assert.equal(clean.files, 2);
   assert.ok(clean.bytes > 600_000);
   assert.deepEqual(own.errors, []);
+  // A pass ends with the file that was the last one when it began, so that new files cannot keep it from its end.
+  const names = [plain, secret].map((file) => file.slice(root.length + 1)).sort();
+  assert.equal(own.store.lastScrubFile(), names[1]);
+  assert.equal((await own.store.scrub({ until: names[0] })).files, 1);
+  assert.equal((await own.store.scrub({ after: names[0], until: names[1] })).files, 1);
   // It keeps to its speed.
   const started = performance.now();
   await own.store.scrub({ bytesPerSecond: 2 * mib });

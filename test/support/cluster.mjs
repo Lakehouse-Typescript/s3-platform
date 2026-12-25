@@ -116,7 +116,7 @@ export async function startCluster({ size = 3, options = {}, args = [], environm
       const leader = await cluster.leader(among);
       const metrics = await cluster.metrics(leader);
       for (const name of among) {
-        const own = await cluster.metrics(name);
+        const own = await cluster.metrics(name).catch((error) => { throw new Error(`${name} does not answer: ${error.message}\n${cluster.output()}`); });
         const behind = name === leader ? 0 : metrics[`s3_cluster_follower_behind_entries{node="${name}"}`] ?? 0;
         if (own.s3_cluster_missing_files || Math.max(behind, own.s3_cluster_unapplied_entries) > (writing ? 20 : 0)) throw new Error(`${name} is behind: ${JSON.stringify([own.s3_cluster_missing_files, behind])}\n${cluster.output()}`);
       }

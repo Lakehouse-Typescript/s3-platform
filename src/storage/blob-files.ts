@@ -72,6 +72,8 @@ export interface FileCopies {
 
 /** The name of a file that is not complete yet, or was not when the server stopped. */
 const partOf = (path: string): string => path + '.part';
+/** A copy of a damaged file from another node of a cluster, next to it until it is complete. */
+export const repairOf = (path: string): string => path + '.repair';
 
 /** Immutable data files. Names are reserved in the database first, so a crash cannot leave unknown files behind. */
 export class BlobFiles {
@@ -186,7 +188,7 @@ export class BlobFiles {
     const directories = new Set<string>();
     for (const file of files) {
       await this.copies?.forget(file);
-      for (const path of this.copies ? [this.path(file), partOf(this.path(file))] : [this.path(file)]) {
+      for (const path of this.copies ? [this.path(file), partOf(this.path(file)), repairOf(this.path(file))] : [this.path(file)]) {
         try { await unlink(path); }
         catch (error) { if (!isMissing(error)) throw error; }
       }
@@ -361,7 +363,9 @@ async function* readAhead(
 
 /** Computes the CRC-32 of each block of data that comes in pieces of any size. */
 export class BlockCrcs {
-  private readonly done: number[] = [];
+  /** Four bytes for each block that is done, in a buffer that grows. */
+  private done = Buffer.allocUnsafe(1024);
+  private count = 0;
   private current = 0;
   private filled = 0;
 
@@ -371,35 +375,67 @@ export class BlockCrcs {
       this.current = crc32(bytes.subarray(offset, offset + take), this.current);
       this.filled += take;
       offset += take;
-      if (this.filled === blockBytes) { this.done.push(this.current); this.current = 0; this.filled = 0; }
+      if (this.filled === blockBytes) this.push();
     }
+  }
+
+  private push(): void {
+    if ((this.count + 1) * 4 > this.done.byteLength) {
+      const larger = Buffer.allocUnsafe(this.done.byteLength * 2);
+      this.done.copy(larger, 0, 0, this.count * 4);
+      this.done = larger;
+    }
+    this.done.writeUInt32BE(this.current, this.count++ * 4);
+    this.current = 0;
+    this.filled = 0;
   }
 
   /** Four bytes for each block, the last one may be shorter. */
   finish(): Uint8Array {
-    if (this.filled) this.done.push(this.current);
-    const result = Buffer.allocUnsafe(this.done.length * 4);
-    this.done.forEach((value, index) => { result.writeUInt32BE(value, index * 4); });
-    return result;
+    if (this.filled) this.push();
+    return this.done.subarray(0, this.count * 4);
   }
 }
 
-/** What plain data has to match. crcs begins with the block called first. */
-export interface BlockCheck {
-  readonly size: number;
-  readonly first: number;
-  readonly crcs: Uint8Array;
-  readonly name: string;
-  /** Reads a piece from somewhere else that passes the test, when the one here is damaged. */
-  readonly again?: (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>) => Promise<Uint8Array | undefined>;
+/** The CRCs of so many blocks are looked up at once: those of 1 GiB of data. */
+export const crcWindowBlocks = 16_384;
+
+/** The CRCs of the blocks of a file, looked up in windows, so that a huge file does not need all of them at once. */
+export class CrcWindows {
+  private window: { first: number; crcs: Buffer } | undefined;
+
+  constructor(readonly blocks: number, private readonly lookup: (first: number, last: number) => Uint8Array | undefined) {}
+
+  /** The CRC of a block, or undefined if the CRCs are gone, with the object that the file belonged to. */
+  at(block: number): number | undefined {
+    let window = this.window;
+    if (!window || block < window.first || block >= window.first + window.crcs.byteLength / 4) {
+      const crcs = this.lookup(block, Math.min(this.blocks, block + crcWindowBlocks) - 1);
+      if (!crcs) return undefined;
+      window = this.window = { first: block, crcs: Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength) };
+    }
+    return window.crcs.readUInt32BE((block - window.first) * 4);
+  }
 }
 
-/** The first block of a piece that does not match its CRC. */
-function damagedBlock(found: Uint32Array, check: BlockCheck, position: number): number | undefined {
-  const expected = Buffer.from(check.crcs.buffer, check.crcs.byteOffset, check.crcs.byteLength);
+/** What plain data has to match. */
+export interface BlockCheck {
+  readonly size: number;
+  /** The CRCs that are known already, beginning with the first block that the read touches. */
+  readonly loaded: { readonly first: number; readonly crcs: Uint8Array };
+  /** Looks up the CRCs of the blocks first to last, four bytes each, when the read gets beyond those that are loaded. */
+  readonly more: (first: number, last: number) => Uint8Array;
+  readonly name: string;
+  /** Reads a piece from somewhere else that passes the test, when the one here is damaged, or could not be read if damaged is false. */
+  readonly again?: (position: number, length: number, valid: (data: Uint8Array) => Promise<boolean>, damaged: boolean) => Promise<Uint8Array | undefined>;
+}
+
+/** The first block of a piece that does not match its CRC. The CRCs begin with the block called first. */
+function damagedBlock(found: Uint32Array, { first, crcs }: BlockCheck['loaded'], position: number): number | undefined {
+  const expected = Buffer.from(crcs.buffer, crcs.byteOffset, crcs.byteLength);
   for (let index = 0; index < found.length; index++) {
     const block = position / blockBytes + index;
-    if (found[index] !== expected.readUInt32BE((block - check.first) * 4)) return block;
+    if (found[index] !== expected.readUInt32BE((block - first) * 4)) return block;
   }
   return undefined;
 }
@@ -412,13 +448,24 @@ export function blocksOf(start: number, end: number): { first: number; last: num
 /** Reads a range. With a check, it reads whole blocks and compares each with its CRC-32 before it gives out any byte of it. */
 export async function* readPlain(source: BlobSource, start: number, end: number, check?: BlockCheck): AsyncGenerator<Uint8Array> {
   if (start >= end) return;
-  const from = check ? check.first * blockBytes : start;
+  const from = check ? check.loaded.first * blockBytes : start;
   const to = check ? Math.min(check.size, end + blockBytes - 1 - (end + blockBytes - 1) % blockBytes) : end;
   function* pieces() {
     for (let position = from; position < to; position += readBytes) yield { position, length: Math.min(readBytes, to - position) };
   }
   let position = from;
-  const valid = (length: number) => async (piece: Uint8Array) => piece.byteLength === length && damagedBlock(await blockCrcs(piece, blockBytes), check!, position) === undefined;
+  let window = check?.loaded;
+  /** The CRCs of the piece that begins at position, looked up in windows of many blocks. */
+  const crcsOf = (length: number) => {
+    const first = position / blockBytes;
+    const last = Math.ceil((position + length) / blockBytes) - 1;
+    if (last >= window!.first + window!.crcs.byteLength / 4) {
+      const until = Math.min(Math.ceil(to / blockBytes), first + crcWindowBlocks) - 1;
+      window = { first, crcs: check!.more(first, until) };
+    }
+    return window!;
+  };
+  const valid = (length: number) => async (piece: Uint8Array) => piece.byteLength === length && damagedBlock(await blockCrcs(piece, blockBytes), crcsOf(length), position) === undefined;
   const here = readAhead(source, pieces());
   // After a file here could not be read, such as one that is too short, the rest comes from another node.
   let failure: { error: unknown } | undefined;
@@ -437,12 +484,12 @@ export async function* readPlain(source: BlobSource, start: number, end: number,
       }
       if (data === undefined) {
         const length = Math.min(readBytes, to - position);
-        data = await check!.again!(position, length, valid(length));
+        data = await check!.again!(position, length, valid(length), false);
         if (!data) throw failure!.error;
       } else if (check) {
-        const block = damagedBlock(await blockCrcs(data, blockBytes), check, position);
+        const block = damagedBlock(await blockCrcs(data, blockBytes), crcsOf(data.byteLength), position);
         if (block !== undefined) {
-          const other = await check.again?.(position, data.byteLength, valid(data.byteLength));
+          const other = await check.again?.(position, data.byteLength, valid(data.byteLength), true);
           if (!other) throw new Error(`The stored data failed its integrity check: block ${block} of ${check.name} does not match its CRC-32${check.again ? ' on any node' : ''}`);
           readBuffers.give(data);
           data = other;

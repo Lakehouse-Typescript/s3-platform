@@ -97,7 +97,8 @@ test('a thread sends the copies of files, and nothing waits for it after a failu
   const b = new Transport({ name: 'b', nodes, secret }, {
     request: async (request, response, node) => {
       const chunks = [];
-      for await (const chunk of request) chunks.push(chunk);
+      // A copy that is given up breaks off its request.
+      try { for await (const chunk of request) chunks.push(chunk); } catch { response.destroy(); return; }
       if (request.method === 'DELETE') dropped.push(request.url); else received.set(request.url, { node, data: Buffer.concat(chunks) });
       response.writeHead(answer).end();
     },

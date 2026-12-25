@@ -117,15 +117,17 @@ class Scrubber implements Service {
     this.schedule = new Schedule(() => this.pass(), intervalMs, report);
   }
 
-  /** Where the last pass stopped, or when it ended. */
-  private async state(): Promise<{ after?: string; finished?: number }> {
+  /** Where the last pass stopped and where it was to end, or when it ended. */
+  private async state(): Promise<ScrubState> {
     try {
-      const { after, finished } = JSON.parse(await readFile(this.file, 'utf8')) as { after?: unknown; finished?: unknown };
-      return { ...(typeof after === 'string' ? { after } : {}), ...(typeof finished === 'number' ? { finished } : {}) };
+      const { after, until, finished } = JSON.parse(await readFile(this.file, 'utf8')) as { after?: unknown; until?: unknown; finished?: unknown };
+      return {
+        ...(typeof after === 'string' ? { after } : {}), ...(typeof until === 'string' ? { until } : {}), ...(typeof finished === 'number' ? { finished } : {}),
+      };
     } catch { return {}; }
   }
 
-  private save(state: { after?: string; finished?: number }): Promise<void> {
+  private save(state: ScrubState): Promise<void> {
     return this.saving = this.saving.then(async () => {
       await writeFile(`${this.file}.new`, JSON.stringify(state), { mode: 0o600 });
       await rename(`${this.file}.new`, this.file);
@@ -136,19 +138,22 @@ class Scrubber implements Service {
     const claim = this.store.claim('scrub');
     if (!claim) return;
     try {
-      const { after } = await this.state();
+      const saved = await this.state();
+      const { after } = saved;
+      // A pass that goes on after a restart keeps its end.
+      const until = after !== undefined && saved.until !== undefined ? saved.until : this.store.lastScrubFile();
       let [noted, last] = [Date.now(), after];
       const progress = (file: string) => {
         last = file;
         if (Date.now() - noted < scrubNoteMs) return;
         noted = Date.now();
-        void this.save({ after: file });
+        void this.save({ after: file, ...(until === undefined ? {} : { until }) });
       };
       try {
-        await this.store.scrub({ bytesPerSecond: this.bytesPerSecond, signal: this.stopping.signal, progress, ...(after === undefined ? {} : { after }) });
+        await this.store.scrub({ bytesPerSecond: this.bytesPerSecond, signal: this.stopping.signal, progress, until, ...(after === undefined ? {} : { after }) });
       } catch (error) {
         if (!this.stopping.signal.aborted) throw error;
-        if (last !== undefined) await this.save({ after: last });
+        if (last !== undefined) await this.save({ after: last, ...(until === undefined ? {} : { until }) });
         return;
       }
       await this.save({ finished: Date.now() });
@@ -169,6 +174,8 @@ class Scrubber implements Service {
     await this.saving;
   }
 }
+
+interface ScrubState { readonly after?: string; readonly until?: string; readonly finished?: number }
 
 /** Something that runs until it is told to stop. */
 interface Service {

@@ -150,6 +150,30 @@ The AWS CLI and the SDKs sign in by themselves, and again before the credentials
 
 The server reads `/.well-known/openid-configuration` of the provider and the keys it names over HTTPS, without signing in there. For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
 
+### Presigned uploads with the AWS SDK for JavaScript
+
+If the bytes are known, pass the same `Body` to `PutObjectCommand` when signing
+and when uploading. With an unknown body, the SDK can sign the CRC32 of an
+empty payload (`AAAAAA==`). A nonempty upload with a different CRC32 then
+fails with `BadDigest`. Use a dedicated signing client for unknown bodies:
+
+```js
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+export async function presignUpload(clientOptions, Bucket, Key) {
+  const signer = new S3Client({ ...clientOptions, requestChecksumCalculation: 'WHEN_REQUIRED' });
+  try {
+    return await getSignedUrl(signer, new PutObjectCommand({ Bucket, Key }), { expiresIn: 60 });
+  } finally {
+    signer.destroy();
+  }
+}
+```
+
+Use the endpoint, region, credentials and addressing style from your normal
+S3 configuration for `clientOptions`. Any checksum you explicitly supply must match.
+
 ## Encryption
 
 ```sh

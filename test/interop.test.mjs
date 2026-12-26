@@ -227,3 +227,23 @@ test('serves virtual-hosted presigned requests', async () => {
     assert.deepEqual(await sendToLocal(download, 'GET'), { status: 200, body: 'virtual' });
   } finally { virtualClient.destroy(); }
 });
+
+test('presigned PUT enforces the signed CRC32 even when it belongs to an empty body', async () => {
+  const Bucket = 'presigned-checksums';
+  await createBucket(Bucket);
+  const sign = (Key, Body) => getSignedUrl(client, new PutObjectCommand({ Bucket, Key, Body }));
+  const upload = async (url, body, status) => {
+    const response = await fetch(url, { method: 'PUT', body });
+    const text = await response.text();
+    assert.equal(response.status, status);
+    if (status === 400) assert.match(text, /<Code>BadDigest<\/Code>/);
+  };
+  const empty = await sign('empty');
+  assert.equal(new URL(empty).searchParams.get('x-amz-checksum-crc32'), 'AAAAAA==');
+  await upload(empty, '', 200);
+  await upload(empty, 'hello', 400);
+  const known = await sign('known', 'hello');
+  await upload(known, 'hello', 200);
+  await upload(known, 'other', 400);
+  assert.equal((await get(Bucket, 'known')).bytes.toString(), 'hello');
+});

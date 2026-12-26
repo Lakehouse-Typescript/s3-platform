@@ -1,10 +1,10 @@
 # S3 compatibility
 
-What the server supports, how that was checked, and where it knowingly differs from AWS.
+Choose an S3 operation, check its options, and see the results of the compatibility suites.
 
 ## Operations
 
-| Area | Supported | Not supported |
+| Area | Available operations | Exclusions |
 | --- | --- | --- |
 | Buckets | Create, head, delete, list with paging, location, tags | |
 | Objects | Put, get, head, copy, delete, batch delete, attributes, tags, browser uploads (POST) | Torrent, annotations, rename, adding data to an object, a change of the encryption in place |
@@ -29,9 +29,9 @@ Storage classes are labels here. A transition changes the class of an object and
 
 ## Ceph s3-tests
 
-The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough public test of S3 servers. Its file `test_s3.py` gives 1,278 passed, 134 failed and 89 skipped tests. The same tests pass on a cluster of three nodes, asked through a node that does not lead. Each failure was looked at one by one. In all of them, the test and the behaviour that AWS documents disagree, the test uses something only Ceph has, or the feature is listed as not supported above.
+The [Ceph S3 test suite](https://github.com/ceph/s3-tests) recorded 1,278 passes, 134 failures and 89 skips in `test_s3.py`. The same checks passed when routed through a follower in a three-node cluster. The table groups the failures by AWS behavior, Ceph-specific extensions and operations outside the supported set.
 
-| Tests | Number | Why they fail |
+| Tests | Number | Compatibility notes for failed checks |
 | --- | --- | --- |
 | Bucket logging | 39 | Ceph's own logging extension, or policies and error codes that AWS does not have |
 | `copy_part_enc` with a customer key and 8 MiB | 36 | Demands the key on completion although no checksum algorithm was chosen |
@@ -47,7 +47,7 @@ The [Ceph S3 test suite](https://github.com/ceph/s3-tests) is the most thorough 
 | `delete_marker_*` | 2 | Expect `x-amz-delete-marker: false`, a header that AWS only sends when it is true |
 | `object_set_get_unicode_metadata`, `object_read_unreadable`, `bucket_list_prefix_unreadable` | 3 | The client library decodes the answer differently, or the key is valid after all |
 | `post_object_tags_anonymous_request` | 1 | Would let anonymous visitors set tags |
-| `get_object_torrent` | 1 | Not supported |
+| `get_object_torrent` | 1 | Use `GetObject` for direct downloads. Torrent delivery is outside the object API. |
 | `list_buckets_paginated`, `atomic_*` | 3 | Pass alone on an empty server and over HTTPS. The suite runs them in parallel with others and over HTTP |
 
 In the other files of the suite, `test_headers.py` gives 38 passed and 10 failed tests, where the client library repairs the header that the test had broken.
@@ -111,7 +111,7 @@ It differs from AWS in this:
 - The quotation mark escapes itself unless the request names another `QuoteEscapeCharacter`.
 - Divisions without an exact result have 38 digits.
 
-## Differences from AWS
+## AWS client behavior
 
 - Bucket names are unique per server or cluster, and creating a bucket that you own already succeeds, as in us-east-1.
 - `If-None-Match` on a write also accepts entity tags. AWS accepts only `*`.

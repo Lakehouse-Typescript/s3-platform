@@ -216,7 +216,7 @@ The nodes talk to each other over the ports in the file, encrypted and authentic
 - **Majority lost for good.** Pick the node with the highest `s3_cluster_applied_entries` in `/metrics`, stop all, and delete `cluster.sqlite` and the files `cluster.sqlite-wal` and `cluster.sqlite-shm` in its data directory. Start it together with nodes that have empty directories. The last writes before the loss can be gone, even if they were acknowledged.
 - **Limits.** The number of nodes is fixed at the start. Each node uses `--workers 1`. Nodes belong into one data center or into close ones, because every write waits for a round trip. If the leader is lost, so are up to five minutes of access log lines that it had not delivered.
 
-A cluster protects from the loss of machines. It does not protect from deleting by mistake, for which there is versioning, nor from the loss of the whole place, for which there is replication.
+A cluster keeps data available through machine failures. Enable versioning to recover accidental deletions and replicate to another site for site-level recovery.
 
 ## Replication
 
@@ -242,7 +242,7 @@ aws s3api put-bucket-replication --bucket lakehouse --replication-configuration 
 ```
 
 - **What arrives.** Data, metadata, tags, locks, delete markers and later changes to tags and locks. Between s3-platform servers, version IDs, times, entity tags and checksums stay the same. Other S3 servers get the versions of an object in the same order, under IDs of their own, and may get one twice after a crash. If they do not know the checksum algorithm of an object, they get it without that checksum.
-- **What does not.** Bucket settings, ACLs, and versions that somebody deletes for good. As in AWS, replicas are not sent on to a third server. Set up lifecycle rules on each server.
+- **Per-server settings.** Configure bucket settings, ACLs, and lifecycle rules on each server. Permanent version deletions stay local. Replication runs one hop, so configure each destination at the source.
 - **When.** A version is queued in the same transaction that creates it and usually arrives in less than a second. The writer does not wait for that. If a machine is lost for good, so is what was still in its queue.
 - **Failures.** While a destination is away, versions wait. If it refuses one, the others go on and that one is tried again, at least once an hour. `x-amz-replication-status` shows the state of a version. `/metrics` counts the waiting and refused ones, and how long the first has been waiting.
 - **A new machine.** `s3 resync --bucket lakehouse` sends everything again that the destination does not have, also replicas. To replace a lost server, start an empty one with the same buckets and run this on the other server.
@@ -359,7 +359,7 @@ Data that nobody reads is checked too. Once a week, and an hour after the start,
 
 In a cluster, the leader keeps a transaction open until a majority has the same change on disk, with the [Raft](https://raft.github.io) algorithm, and the files that belong to it. The tests cut connections, freeze and kill processes, and wipe disks at random while clients write, and compare every node with what was acknowledged. The power failures hit all nodes at once.
 
-Several server processes on one machine can share a directory. It has to be on a local file system. Network file systems such as NFS are not supported.
+Several server processes on one machine can share a directory on a local file system. Use local storage in place of NFS or other network file systems.
 
 ## Performance
 
@@ -395,14 +395,14 @@ A [cluster](#cluster) of three nodes and a MinIO of three nodes, measured in the
 | Mixed, 128 KiB | 1,450/s | **2,180/s** | 2,990/s |
 | Metadata (HEAD) | **8,060/s** | 7,090/s | 11,460/s |
 
-All nodes shared the four cores and the disk of one machine here, which real nodes do not. Uploads of large objects are the weak side of a cluster: all of the data goes through the node that leads, which takes it in and sends an encrypted copy to every other node, with a thread of its own for the copies. During uploads of 16 MiB all four cores were busy. The cluster used 12 ms of CPU per MiB uploaded, MinIO 4.2 ms. About 3.3 ms of that goes to encrypting and decrypting what nodes send each other: two copies, and the upload itself when it reaches a node that does not lead. MinIO stores one and a half times the data on three nodes, not three times, and its nodes do not encrypt what they send each other.
+In this benchmark, all three nodes shared four cores and one disk. During 16 MiB uploads, all four cores were busy. The leader receives the data and sends each follower an encrypted copy on a dedicated thread. The cluster used 12 ms of CPU per MiB uploaded, including about 3.3 ms for encryption and decryption between nodes. MinIO used 4.2 ms per MiB. The two configurations have different storage and transport costs. This cluster stores three full copies and encrypts inter-node traffic. The MinIO configuration stored 1.5 times the data and exchanged it between nodes in plaintext.
 
-## Limits
+## Capacity and replication planning
 
-- Every node of a [cluster](#cluster) holds all of the data. There is no erasure coding. More nodes add safety and speed for reads, but no space, and writes get no faster. The smallest disk is the limit.
-- [Replication](#replication) between servers is asynchronous, so conditions such as `If-None-Match` do not hold across them.
-- New accounts need a change of the credentials file and a restart. Users, groups, roles and keys do not.
-- What else differs from AWS is in [docs/compatibility.md](docs/compatibility.md).
+- **Size each node for the full dataset.** Every [cluster](#cluster) node holds a complete copy. The smallest disk determines capacity. Adding nodes improves redundancy and read throughput while write throughput stays the same.
+- **Send conditional writes to one server.** [Replication](#replication) is asynchronous. Conditions such as `If-None-Match` apply at the receiving server.
+- **Manage access.** Edit the credentials file and restart to add accounts. Manage users, groups, roles, and keys while the server runs.
+- See [S3 compatibility](docs/compatibility.md) for operations and client settings.
 
 ## Limit replication per target
 

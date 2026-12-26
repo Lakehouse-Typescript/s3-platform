@@ -15,6 +15,9 @@ A self-hosted object storage server that speaks the S3 API, written in TypeScrip
 
 ## Quick start
 
+The installed command is `s3`. Its aliases are `s3-ts` and `s3-typescript`.
+Update existing `s3-platform` commands to use `s3`.
+
 Use a supported Node.js version with the SQLite fix for shared databases.
 Start with an empty data directory. To bring existing objects across,
 follow [Copy objects between stores](#copy-objects-between-stores).
@@ -23,7 +26,7 @@ follow [Copy objects between stores](#copy-objects-between-stores).
 npm install --global s3-typescript
 export S3_ACCESS_KEY_ID=localadmin
 export S3_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
-s3-platform serve --data-dir ./data &
+s3 serve --data-dir ./data &
 server_pid=$!
 ```
 
@@ -57,7 +60,7 @@ console.log(await Body?.transformToString()); // first
 
 Stop the background server with `kill "$server_pid"`.
 
-`s3-platform --help` lists all options. Each one can also come from the environment, such as `S3_DATA_DIR` for `--data-dir`.
+`s3 --help` lists all options. Each one can also come from the environment, such as `S3_DATA_DIR` for `--data-dir`.
 
 ## Access keys
 
@@ -123,7 +126,7 @@ The session may do what both the role and the policy allow. A role trusts its ow
 A program that has a token of an OpenID Connect provider can trade it for temporary credentials. Kubernetes gives each pod such a token, GitHub Actions each job, and Keycloak each user. Name the provider when the server starts, so that it may fetch the public keys from there:
 
 ```sh
-s3-platform serve --token-issuer https://token.actions.githubusercontent.com
+s3 serve --token-issuer https://token.actions.githubusercontent.com
 ```
 
 Then create the provider in an account, and a role that says which tokens it accepts:
@@ -177,8 +180,8 @@ S3 configuration for `clientOptions`. Any checksum you explicitly supply must ma
 ## Encryption
 
 ```sh
-s3-platform generate-key > keys.json && chmod 600 keys.json
-s3-platform serve --encryption-keys-file keys.json
+s3 generate-key > keys.json && chmod 600 keys.json
+s3 serve --encryption-keys-file keys.json
 ```
 
 Clients can now ask for `AES256` or `aws:kms`, per object or as the default of a bucket. Each object gets its own key, and the keys in the file wrap those. Keep the file apart from your backups, because encrypted objects cannot be read without it. Keys that clients send themselves (SSE-C) work without the file, but only over TLS.
@@ -199,7 +202,7 @@ Give every node the same file, which only you can read. The secret gives full ac
 Start each node with its own name, and otherwise with the same options, credentials and encryption keys:
 
 ```sh
-s3-platform serve --data-dir ./data --host 0.0.0.0 --admin-port 9001 --cluster-file cluster.json --cluster-node a
+s3 serve --data-dir ./data --host 0.0.0.0 --admin-port 9001 --cluster-file cluster.json --cluster-node a
 ```
 
 The nodes talk to each other over the ports in the file, encrypted and authenticated with the secret. At most one of them may start with data, which the cluster then takes over. That turns an existing server into a cluster.
@@ -242,8 +245,8 @@ aws s3api put-bucket-replication --bucket lakehouse --replication-configuration 
 - **What does not.** Bucket settings, ACLs, and versions that somebody deletes for good. As in AWS, replicas are not sent on to a third server. Set up lifecycle rules on each server.
 - **When.** A version is queued in the same transaction that creates it and usually arrives in less than a second. The writer does not wait for that. If a machine is lost for good, so is what was still in its queue.
 - **Failures.** While a destination is away, versions wait. If it refuses one, the others go on and that one is tried again, at least once an hour. `x-amz-replication-status` shows the state of a version. `/metrics` counts the waiting and refused ones, and how long the first has been waiting.
-- **A new machine.** `s3-platform resync --bucket lakehouse` sends everything again that the destination does not have, also replicas. To replace a lost server, start an empty one with the same buckets and run this on the other server.
-- **Permissions.** At the destination, the access key needs what these writes always need: `s3:GetBucketVersioning`, `s3:GetObjectVersion`, `s3:PutObject`, `s3:PutObjectTagging`, `s3:PutObjectVersionTagging`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. Locks also need `s3:PutObjectRetention` and `s3:PutObjectLegalHold`, and `s3:BypassGovernanceRetention` if they can get weaker. To keep version IDs and times, an s3-platform server wants `s3:ReplicateObject`, `s3:ReplicateDelete` and `s3:ReplicateTags` on top. A denial of one of these holds for replicas too.
+- **A new machine.** `s3 resync --bucket lakehouse` sends everything again that the destination does not have, also replicas. To replace a lost server, start an empty one with the same buckets and run this on the other server.
+- **Permissions.** At the destination, the access key needs what these writes always need: `s3:GetBucketVersioning`, `s3:GetObjectVersion`, `s3:PutObject`, `s3:PutObjectTagging`, `s3:PutObjectVersionTagging`, `s3:DeleteObject` and `s3:AbortMultipartUpload`. Locks also need `s3:PutObjectRetention` and `s3:PutObjectLegalHold`, and `s3:BypassGovernanceRetention` if they can get weaker. To keep version IDs and times, an S3 server needs `s3:ReplicateObject`, `s3:ReplicateDelete` and `s3:ReplicateTags` on top. A denial of one of these holds for replicas too.
 - **Roles and accounts.** The role in the rule is stored, but means nothing here. If several accounts share a server, each target lists the `accounts` that may use it.
 
 For a certificate from your own authority, set `NODE_EXTRA_CA_CERTS`.
@@ -324,7 +327,7 @@ aws s3api put-bucket-inventory-configuration --bucket lakehouse --id objects --i
 
 The first report comes within minutes. `manifest.json` names its files.
 
-**Backup.** Stop the server and copy the data directory, or take a snapshot of the volume, which may happen while the server runs. `s3-platform verify --data-dir ./copy` reads everything and compares it with the checksums.
+**Backup.** Stop the server and copy the data directory, or take a snapshot of the volume, which may happen while the server runs. `s3 verify --data-dir ./copy` reads everything and compares it with the checksums.
 
 ## Copy objects between stores
 

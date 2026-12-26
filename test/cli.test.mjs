@@ -59,7 +59,7 @@ async function start(directory, credentialsFile, options = []) {
 }
 
 test('CLI serves scoped keys and retains objects after a graceful restart', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-cli-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-cli-'));
   const credentialsFile = join(directory, 'keys.json');
   await writeFile(credentialsFile, JSON.stringify([
     { ...admin, grants: [{ bucket: '*', actions: ['*'] }] },
@@ -99,9 +99,9 @@ test('CLI serves scoped keys and retains objects after a graceful restart', asyn
 
 test('CLI checks credential file permissions and exposes help', async () => {
   const exec = promisify(execFile);
-  assert.match((await exec(process.execPath, [executable, '--help'])).stdout, /s3-platform serve/u);
+  assert.match((await exec(process.execPath, [executable, '--help'])).stdout, /s3 serve/u);
   if (process.platform === 'win32') return;
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-keys-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-keys-'));
   try {
     const path = join(directory, 'keys.json');
     await writeFile(path, '[]', { mode: 0o644 });
@@ -112,7 +112,7 @@ test('CLI checks credential file permissions and exposes help', async () => {
 
 test('CLI exits cleanly when startup configuration fails', async () => {
   const exec = promisify(execFile);
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-startup-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-startup-'));
   try {
     const keys = join(directory, 'keys.json');
     const tls = join(directory, 'invalid.pem');
@@ -127,7 +127,7 @@ test('CLI exits cleanly when startup configuration fails', async () => {
 });
 
 test('CLI runs every service', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-services-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-services-'));
   const file = async (name, value) => {
     const path = join(directory, name);
     await writeFile(path, typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
@@ -174,7 +174,7 @@ test('CLI runs every service', async (t) => {
 });
 
 test('CLI shares the work between processes', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-workers-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-workers-'));
   const events = [];
   const hook = createServer((request, response) => {
     let body = '';
@@ -219,7 +219,7 @@ test('a worker that cannot be replaced at once is replaced later', async () => {
 });
 
 test('CLI keeps users of the IAM API, and all processes know them', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-users-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-users-'));
   const keys = join(directory, 'keys.json');
   await writeFile(keys, JSON.stringify([admin]), { mode: 0o600 });
   let running;
@@ -256,7 +256,7 @@ test('CLI keeps users of the IAM API, and all processes know them', async (t) =>
 });
 
 test('CLI replicates between servers', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-replicas-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-replicas-'));
   const file = async (name, value) => { const path = join(directory, name); await writeFile(path, JSON.stringify(value), { mode: 0o600 }); return path; };
   const keys = await file('keys.json', { accounts: [{ id: '111111111111' }, { id: '222222222222' }], keys: [{ ...admin, account: '111111111111' }, { ...writer, account: '222222222222' }] });
   const second = await start(join(directory, 'second'), keys);
@@ -295,7 +295,7 @@ test('CLI replicates between servers', async (t) => {
 });
 
 test('CLI verifies a data directory', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-verify-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-verify-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const data = join(directory, 'data');
   const store = await FileObjectStore.open({ directory: data });
@@ -312,7 +312,7 @@ test('CLI verifies a data directory', async (t) => {
 });
 
 test('CLI refuses configurations it cannot use', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 's3-platform-refused-'));
+  const directory = await mkdtemp(join(tmpdir(), 's3-refused-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'file.json');
   const run = async (args, extra = {}) => {

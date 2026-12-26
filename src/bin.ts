@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { cliName } from './cli-name.js';
 import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { CommandOptions, loadCluster, usage } from './cli/configuration.js';
@@ -45,9 +46,17 @@ async function main(): Promise<void> {
     console.log(manifest.version);
     return;
   }
-  if (command === 'generate-key') { console.log(JSON.stringify({ [managedKeyId]: randomBytes(32).toString('base64') }, null, 2)); return; }
+  if (command === 'generate-key') {
+    if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+      console.log(`Usage: ${cliName} generate-key\n\nPrint a new encryption keys file as JSON. Store the output securely.`);
+      return;
+    }
+    if (args.length) throw new Error(`Unexpected argument ${args[0]}. Run ${cliName} generate-key --help for usage.`);
+    console.log(JSON.stringify({ [managedKeyId]: randomBytes(32).toString('base64') }, null, 2));
+    return;
+  }
   const run = Object.hasOwn(commands, command) ? commands[command] : undefined;
-  if (!run) throw new Error('Unknown command. Run s3-platform --help for usage');
+  if (!run) throw new Error(`Unknown command ${JSON.stringify(command)}. Run ${cliName} --help for usage.`);
   const options = new CommandOptions(args, process.env);
   if (options.help) { console.log(usage); return; }
   await run(options);

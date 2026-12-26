@@ -1,3 +1,4 @@
+import { cliName } from '../cli-name.js';
 import { readFile, stat } from 'node:fs/promises';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { LocalKeyProvider } from '../crypto/key-provider.js';
@@ -8,12 +9,12 @@ import { splitAddress, type ClusterConfiguration } from '../cluster/transport.js
 import type { ReplicationTarget } from '../services/replication.js';
 import { assertFields, type StaticAccessKey, type StaticAuthenticator, type StaticConfiguration } from '../iam/static.js';
 
-export const usage = `Usage
-  s3-platform serve [options]     Run the server
-  s3-platform verify [options]    Read every object and check it against its checksum
-  s3-platform resync [options]    Send all versions in a bucket to its replication destinations
+export const usage = `Usage:
+  ${cliName} serve [options]     Run the server
+  ${cliName} verify [options]    Read every object and check it against its checksum
+  ${cliName} resync [options]    Send all versions in a bucket to its replication destinations
                                   again, for example to a new machine. The server may be running
-  s3-platform generate-key        Print a new encryption keys file
+  ${cliName} generate-key        Print a new encryption keys file
 
 Storage
   --data-dir <path>               Storage directory (default ./data)

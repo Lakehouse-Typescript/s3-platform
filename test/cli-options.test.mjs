@@ -24,7 +24,7 @@ const env = (extra = {}) => ({
 });
 
 async function directory(t) {
-  const path = await mkdtemp(join(tmpdir(), 's3-platform-options-'));
+  const path = await mkdtemp(join(tmpdir(), 's3-options-'));
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }
@@ -75,8 +75,8 @@ test('reports CLI version, help, invalid options and credential errors', async (
   const path = await directory(t);
   const run = (args, environment = env()) => exec(process.execPath, [executable, ...args], { env: environment, timeout: 5000 });
   assert.equal((await run(['--version'])).stdout.trim(), JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version);
-  assert.match((await run(['serve', '--help'])).stdout, /s3-platform serve/u);
-  assert.match((await run([])).stdout, /s3-platform serve/u);
+  assert.match((await run(['serve', '--help'])).stdout, /s3 serve/u);
+  assert.match((await run([])).stdout, /s3 serve/u);
   const cases = [
     [['unknown'], /Unknown command/u],
     [['serve', '--port', '65536'], /Invalid listen port/u],
@@ -171,4 +171,16 @@ test('asks identity providers from the options for their keys', async (t) => {
     const RoleArn = 'arn:aws:iam::000000000000:role/readers';
     assert.match(await call('sts', '2011-06-15', { Action: 'AssumeRoleWithWebIdentity', RoleArn, RoleSessionName: 'job', WebIdentityToken: provider.token() }), /<AccessKeyId>ASIA/u);
   } finally { await running.stop(); }
+});
+
+test('generate-key only prints key material when explicitly invoked without options', async () => {
+  for (const flag of ['--help', '-h']) {
+    const { stdout, stderr } = await exec(process.execPath, [executable, 'generate-key', flag]);
+    assert.match(stdout, /^Usage: s3 generate-key\n/u);
+    assert.doesNotMatch(stdout, /[A-Za-z0-9+/]{43}=/u);
+    assert.equal(stderr, '');
+  }
+  await assert.rejects(exec(process.execPath, [executable, 'generate-key', '--typo']), {
+    stdout: '', stderr: /generate-key --help/u,
+  });
 });

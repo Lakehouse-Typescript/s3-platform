@@ -25,7 +25,9 @@
   },
   "main": "./dist/index.js",
   "bin": {
-    "s3-platform": "dist/bin.js"
+    "s3": "dist/bin.js",
+    "s3-ts": "dist/bin.js",
+    "s3-typescript": "dist/bin.js"
   },
   "types": "./dist/index.d.ts",
   "exports": {

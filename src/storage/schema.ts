@@ -80,7 +80,7 @@ export function assertWalVersion(version: string): void {
   if (!patched) throw new Error(`SQLite 3.51.3 or a patched release is required for concurrent WAL access, but Node.js includes ${version}`);
 }
 
-export function prepareDatabase(db: DatabaseSync): void {
+export function prepareDatabase(db: DatabaseSync, checkRecovery?: () => void): void {
   db.exec('PRAGMA busy_timeout=30000; PRAGMA trusted_schema=OFF;');
   assertWalVersion(String(db.prepare('SELECT sqlite_version() AS version').get()!.version));
   // Takes effect only while the database is still empty.
@@ -95,6 +95,7 @@ export function prepareDatabase(db: DatabaseSync): void {
     if (current > 0 && current < schemaVersion) {
       throw new Error('The storage directory was written by an older version of this server. Start that version on another port and copy its buckets, for example with "aws s3 sync"');
     }
+    checkRecovery?.();
     if (current === 0) db.exec(definition + `PRAGMA user_version=${schemaVersion};`);
     // The first stores of version 2 were made without these.
     db.exec(identitiesIndex);

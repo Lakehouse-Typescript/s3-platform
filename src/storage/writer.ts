@@ -17,6 +17,7 @@ import {
   type ReplicationResult, type ReplicationScan,
 } from './replication.js';
 import { crcRowBlocks, metadataFile, prepareDatabase } from './schema.js';
+import { CommitProgress } from './commit-progress.js';
 import { WriteTurn } from './write-turn.js';
 import type {
   BucketChange, BucketInfo, ChangeOrigin, CompleteUploadInput, DeleteObjectInput, DeleteObjectResult, MultipartUploadInfo, ObjectAddress, ObjectChange,
@@ -95,13 +96,25 @@ export class MetadataWriter {
   private synchronous = 'FULL';
   protected readonly turn: WriteTurn;
 
-  constructor(protected readonly directory: string) {
+  private readonly progress: CommitProgress | undefined;
+
+  constructor(protected readonly directory: string, standalone = true) {
     const file = join(directory, metadataFile);
     // The database holds the secrets of access keys. SQLite gives the files beside it the same permissions.
     closeSync(openSync(file, 'a', 0o600));
     this.db = new DatabaseSync(file);
-    prepareDatabase(this.db);
-    this.turn = new WriteTurn(directory, this.db);
+    let progress: CommitProgress | undefined;
+    try {
+      prepareDatabase(this.db, () => {
+        if (standalone) progress = new CommitProgress(this.db, file, DatabaseSync);
+      });
+      this.progress = progress;
+      this.turn = new WriteTurn(directory, this.db);
+    } catch (error) {
+      progress?.close();
+      this.db.close();
+      throw error;
+    }
   }
 
   private sql(text: string): StatementSync {
@@ -122,7 +135,9 @@ export class MetadataWriter {
     try {
       this.begin(messages.every((message) => relaxedOperations.has(message.operation)) ? 'NORMAL' : 'FULL');
       const replies = this.perform(messages);
+      const generation = this.synchronous === 'FULL' ? this.progress?.next() : undefined;
       this.db.exec('COMMIT');
+      if (generation !== undefined) this.progress!.acknowledge(generation);
       return replies;
     } catch (error) { return this.fail(messages, error); }
   }
@@ -216,6 +231,7 @@ export class MetadataWriter {
 
   checkpoint(): void { this.turn.patiently('PRAGMA wal_checkpoint(TRUNCATE)'); }
   close(): void {
+    this.progress?.close();
     this.turn.close();
     this.db.close();
   }

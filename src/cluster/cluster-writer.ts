@@ -76,7 +76,7 @@ export class ClusterWriter extends MetadataWriter {
   private installedAt = -Infinity;
 
   constructor(directory: string, private readonly cluster: ClusterWriterOptions) {
-    super(directory);
+    super(directory, false); // The replicated log tracks committed progress.
     this.db.exec(clusterSchema);
     this.log = new ClusterLog(directory);
     try { this.resume(); }

@@ -450,3 +450,9 @@ Apache-2.0. See [LICENSE](LICENSE).
 
 [lh-pkg]: https://www.npmjs.com/package/s3-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
+
+## Recovering a standalone store
+
+Keep `metadata.sqlite.progress` with the data directory and back up the whole directory after shutdown. Each durable write batch records its generation there before the caller gets a successful response. This adds a local disk flush. An intact crash copy can recover even if the database is ahead of the last receipt.
+
+If SQLite recovers less than the acknowledged generation, startup fails. Preserve the directory and restore a consistent backup. Do not remove the receipt to retry. This check starts with writes made by this version. It cannot detect rollback of an entire directory to an older consistent copy. Cluster recovery uses its own log.

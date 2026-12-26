@@ -445,7 +445,19 @@ npm run test:lakehouse
 
 `npm run test:power` needs Linux and a C compiler. `npm run test:network` runs clusters of three, five and seven nodes on network stacks of their own, with lost packets, pulled cables and failures in one direction. It needs Linux, root, `iproute2` and `nftables`. `npm run test:fuzz` sends about 100,000 broken requests and random policies, and `npm test` 2,000 of them. [What they check](docs/compatibility.md#broken-requests-and-random-policies). `FUZZ_SEED` changes them. `npm run test:lakehouse` needs built checkouts of `iceberg-typescript`, `iceberg-catalog`, `delta-typescript` and `lance-typescript` next to this one, or in `S3_PLATFORM_LAKEHOUSE_ROOT`.
 
-A release on GitHub with a tag such as `v0.2.0`, the version in `package.json`, runs the tests and publishes the package to npm with provenance. npm has to know the workflow `release.yml` as a trusted publisher, or the repository needs an `NPM_TOKEN` secret.
+## Releasing
+
+Update the version in `package.json` and the lockfile. Run `npm run typecheck`,
+`npm test`, and `npm run check:package`. Use npm CLI 11.15 or later to stage
+the checked archive for maintainer approval.
+
+```sh
+archive=$(npm pack --silent) && npm stage publish "./$archive" --access public
+```
+
+Review the version and checksum in [Staged Packages](https://www.npmjs.com/),
+then approve the package with two-factor authentication. GitHub releases
+share the source and release notes independently using the matching `v<version>` tag.
 
 ## License
 

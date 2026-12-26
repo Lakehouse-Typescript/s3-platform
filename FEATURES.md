@@ -1,4 +1,6 @@
-# S3 server features
+# S3 TypeScript features
+
+[Quick start](README.md#quick-start) · [s3-typescript](README.md)
 
 ## Store and retrieve objects
 

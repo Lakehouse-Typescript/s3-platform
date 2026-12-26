@@ -1,17 +1,17 @@
-# s3-typescript
+# S3 TypeScript — Self-hosted object storage
+
+Host S3-compatible object storage in Node.js with a TypeScript server that supports versioning, replication, and S3 Select. Start on one machine or run a cluster of three, five, or seven nodes. The server flushes writes to disk before acknowledging them.
 
 Node.js `^22.22.3 || ^24.15.0 || >=25.8.1` ·
 [`npm install s3-typescript`][lh-pkg] · [Ecosystem][lh-hub]
 
-A self-hosted object storage server that speaks the S3 API, written in TypeScript. It needs nothing but Node.js, and stores data so that an acknowledged write survives a crash or a power failure. It runs on one machine, or on three, five or seven that replace each other when one fails.
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/s3-typescript/blob/main/FEATURES.md) · [Library](#library) · [Cluster](#cluster) · [Development](#development) · [License](#license)
 
 - **Compatible.** Versioning, Object Lock, policies, ACLs, users and roles, temporary credentials, identity providers, encryption, lifecycle rules, replication, notifications, websites, conditional writes, and SQL over CSV, JSON and Parquet with S3 Select. See [what is supported and how it was checked](docs/compatibility.md).
 - **Durable.** Data and metadata are flushed to disk before a request is answered. [Simulated power failures](#how-it-stores-data) check that.
 - **Available.** A [cluster](#cluster) keeps every object on all of its machines and goes on without a minority of them.
 - **Light.** No runtime dependencies. SQLite comes with Node.js.
 - **Embeddable.** The server, the store and the policy engine are a typed library too.
-
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/s3-typescript/blob/main/FEATURES.md) · [Library](#library) · [Cluster](#cluster) · [Development](#development) · [License](#license)
 
 ## Quick start
 
